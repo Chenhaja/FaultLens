@@ -1,0 +1,38 @@
+# Local secrets and machine-specific configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Local runtime, downloaded datasets and generated reports
+.runtime/
+.local/
+data/raw/
+data/private/
+artifacts/
+tmp/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# JVM
+target/
+build/
+.gradle/
+
+# Frontend
+node_modules/
+dist/
+.next/
+
+# OS files
+.DS_Store
+Thumbs.db
