@@ -22,6 +22,9 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
 
 # JVM
 target/
@@ -32,6 +35,8 @@ build/
 node_modules/
 dist/
 .next/
+playwright-report/
+test-results/
 
 # OS files
 .DS_Store

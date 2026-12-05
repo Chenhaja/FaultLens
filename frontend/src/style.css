@@ -1,0 +1,57 @@
+:root { font-family: Inter, "Segoe UI", "Microsoft YaHei", sans-serif; color: #202b32; background: #fafbf9; font-synthesis: none; line-height: 1.6; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, textarea { font: inherit; }
+button { cursor: pointer; border: 1px solid #d4dbd6; border-radius: 8px; padding: .55rem .85rem; background: white; color: #243d32; }
+button:hover:enabled { background: #eef3ee; }
+button:disabled { cursor: not-allowed; opacity: .5; }
+button:focus-visible, textarea:focus-visible, a:focus-visible { outline: 3px solid #87b5a3; outline-offset: 2px; }
+.workspace { display: grid; grid-template-columns: 232px minmax(0, 1fr); height: 100dvh; overflow: hidden; }
+.sidebar { min-height: 0; display: flex; flex-direction: column; gap: 22px; padding: 28px 18px 16px; border-right: 1px solid #e1e5df; background: #f1f4ef; }
+.brand { color: #1d3930; text-decoration: none; font-size: 25px; font-weight: 650; letter-spacing: -.7px; padding: 0 10px; }
+.brand span { display: block; font-size: 11px; font-weight: 400; letter-spacing: 1px; color: #6c7c72; }
+.new-session { background: #294e3e; color: white; border-color: #294e3e; }
+.new-session:hover:enabled { background: #37634f; }
+nav { overflow-y: auto; flex: 1; }
+nav button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; margin: 3px 0; background: transparent; border-color: transparent; text-align: left; }
+nav button[aria-current="page"] { background: #fff; border-color: #dce3da; }
+nav small { color: #7c8b80; font-size: 10px; }
+.sidebar-note { color: #748277; font-size: 11px; padding: 0 10px; }
+main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+header { display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; padding: 22px 34px 16px; border-bottom: 1px solid #e6e9e2; }
+h1 { font-size: 19px; margin: 0; font-weight: 550; }
+.eyebrow { font-size: 9px; letter-spacing: 2px; color: #89958c; }
+.subtle { font-size: 12px; }
+.messages { flex: 1; min-height: 0; overflow: auto; padding: 30px max(26px, calc((100% - 800px) / 2)); overscroll-behavior: contain; }
+.welcome { margin: 10vh auto; max-width: 550px; }
+.welcome h2 { font-weight: 500; font-size: 28px; letter-spacing: -1px; }
+.welcome p { color: #748277; font-size: 14px; }
+.message { margin: 0 0 30px; }
+.speaker { font-size: 11px; font-weight: 650; color: #63776a; display: block; margin-bottom: 8px; }
+.message-content { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.85; }
+.user .message-content { background: #eef2ec; border-radius: 10px; padding: 12px 16px; }
+.status { color: #7a897e; font-size: 12px; }
+.turn-error { color: #943f36; font-size: 13px; padding: 12px; border-left: 2px solid #c17b67; background: #fbf1ed; }
+.turn-error small { display: block; font-family: monospace; margin-top: 5px; }
+.error { color: #8e4035; background: #fcf0ed; padding: 10px 24px; font-size: 13px; max-height: 25vh; overflow: auto; flex-shrink: 0; }
+.composer { flex-shrink: 0; width: min(850px, 100%); align-self: center; padding: 12px 26px 20px; }
+.composer label { font-size: 11px; color: #6a7b6f; display: block; margin-bottom: 6px; }
+textarea { resize: vertical; min-height: 60px; max-height: 24vh; width: 100%; border: 1px solid #d6ded2; border-radius: 10px; background: #fff; padding: 12px; color: inherit; font-size: 14px; }
+textarea:disabled { background: #f4f6f2; }
+.composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
+.composer-actions span { font-size: 10px; color: #88958a; }
+.composer-actions button { background: #294e3e; color: white; min-width: 72px; }
+@media (max-width: 640px) {
+  .workspace { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .sidebar { padding: 10px 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; border-right: 0; border-bottom: 1px solid #e1e5df; max-height: 26dvh; }
+  .brand { font-size: 20px; padding: 0; }
+  .brand span, .sidebar-note { display: none; }
+  nav { display: flex; gap: 4px; grid-column: 1 / -1; overflow-x: auto; overflow-y: hidden; }
+  nav button { flex: 0 0 auto; width: auto; font-size: 11px; }
+  header { padding: 10px 16px; }
+  .messages { padding: 20px 16px; }
+  .composer { padding: 8px 14px 12px; }
+  .composer-actions span { max-width: 220px; }
+  .welcome { margin: 3vh auto; }
+}
+@media (max-height: 580px) { header { padding-block: 6px; } .composer { padding-block: 6px; } textarea { min-height: 40px; } .welcome { margin: 10px auto; } }
