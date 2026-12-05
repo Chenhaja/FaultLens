@@ -1,4 +1,4 @@
-"""单一非流式 Chat Completions 客户端。"""
+"""单一流式 Chat Completions 客户端，完整验证后才发布正文。"""
 import asyncio
 import json
 import logging
@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from faultlens.config import Settings
+from faultlens.tokens import TOKEN_COUNT_METHOD
 
 logger = logging.getLogger("faultlens.model")
 
@@ -103,14 +104,90 @@ async def complete(settings: Settings, messages: list[dict[str, str]]) -> dict[s
     return result
 
 
+def _assemble_stream(raw: bytes) -> dict[str, Any]:
+    """还原有界 SSE 完整响应，拒绝截断及不支持的增量协议。"""
+    result: dict[str, Any] = {}
+    message: dict[str, Any] = {}
+    finish: str | None = None
+    done = False
+    try:
+        blocks = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
+        if blocks[-1].strip():
+            raise ValueError
+        for block in blocks[:-1]:
+            data = "\n".join(line[5:].removeprefix(" ") for line in block.split("\n") if line.startswith("data:"))
+            if not data:
+                continue
+            if done:
+                raise ValueError
+            if data == "[DONE]":
+                done = True
+                continue
+            chunk = json.loads(data)
+            if not isinstance(chunk, dict) or "error" in chunk:
+                raise ValueError
+            for key, value in chunk.items():
+                if key not in {"choices", "object"}:
+                    if key in {"id", "model", "created"} and key in result and result[key] != value:
+                        raise ValueError
+                    result[key] = value
+            if "object" in chunk:
+                if chunk["object"] != "chat.completion.chunk":
+                    raise ValueError
+                result["object"] = "chat.completion"
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or len(choices) > 1:
+                raise ValueError
+            if not choices:
+                continue
+            choice = choices[0]
+            if not isinstance(choice, dict) or choice.get("index") != 0 or finish is not None:
+                raise ValueError
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                raise ValueError
+            for key, value in delta.items():
+                if key in {"tool_calls", "function_call", "refusal"}:
+                    if value:
+                        raise ValueError
+                elif key == "role":
+                    if value != "assistant":
+                        raise ValueError
+                    message[key] = value
+                elif key in {"content", "reasoning_content"}:
+                    if value is not None:
+                        if not isinstance(value, str):
+                            raise ValueError
+                        message[key] = message.get(key, "") + value
+                else:
+                    raise ValueError
+            if choice.get("finish_reason") is not None:
+                finish = choice["finish_reason"]
+        if not done or finish != "stop":
+            raise ValueError
+        result["choices"] = [{"finish_reason": finish, "message": message}]
+        return validate_response(result)
+    except (ValueError, UnicodeError, TypeError, KeyError, RecursionError) as exc:
+        raise ModelFailure("invalid_model_response") from exc
+
+
 async def _request(settings: Settings, messages: list[dict[str, str]]) -> dict[str, Any]:
-    """执行一次受总 deadline 和字节限额保护的外部 HTTP 调用。"""
+    """执行一次受本地 token、字节限额和总 deadline 保护的外部 HTTP 调用。"""
     if not settings.allow_egress:
         raise ModelFailure("egress_denied")
-    payload = {"model": settings.model_name, "messages": messages, "stream": False, "thinking": {"type": settings.thinking}}
+    payload = {"model": settings.model_name, "messages": messages, "stream": True, "thinking": {"type": settings.thinking}, "max_tokens": settings.max_output_tokens}
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > settings.max_context:
         raise ModelFailure("context_limit")
+    estimated_input_tokens = settings.token_counter.estimate(messages)
+    logger.info("完成本地输入估算，非供应商账单计量", extra={
+        "event": "model_input_estimated", "estimated_input_tokens": estimated_input_tokens,
+        "token_count_method": TOKEN_COUNT_METHOD, "token_reserve": settings.token_reserve,
+        "max_input_tokens": settings.max_input_tokens, "max_output_tokens": settings.max_output_tokens,
+        "model_context_tokens": settings.model_context_tokens,
+    })
+    if estimated_input_tokens + settings.token_reserve > settings.max_input_tokens:
+        raise ModelFailure("input_token_limit")
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=settings.model_timeout) as client:
         try:
             async with asyncio.timeout(settings.model_timeout):
@@ -119,7 +196,7 @@ async def _request(settings: Settings, messages: list[dict[str, str]]) -> dict[s
                     content=encoded) as response:
                     response.raise_for_status()
                     media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                    if media_type != "application/json":
+                    if media_type != "text/event-stream":
                         raise ModelFailure("invalid_model_response")
                     if response.headers.get("content-encoding", "identity") != "identity":
                         raise ModelFailure("invalid_model_response")
@@ -128,11 +205,7 @@ async def _request(settings: Settings, messages: list[dict[str, str]]) -> dict[s
                         if len(buffer) + len(chunk) > settings.max_response:
                             raise ModelFailure("response_limit")
                         buffer.extend(chunk)
-                    try:
-                        result = json.loads(buffer)
-                    except (ValueError, UnicodeError) as exc:
-                        raise ModelFailure("invalid_model_response") from exc
-                    return validate_response(result)
+                    return _assemble_stream(bytes(buffer))
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise ModelFailure("model_timeout") from exc
         except httpx.HTTPError as exc:

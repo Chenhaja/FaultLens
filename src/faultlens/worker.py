@@ -15,6 +15,7 @@ from faultlens.model import complete, ModelFailure, validate_response
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
+from faultlens.realtime import save_fragment
 
 logger = logging.getLogger("faultlens.worker")
 
@@ -34,6 +35,7 @@ async def run() -> None:
     def fail(turn_id: str, code: str) -> None:
         """在成功事务回滚后单独持久化固定安全失败原因。"""
         with pool.connection() as conn:
+            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
             conn.execute("UPDATE turns SET status='failed',error_code=%s,error_message=%s WHERE id=%s AND status='running'", (code, "处理失败，未保存助手回答（" + code + "）", turn_id))
 
     async def execute(turn_id: str) -> None:
@@ -49,19 +51,25 @@ async def run() -> None:
         context = {"turn_id": turn_id}
         logger.info("会话处理开始", extra={"event": "turn_started", **context})
         try:
+            attempt_id = uuid4()
             with pool.connection() as conn:
-                turn = conn.execute("UPDATE turns SET status='running' WHERE id=%s AND status='queued' RETURNING conversation_id", (turn_id,)).fetchone()
+                conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
+                turn = conn.execute("UPDATE turns SET status='running',attempt_id=%s WHERE id=%s AND status='queued' RETURNING conversation_id", (attempt_id, turn_id)).fetchone()
                 if turn is None:
                     logger.info("处理已经领取或结束，不重复调用模型", extra={"event": "turn_completed", "count": 0, **context})
                     return
                 conversation_id = turn["conversation_id"]
                 messages = conn.execute("SELECT role,content FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
+            save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
             safe_messages, input_count = policy.process(messages)
             response = await complete(settings, safe_messages)
             response, output_count = policy.process(response)
             response = validate_response(response)
             content = response["choices"][0]["message"]["content"]
+            # 任意正则无法证明未结束前缀安全，只发布完整验证并脱敏后的正文。
+            save_fragment(pool, turn_id, attempt_id, 2, content, "validated")
             with pool.connection() as conn:
+                conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
                 active = conn.execute("SELECT id FROM turns WHERE id=%s AND status='running' FOR UPDATE", (turn_id,)).fetchone()
                 if active is None:
                     raise RuntimeError("处理不再处于执行状态")

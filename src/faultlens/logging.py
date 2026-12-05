@@ -30,7 +30,7 @@ class SafeJsonFormatter(logging.Formatter):
             "message": record.getMessage() if owned else "依赖组件事件（不记录原文）",
             "request_id": request_id.get(),
         }
-        for key in ("turn_id", "method", "path", "status_code", "duration_ms", "input_bytes", "output_bytes", "count", "error_code", "sensitive_count"):
+        for key in ("turn_id", "method", "path", "status_code", "duration_ms", "input_bytes", "output_bytes", "count", "error_code", "sensitive_count", "estimated_input_tokens", "token_count_method", "token_reserve", "max_input_tokens", "max_output_tokens", "model_context_tokens"):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         if record.exc_info and record.exc_info[0]:

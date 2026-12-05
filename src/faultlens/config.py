@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
+from faultlens.tokens import InputTokenCounter, load_tokenizer
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -30,6 +32,11 @@ class Settings:
         max_input: 单条用户正文的 UTF-8 字节上限。
         max_context: 完整模型请求的 UTF-8 字节上限。
         max_response: 模型 HTTP 响应体字节上限。
+        max_input_tokens: 含协议预留的完整输入估算上限，必须显式设置。
+        max_output_tokens: 请求允许生成的最大 token 数，必须显式设置。
+        model_context_tokens: 部署显式声明的上下文容量，不读取工件内窗口默认值。
+        token_reserve: 正整数协议预留，已计入输入限额而非额外占用上下文。
+        token_counter: 从 FAULTLENS_TOKENIZER_PATH 加载并校验的本地估算器。
         conversation_concurrency: 单个 Worker 内的会话处理并发。
         sensitive_fields: 需遮蔽的字段名称。
         sensitive_patterns: 部署者批准的敏感文本正则。
@@ -49,6 +56,11 @@ class Settings:
     max_input: int
     max_context: int
     max_response: int
+    max_input_tokens: int
+    max_output_tokens: int
+    model_context_tokens: int
+    token_reserve: int
+    token_counter: InputTokenCounter = field(repr=False)
     conversation_concurrency: int
     sensitive_fields: tuple[str, ...] = field(repr=False)
     sensitive_patterns: tuple[str, ...] = field(repr=False)
@@ -108,6 +120,16 @@ class Settings:
                 raise ValueError("不支持 FAULTLENS_" + name)
             return value
 
+        def token_limit(name: str) -> int:
+            """部署 token 限额必须显式设置为正整数。"""
+            value = required(name)
+            if not re.fullmatch(r"[0-9]+", value) or len(value) > 8:
+                raise ValueError("不支持 FAULTLENS_" + name)
+            parsed = int(value)
+            if not 1 <= parsed <= 16_777_216:
+                raise ValueError("不支持 FAULTLENS_" + name)
+            return parsed
+
         def strings(name: str, default: str) -> tuple[str, ...]:
             """校验敏感规则列表，异常不回显内容。"""
             try:
@@ -135,7 +157,26 @@ class Settings:
         concurrency = limit("CONVERSATION_CONCURRENCY", 1)
         if concurrency > 4:
             raise ValueError("会话执行并发必须为 1 到 4")
+        model_name = required("MODEL_NAME")
+        if model_name != "deepseek-flash":
+            raise ValueError("FAULTLENS_MODEL_NAME 与固定 V4 tokenizer 不匹配")
+        max_input_tokens = token_limit("MAX_INPUT_TOKENS")
+        max_output_tokens = token_limit("MAX_OUTPUT_TOKENS")
+        model_context_tokens = token_limit("MODEL_CONTEXT_TOKENS")
+        token_reserve = token_limit("TOKEN_RESERVE")
+        if max_output_tokens > 393216:
+            raise ValueError("MAX_OUTPUT_TOKENS 超出固定 profile 支持的协议上限")
+        # 官方窗口标为 1M；本地保守限制为十进制一百万，不猜测其精确换算。
+        if model_context_tokens > 1_000_000:
+            raise ValueError("MODEL_CONTEXT_TOKENS 超出固定 profile 的本地支持容量")
+        # 预留属于输入预算，避免在上下文容量校验中重复计入。
+        if token_reserve >= max_input_tokens:
+            raise ValueError("FAULTLENS_TOKEN_RESERVE 必须小于 MAX_INPUT_TOKENS")
+        if max_input_tokens + max_output_tokens > model_context_tokens:
+            raise ValueError("MAX_INPUT_TOKENS 与 MAX_OUTPUT_TOKENS 之和不能超过 MODEL_CONTEXT_TOKENS")
+        token_counter = load_tokenizer(required("TOKENIZER_PATH"))
         return cls(dsn, required("AUTH_USER"), required("AUTH_PASSWORD"), url,
-                   required("MODEL_NAME"), required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
+                   model_name, required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
                    limit("MAX_INPUT_BYTES", 16384), limit("MAX_CONTEXT_BYTES", 65536), limit("MAX_RESPONSE_BYTES", 262144),
+                   max_input_tokens, max_output_tokens, model_context_tokens, token_reserve, token_counter,
                    concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"))

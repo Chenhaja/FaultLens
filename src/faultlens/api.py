@@ -1,4 +1,8 @@
 """全站认证的普通会话 HTTP 服务，禁止在 HTTP 路径调用模型。"""
+import asyncio
+from starlette.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
+from faultlens import realtime
 from contextlib import asynccontextmanager
 import base64
 import binascii
@@ -199,6 +203,49 @@ def create_app() -> FastAPI:
             正式消息和处理状态。
         """
         return conversations.history(request.app.state.pool, conversation_id)
+
+    @app.get("/api/conversations/{conversation_id}/events")
+    async def events(conversation_id: UUID, request: Request, cursor: str | None = None) -> Response:
+        """接续当前会话视图，不绑定 Worker 生命周期。
+
+        Args:
+            conversation_id: 当前会话。
+            request: 已认证请求。
+            cursor: 初始游标，重连头优先。
+
+        Returns:
+            无长期数据库事务的 SSE 响应。
+
+        Raises:
+            HTTPException: 游标无效、跨范围或过期。
+        """
+        position = request.headers.get("last-event-id") or cursor
+        if not position:
+            raise HTTPException(400, "必须提供历史游标")
+        await run_in_threadpool(realtime.read_batch, request.app.state.pool, conversation_id, position)
+
+        async def stream() -> AsyncIterator[str]:
+            """短事务增量读取后释放连接，断线只结束展示。"""
+            current = position
+            seen: dict[tuple[str, str], int] = {}
+            while True:
+                try:
+                    changes, fragments = await run_in_threadpool(realtime.read_batch, request.app.state.pool, conversation_id, current)
+                except HTTPException as exc:
+                    yield realtime.event("reload_required", {"reason": "cursor_expired" if exc.status_code == 410 else "cursor_invalid"})
+                    return
+                for change in changes:
+                    current = change.pop("cursor")
+                    yield realtime.event("change", {**change, "reload": True}, current)
+                for fragment in fragments:
+                    key = (str(fragment["turn_id"]), str(fragment["attempt_id"]))
+                    if fragment["sequence"] > seen.get(key, 0):
+                        seen[key] = fragment["sequence"]
+                        yield realtime.event("fragment", fragment)
+                yield ": keepalive\n\n"
+                await asyncio.sleep(0.2)
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
     @app.post("/api/conversations/{conversation_id}/messages", status_code=202)
     def send(conversation_id: UUID, body: MessageInput, request: Request) -> dict[str, object]:

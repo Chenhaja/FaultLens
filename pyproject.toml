@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi==0.165.1", "uvicorn==0.55.0", "httpx==0.29.0",
   "procrastinate==3.12.0", "psycopg[binary]==3.3.9", "psycopg-pool==3.3.3",
+  "tokenizers==0.23.3", "jinja2==3.1.6",
 ]
 
 [project.optional-dependencies]
@@ -18,7 +19,7 @@ test = ["pytest==9.2.0", "mypy==2.4.1"]
 where = ["src"]
 
 [tool.setuptools.data-files]
-"migrations" = ["migrations/001_initial.sql"]
+"migrations" = ["migrations/001_initial.sql", "migrations/002_realtime.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

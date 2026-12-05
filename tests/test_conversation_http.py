@@ -37,6 +37,31 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def stream_reply(reply: Any) -> bytes:
+    """编码外部模型替身的增量 SSE 响应。
+
+    Args:
+        reply: 完整模型产物或故障数据。
+
+    Returns:
+        含结束标记的上游 SSE 字节。
+    """
+    if not isinstance(reply, dict) or not reply.get("choices"):
+        return b"data: {}\n\ndata: [DONE]\n\n"
+    choice = reply["choices"][0]
+    message = choice["message"]
+    metadata = {key: value for key, value in reply.items() if key != "choices"}
+    content = message.get("content")
+    delta = {key: value for key, value in message.items() if key != "content"}
+    chunks = [{**metadata, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}]
+    if isinstance(content, str):
+        middle = len(content) // 2
+        for part in (content[:middle], content[middle:]):
+            chunks.append({"choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}]})
+    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason")}]})
+    return ("".join("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+
+
 class Harness:
     """管理本次隔离 schema、子进程及可审计模型服务。
 
@@ -56,7 +81,7 @@ class Harness:
         self.raw_reply: bytes | None = None
         self.chunk_delay = 0.0
         self.model_status = 200
-        self.response_type = "application/json"
+        self.response_type = "text/event-stream"
         self.processes: list[subprocess.Popen[bytes]] = []
         self.logs: list[Any] = []
         self.tmp = tmp
@@ -74,7 +99,7 @@ class Harness:
                     owner.peak_calls = max(owner.peak_calls, owner.active_calls)
                 try:
                     time.sleep(owner.delay)
-                    payload = owner.raw_reply if owner.raw_reply is not None else json.dumps(owner.reply, ensure_ascii=False).encode()
+                    payload = owner.raw_reply if owner.raw_reply is not None else stream_reply(owner.reply)
                     self.send_response(owner.model_status)
                     self.send_header("Content-Type", owner.response_type)
                     self.send_header("Content-Length", str(len(payload)))
@@ -102,14 +127,17 @@ class Harness:
         self.port = free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
         os.environ.setdefault("PGPASSFILE", str(Path.home() / ".pgpass"))
-        self.env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONUNBUFFERED="1",
+        self.env = dict({key: value for key, value in os.environ.items() if not key.startswith("FAULTLENS_")}, PYTHONPATH=str(ROOT / "src"), PYTHONUNBUFFERED="1", PYTHONNOUSERSITE="1",
             FAULTLENS_DATABASE_DSN=DSN + f" options='-c search_path={self.schema}'",
             FAULTLENS_AUTH_USER="test-user", FAULTLENS_AUTH_PASSWORD="test-password-secret",
             FAULTLENS_MODEL_URL=f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
-            FAULTLENS_MODEL_NAME="audit-model", FAULTLENS_MODEL_API_KEY="model-secret-test",
+            FAULTLENS_MODEL_NAME="deepseek-flash", FAULTLENS_MODEL_API_KEY="model-secret-test",
             FAULTLENS_MODEL_THINKING="disabled", FAULTLENS_MODEL_ALLOW_EGRESS="true",
             FAULTLENS_PUBLIC_ORIGIN=self.origin, FAULTLENS_MODEL_TIMEOUT_SECONDS="2",
             FAULTLENS_MAX_INPUT_BYTES="2048", FAULTLENS_MAX_CONTEXT_BYTES="4096",
+            FAULTLENS_MAX_INPUT_TOKENS="1024", FAULTLENS_MAX_OUTPUT_TOKENS="128",
+            FAULTLENS_MODEL_CONTEXT_TOKENS="2048", FAULTLENS_TOKEN_RESERVE="32",
+            FAULTLENS_TOKENIZER_PATH=str(ROOT / ".local" / "deepseek-v4"),
             FAULTLENS_MAX_RESPONSE_BYTES="4096", FAULTLENS_SENSITIVE_FIELDS='["private_field"]',
             FAULTLENS_SENSITIVE_PATTERNS='["PRIVATE-[0-9]+"]')
         with psycopg.connect(DSN, autocommit=True) as conn:
@@ -122,7 +150,7 @@ class Harness:
         Args:
             worker: 是否同时启动独立原生 Worker。
         """
-        result = subprocess.run([sys.executable, "-m", "faultlens.migrate"], env=self.env, cwd=ROOT, capture_output=True)
+        result = subprocess.run([sys.executable, "-s", "-m", "faultlens.migrate"], env=self.env, cwd=ROOT, capture_output=True)
         assert result.returncode == 0, result.stderr.decode(errors="replace")
         self.spawn("api", ["-m", "uvicorn", "faultlens.api:create_app", "--factory", "--host", "127.0.0.1", "--port", str(self.port), "--no-access-log"])
         deadline = time.monotonic() + 15
@@ -149,7 +177,7 @@ class Harness:
         """
         stream = (self.tmp / f"{name}-{len(self.processes)}.log").open("wb")
         self.logs.append(stream)
-        self.processes.append(subprocess.Popen([sys.executable, *args], cwd=ROOT, env=self.env, stdout=stream, stderr=stream))
+        self.processes.append(subprocess.Popen([sys.executable, "-s", *args], cwd=ROOT, env=self.env, stdout=stream, stderr=stream))
 
     def worker(self) -> None:
         """启动与 API 分离的原生 Worker。"""
@@ -268,7 +296,7 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     call = app.calls[0]
     assert call["path"] == "/v1/chat/completions"
     assert call["authorization"] == "Bearer model-secret-test"
-    assert call["body"] == {"model": "audit-model", "messages": [{"role": "user", "content": "第一问"}], "stream": False, "thinking": {"type": "disabled"}}
+    assert call["body"] == {"model": "deepseek-flash", "messages": [{"role": "user", "content": "第一问"}], "stream": True, "thinking": {"type": "disabled"}, "max_tokens": 128}
     assert app.history(conversation) == history
     assert len(app.calls) == 1
     app.reply["choices"][0]["message"]["content"] = "第二次模型回答"
@@ -358,6 +386,70 @@ def test_context_limit_refuses_egress_without_truncation(app: Harness) -> None:
     assert data["turns"][0]["error_code"] == "context_limit"
     assert data["messages"][0]["content"] == "问" * 100
     assert app.calls == []
+
+
+@pytest.mark.parametrize("content,limit,status", [
+    ("你好", 36, "succeeded"), ("你好", 35, "failed"),
+    ("Hello world", 37, "succeeded"), ("Hello world", 36, "failed"),
+    ("🙂🚀", 39, "succeeded"), ("🙂🚀", 38, "failed"),
+])
+def test_token_boundary_before_http(app: Harness, content: str, limit: int, status: str) -> None:
+    """独立字面量边界含官方角色包装及 32 预留，超一时零模型调用。
+
+    Args:
+        app: 真实 HTTP、PG 与 Worker 测试环境。
+        content: 已独立计量的输入字面量。
+        limit: 包含协议预留的输入上限。
+        status: 边界对应的预期处理状态。
+    """
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = str(limit)
+    # 容量恰好等于输入上限与输出上限之和，预留已含于输入，不重复相加。
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = str(limit + 128)
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, content).status_code == 202
+    data = app.history(conversation, status)
+    assert data["messages"][0]["content"] == content
+    if status == "failed":
+        assert data["turns"][-1]["error_code"] == "input_token_limit"
+        assert len(data["messages"]) == 1
+        assert app.calls == []
+    else:
+        assert len(app.calls) == 1
+        assert app.calls[0]["body"]["max_tokens"] == 128
+
+
+@pytest.mark.parametrize("limit,status", [(45, "succeeded"), (44, "failed")])
+def test_history_token_boundary_without_truncation(app: Harness, limit: int, status: str) -> None:
+    """三消息独立边界为 13 加 32，失败保留完整历史且不发第二次请求。
+
+    Args:
+        app: 真实 HTTP、PG 与 Worker 测试环境。
+        limit: 包含协议预留的输入上限。
+        status: 完整历史对应的预期处理状态。
+    """
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = str(limit)
+    # 容量恰好等于输入上限与输出上限之和，预留已含于输入，不重复相加。
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = str(limit + 128)
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "第一问").status_code == 202
+    first = app.history(conversation, "succeeded")
+    assert app.send(conversation, "第二问").status_code == 202
+    data = app.history(conversation, status)
+    assert data["messages"][:2] == first["messages"]
+    assert data["messages"][2]["content"] == "第二问"
+    if status == "failed":
+        assert len(app.calls) == 1
+        assert data["turns"][-1]["error_code"] == "input_token_limit"
+        assert len(data["messages"]) == 3
+    else:
+        assert len(app.calls) == 2
+        assert app.calls[1]["body"]["messages"] == [
+            {"role": "user", "content": "第一问"},
+            {"role": "assistant", "content": "模型审计回答"},
+            {"role": "user", "content": "第二问"},
+        ]
 
 
 def test_egress_requires_explicit_permission(app: Harness) -> None:
@@ -451,15 +543,76 @@ def test_active_turn_gate_and_single_model_concurrency(app: Harness) -> None:
     ("MODEL_ALLOW_EGRESS", "yes"),
     ("CONVERSATION_CONCURRENCY", "0"),
     ("CONVERSATION_CONCURRENCY", "5"),
+    ("MODEL_NAME", "audit-model"),
+    ("MAX_INPUT_TOKENS", None),
+    ("MAX_OUTPUT_TOKENS", None),
+    ("MODEL_CONTEXT_TOKENS", None),
+    ("TOKEN_RESERVE", None),
+    ("TOKENIZER_PATH", None),
+    ("MAX_INPUT_TOKENS", ""),
+    ("MAX_OUTPUT_TOKENS", ""),
+    ("MODEL_CONTEXT_TOKENS", ""),
+    ("TOKEN_RESERVE", ""),
+    ("MAX_INPUT_TOKENS", "SECRET_CONFIG_NOT_A_NUMBER"),
+    ("MAX_OUTPUT_TOKENS", "0"),
+    ("MODEL_CONTEXT_TOKENS", "-1"),
+    ("TOKEN_RESERVE", "0"),
+    ("TOKEN_RESERVE", "1.5"),
+    ("TOKEN_RESERVE", "1025"),
+    ("MAX_INPUT_TOKENS", "1921"),
+    ("TOKENIZER_PATH", ""),
+    ("TOKENIZER_PATH", "SECRET_CONFIG_NOT_A_NUMBER"),
     ("MODEL_API_KEY", ""),
 ])
-def test_invalid_config_fails_startup_without_secret_leak(app: Harness, name: str, value: str) -> None:
+def test_invalid_config_fails_startup_without_secret_leak(app: Harness, name: str, value: str | None) -> None:
     """不支持的配置立即退出，异常不得回显配置原值。"""
-    app.env["FAULTLENS_" + name] = value
-    result = subprocess.run([sys.executable, "-m", "uvicorn", "faultlens.api:create_app", "--factory", "--port", str(app.port)], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+    if value is None:
+        app.env.pop("FAULTLENS_" + name)
+    else:
+        app.env["FAULTLENS_" + name] = value
+    result = subprocess.run([sys.executable, "-s", "-m", "uvicorn", "faultlens.api:create_app", "--factory", "--port", str(app.port)], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
     assert result.returncode != 0
     output = (result.stdout + result.stderr).decode(errors="replace")
     assert "SECRET_CONFIG_NOT_A_NUMBER" not in output
+    assert app.calls == []
+
+
+@pytest.mark.parametrize("output,context", [(393217, 500000), (128, 1000001)])
+def test_token_profile_rejects_unsupported_capacity(app: Harness, output: int, context: int) -> None:
+    """固定 profile 拒绝超出协议输出或本地支持容量的配置。
+
+    Args:
+        app: 隔离的产品环境。
+        output: 需要拒绝的输出配置或有效对照输出。
+        context: 本次配置的上下文容量。
+    """
+    app.env["FAULTLENS_MAX_OUTPUT_TOKENS"] = str(output)
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = str(context)
+    result = subprocess.run([sys.executable, "-s", "-m", "faultlens.migrate"], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+    assert result.returncode != 0
+    assert app.calls == []
+
+
+@pytest.mark.parametrize("artifact", ["missing", "tokenizer.json", "tokenizer_config.json"])
+def test_tokenizer_data_failure_prevents_startup(app: Harness, tmp_path: Path, artifact: str) -> None:
+    """缺失或错摘要的两种 JSON 都不能启动，不联网、不回显原文。
+
+    Args:
+        app: 隔离的产品测试环境。
+        tmp_path: 本用例的临时目录。
+        artifact: 缺失工件标记或待破坏摘要的 JSON 名称。
+    """
+    destination = tmp_path / "broken-tokenizer"
+    destination.mkdir()
+    if artifact != "missing":
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            data = (ROOT / ".local" / "deepseek-v4" / name).read_bytes()
+            (destination / name).write_bytes(b"SECRET_TOKENIZER_DATA" if name == artifact else data)
+    app.env["FAULTLENS_TOKENIZER_PATH"] = str(destination)
+    result = subprocess.run([sys.executable, "-s", "-m", "uvicorn", "faultlens.api:create_app", "--factory", "--port", str(app.port)], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+    assert result.returncode != 0
+    output = (result.stdout + result.stderr).decode(errors="replace")
+    assert "SECRET_TOKENIZER_DATA" not in output
     assert app.calls == []
 
 
@@ -477,6 +630,12 @@ def test_structured_logs_have_context_and_no_content(app: Harness) -> None:
     assert {line["event"] for line in request_events} >= {"http_started", "http_completed"}
     assert {line["event"] for line in lines} >= {"turn_started", "turn_completed", "model_started", "model_completed"}
     assert any(line["event"] == "model_completed" and line["output_bytes"] > 0 and line["duration_ms"] >= 0 for line in lines)
+    estimate = next(line for line in lines if line["event"] == "model_input_estimated")
+    assert estimate["token_count_method"] == "estimated_deepseek_v4_text_chat_template_v1"
+    assert estimate["estimated_input_tokens"] > 0
+    assert estimate["token_reserve"] == 32
+    assert estimate["max_output_tokens"] == 128
+    assert estimate["estimated_input_tokens"] + estimate["token_reserve"] <= estimate["max_input_tokens"]
     assert "独特输入不得出现在日志ABC" not in app.log_text()
     assert "模型审计回答" not in app.log_text()
     assert "不应展示的推理" not in app.log_text()
@@ -527,6 +686,7 @@ def test_unpersistable_input_is_rejected_before_enqueue(app: Harness, content: s
 
 def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harness) -> None:
     """用提交约束检查完整响应与助手消息同事务，业务验收仍只通过 HTTP。"""
+    app.reply["usage"] = {"prompt_tokens": 17, "completion_tokens": 8, "total_tokens": 25, "prompt_cache_hit_tokens": 0}
     app.start()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute(sql.SQL("""CREATE FUNCTION assert_complete_response() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -551,7 +711,7 @@ def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harne
 
 def test_unsupported_response_media_type_fails(app: Harness) -> None:
     """不将协议之外的媒体类型误认成完整模型响应。"""
-    app.response_type = "text/event-stream"
+    app.response_type = "application/json"
     app.start(worker=True)
     conversation = app.create()
     assert app.send(conversation).status_code == 202

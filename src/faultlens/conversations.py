@@ -8,6 +8,8 @@ from fastapi import HTTPException
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
+from faultlens.realtime import cursor, scope_snapshot
+
 
 def create_conversation(pool: ConnectionPool[Any]) -> dict[str, Any]:
     """创建持久化会话。
@@ -51,11 +53,10 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     """
     with pool.connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        if not conn.execute("SELECT id FROM conversations WHERE id=%s", (conversation_id,)).fetchone():
-            raise HTTPException(404, "会话不存在")
+        scope = scope_snapshot(conn, conversation_id)
         messages = conn.execute("SELECT id,role,content,seq FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
         turns = conn.execute("SELECT id,status,user_message_id,assistant_message_id,error_code,error_message FROM turns WHERE conversation_id=%s ORDER BY created_at,id", (conversation_id,)).fetchall()
-        return {"id": conversation_id, "messages": messages, "turns": turns}
+        return {"id": conversation_id, "messages": messages, "turns": turns, "cursor": cursor(scope)}
 
 
 def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, sensitive_processed: bool = False) -> dict[str, Any]:

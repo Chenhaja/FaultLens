@@ -1,4 +1,4 @@
-# Python 3.12；由本项目虚拟环境验证的精确运行依赖。
+# Python 3.12.16；由 faultlens Conda 环境验证的精确运行依赖。
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
@@ -27,3 +27,16 @@ typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6
 uvicorn==0.55.0
+# 官方本地 tokenizer 与固定 JSON 模板渲染；不启用远程代码或在线工件加载。
+filelock==4.3.3
+fsspec==2026.9.0
+hf-xet==1.8.0
+huggingface-hub==2.6.0
+httpcore2==2.17.1
+httpx2==2.17.1
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+PyYAML==6.0.4
+tokenizers==0.23.3
+tqdm==4.70.1
+truststore==0.10.5
