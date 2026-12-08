@@ -13,7 +13,7 @@
 
 **状态：#24 `completed`；#25 当前实施中；父规格 #18 仍 OPEN。GitHub task graph 当前已有多个可实施前沿票。**
 
-- 当前 canonical integration tip（最近一次复核）：`12be962ea07791117b352d9c846ee4a7852ed77d`。checkpoint 仅由 `0f0c294`、`12be962` 两个进度文档提交推动；其余 research/deploy/prototype 用户未提交文件仍保留。
+- checkpoint reconciliation commit: `8322034`; absolute canonical record and `integration/first-release` HEAD aligned immediately after commit. New Loki ticket branch should use this integration tip or a subsequent tip.
 - #19–#23 产品基线为 `ce66442880a1e026e7ebec98e632491495b39386`。#24 代码合并链：`1c3f8c2`、`6bbf2bf`、`7b31ff3`/`6fb23d1`、`d6771ed`；canonical #24 最终验收见下文。
 - #24 已 CLOSED。#25/#26/#27/#28/#29/#31/#32 的所有前置均已 CLOSED，是按 GitHub 状态图计算出的当前 ready 前沿；#25 当前已启动实施。#30 等待 #27/#28/#29；#33 等待 #32；#34 等待 #27/#28；#35 等待 #34；#36 等待 #20/#25/#26/#30/#31/#33/#35。父 #18 仍 OPEN。
 - 对依赖的规则：`blocked_by` 关系说明依赖边；前置 issue 已 CLOSED 即满足该依赖，即使 GitHub 残留 edge/summary 暂未更新也不应将其视为未满足。发现 body/edge 与状态不一致时核验 issue state 和 dependency API，清理 stale edge 并同步 body，不因此阻塞合法前沿票。#24 的历史 stale #23 edge 已按授权删除；#25 当前 dependency endpoint 为空，正文已改为 None。
