@@ -18,8 +18,8 @@ interface Turn {
 }
 interface Conversation { id: string; messages: Message[]; turns: Turn[]; cursor: string }
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string }
-interface InvestigationToolCall { id: string; call_id: string; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
-interface InvestigationEvidence { id: string; source: string; target: string; observed_at: string | null; executed_at: string; query: string | null; unit: string | null; completeness: string; warnings: string[]; sensitive_processed: boolean }
+interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
+interface InvestigationEvidence { id: string; source: string; target: string; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string; warnings: string[]; sensitive_processed: boolean }
 interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
 interface Fragment { turn_id: string; attempt_id: string; sequence: number; text: string; phase: string; unavailable?: boolean }
 
@@ -459,7 +459,7 @@ export default function App() {
           {investigation.report && <>
             <h2>{investigation.report.conclusion}</h2><p>范围：{investigation.report.coverage}</p>
             <p>确定程度：{investigation.report.certainty === 'conclusive' ? '有依据' : '证据不足'}</p>
-            <h3>依据</h3><ul>{investigation.report.evidence.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            <h3>依据</h3><ul>{investigation.report.evidence.map((item, index) => <li key={index}>{investigation.evidence.some(evidence => evidence.id === item) ? <a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item)}`} target="_blank" rel="noreferrer">证据快照 {item}</a> : item}</li>)}</ul>
             <h3>其他解释</h3><ul>{investigation.report.alternatives.map((item, index) => <li key={index}>{item}</li>)}</ul>
             <h3>信息缺口</h3><ul>{investigation.report.gaps.map((item, index) => <li key={index}>{item}</li>)}</ul>
             <h3>建议</h3><ul>{investigation.report.recommendations.map((item, index) => <li key={index}>{item}</li>)}</ul>

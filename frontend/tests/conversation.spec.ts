@@ -15,6 +15,18 @@ test('用户可直接创建独立调查并刷新读取报告而不创建会话',
   await expect(page.locator('article.user')).toHaveCount(0);
 });
 
+
+test('Prometheus证据报告提供可点击历史快照', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建独立调查' }).click();
+  await page.getByRole('textbox', { name: '调查问题' }).fill('服务为什么变慢？');
+  await page.getByRole('button', { name: '发起调查', exact: true }).click();
+  await expect(page.getByTestId('investigation-report')).toContainText('快照支持当前判断', { timeout: 30_000 });
+  const evidenceLink = page.getByTestId('investigation-report').getByRole('link', { name: /证据快照/ });
+  await expect(evidenceLink).toHaveCount(1);
+  await expect(evidenceLink).toHaveAttribute('href', /\/api\/investigations\/[^/]+\/evidence\/[^/]+/);
+});
+
 test('自然语言问题可交接调查并阅读正式报告后返回会话', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();

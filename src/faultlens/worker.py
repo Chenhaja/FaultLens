@@ -203,9 +203,11 @@ async def run() -> None:
         draft: Any = None
         try:
             safe_context, input_count = policy.process(claimed["model_context"])
-            toolset = [*investigations.PROMETHEUS_TOOLS, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url else [investigations.SUBMIT_REPORT_TOOL]
+            toolset: list[dict[str, Any]] = [*investigations.PROMETHEUS_TOOLS, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url else [investigations.SUBMIT_REPORT_TOOL]
             messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS}, *safe_context]
             repair_attempts = 0
+            model_round = 1
+            observations_allowed = True
             while True:
                 if investigations.is_cancelled(pool, identifier):
                     with pool.connection() as conn:
@@ -214,6 +216,10 @@ async def run() -> None:
                 response = await complete(settings, messages, tools=toolset)
                 response, output_count = policy.process(response)
                 response = validate_response(response)
+                if investigations.is_cancelled(pool, identifier):
+                    with pool.connection() as conn:
+                        conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
+                    return
                 if response["choices"][0]["finish_reason"] != "tool_calls":
                     raise ModelFailure("missing_agent_report")
                 calls = response["choices"][0]["message"]["tool_calls"]
@@ -229,11 +235,12 @@ async def run() -> None:
                 agent_message.setdefault("content", None)
                 if name in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"}:
                     try:
-                        tool_result = await asyncio.to_thread(investigations.execute_prometheus_tool, pool, identifier, call["id"], name, arguments, settings, policy)
+                        tool_result = await asyncio.to_thread(investigations.execute_prometheus_tool, pool, identifier, call["id"], name, arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
                     except (PrometheusFailure, SensitiveFailure, ValueError) as exc:
                         code = exc.code if isinstance(exc, PrometheusFailure) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_prometheus_arguments"
-                        tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, call["id"], name, arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False})
+                        tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, call["id"], name, arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, model_round=model_round)
                     messages.extend([agent_message, {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}])
+                    model_round += 1
                     continue
                 if name != "submit_report" or set(arguments) != {"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}:
                     raise ModelFailure("unsupported_investigation_tool")
@@ -244,11 +251,14 @@ async def run() -> None:
                     if repair_attempts:
                         raise
                     repair_attempts = 1
+                    observations_allowed = False
+                    toolset = [tool for tool in toolset if tool["function"]["name"] not in {"prometheus_query", "prometheus_discover"}]
                     investigations.save_draft(pool, identifier, job_id, draft)
                     messages.extend([
                         agent_message,
                         {"role": "tool", "tool_call_id": call["id"], "content": "报告结构或引用校验失败。请只修正报告字段和已有 evidence_id；不允许新增观测或材料。"},
                     ])
+                    model_round += 1
                     continue
                 report_id = investigations.complete(pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier))
                 logger.info("Agent 调查报告已验证并保存", extra={

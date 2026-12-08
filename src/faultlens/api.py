@@ -284,7 +284,6 @@ def create_app() -> FastAPI:
             "bounds": {
                 "timeout_seconds": settings.prometheus_timeout,
                 "max_response_bytes": settings.prometheus_max_response,
-                "max_range_seconds": settings.prometheus_max_range,
                 "max_points": settings.prometheus_max_points,
             } if settings.prometheus_url else None,
         }

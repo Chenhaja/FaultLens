@@ -16,6 +16,7 @@ import psycopg
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from test_conversation_http import Harness  # noqa: E402
+from test_prometheus_http import PrometheusFixture  # noqa: E402
 
 
 def run_large_answer(app: Harness, env: dict[str, str], cli: Path, config: Path, expired_sequence: int | None = None) -> None:
@@ -81,8 +82,13 @@ def run() -> None:
     os.environ.setdefault("PGPASSFILE", str(Path.home() / ".pgpass"))
     with tempfile.TemporaryDirectory(prefix="faultlens-browser-") as directory:
         app = Harness(Path(directory))
+        prometheus = PrometheusFixture()
         try:
             app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "262144"
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+            app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
             app.start(worker=True)
             env = dict(os.environ, FAULTLENS_BROWSER_URL=app.origin,
                        FAULTLENS_AUTH_USER=app.env["FAULTLENS_AUTH_USER"],
@@ -164,6 +170,27 @@ def run() -> None:
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "用户可直接创建独立调查"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == investigation_calls_before + 1
+            app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+            app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+            app.replies = [
+                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "browser-prom-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+                }]}}]},
+                lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "browser-prom-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                        "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断", "evidence": [json.loads(body["messages"][-1]["content"])["evidence_ids"][0]],
+                        "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
+                    })},
+                }]}}]},
+            ]
+            prometheus_calls_before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "Prometheus证据报告"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == prometheus_calls_before + 2
+            assert len(prometheus.calls) == 1
             app.replies = [
                 {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
                     "id": "browser-create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "未提供现场观测"})},
@@ -181,14 +208,15 @@ def run() -> None:
                             "--grep", "自然语言问题可交接调查"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == investigation_calls_before + 2
             assert not app.reply_overflow
-            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 36,
-                              "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "shared_scenarios": 4,
+            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 37,
+                              "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "issue24_scenarios": 1, "shared_scenarios": 4,
                               "model_stub_calls": len(app.calls), "shared_baseline_stub_calls": 3,
                               "issue20_additional_stub_calls": realtime_calls - 3,
                               "issue21_additional_stub_calls": issue21_calls - realtime_calls,
                               "issue23_additional_stub_calls": len(app.calls) - issue21_calls,
                               "paid_model_calls": 0}, ensure_ascii=False), flush=True)
         finally:
+            prometheus.close()
             app.close()
 
 

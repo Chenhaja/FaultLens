@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -105,7 +106,7 @@ PROMETHEUS_TOOLS = [
             "description": "读取当前调查已保存的 Prometheus 证据快照，不重新查询上游。",
             "parameters": {
                 "type": "object",
-                "properties": {"evidence_id": {"type": "string"}},
+                "properties": {"evidence_id": {"type": "string"}, "cursor": {"type": "integer"}, "limit": {"type": "integer"}},
                 "required": ["evidence_id"],
                 "additionalProperties": False,
             },
@@ -185,12 +186,25 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-def _classify(data: Any) -> str:
+def _classify(data: Any, warnings: list[str] | None = None) -> str:
+    if warnings:
+        return "partial"
     if isinstance(data, dict) and isinstance(data.get("result"), list):
         return "empty" if not data["result"] else "complete"
     if isinstance(data, list):
         return "empty" if not data else "complete"
     return "complete"
+
+
+def _bounded_snapshot(value: Any, cursor: int = 0, limit: int = 1200) -> dict[str, Any]:
+    """按 JSON 字符定位读取；每页有硬上限，完整快照不被改写。"""
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 2000:
+        raise ValueError("证据读取范围无效")
+    encoded = json.dumps(_jsonable(value), ensure_ascii=False, separators=(",", ":"))
+    if cursor > len(encoded):
+        raise ValueError("证据读取游标无效")
+    end = min(cursor + limit, len(encoded))
+    return {"format": "json_fragment", "text": encoded[cursor:end], "cursor": cursor, "next_cursor": end if end < len(encoded) else None, "total_characters": len(encoded), "view_partial": cursor > 0 or end < len(encoded)}
 
 
 def execute_prometheus_tool(
@@ -201,30 +215,42 @@ def execute_prometheus_tool(
     arguments: Any,
     settings: Settings,
     policy: SensitivePolicy,
+    *,
+    model_round: int = 1,
+    observations_allowed: bool = True,
 ) -> dict[str, Any]:
     """执行一个受控 Prometheus 调用，并在返回前原子保存结果与证据。"""
-    if tool_name not in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"} or not call_id:
+    if tool_name not in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"} or not call_id or model_round < 1:
         raise ValueError("未授权的调查工具")
+    if tool_name in {"prometheus_discover", "prometheus_query"} and not observations_allowed:
+        raise PrometheusFailure("observation_not_allowed")
     with pool.connection() as conn:
-        previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND call_id=%s", (investigation_id, call_id)).fetchone()
+        state = conn.execute("SELECT status FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
+        if state is None or state["status"] != "running":
+            raise PrometheusFailure("investigation_not_running")
+        previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
         if previous is not None:
             return dict(previous["result"])
     if tool_name == "prometheus_read_evidence":
-        args = _require_keys(arguments, {"evidence_id"}, set())
+        args = _require_keys(arguments, {"evidence_id"}, {"cursor", "limit"})
+        cursor, limit = args.get("cursor", 0), args.get("limit", 100)
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("证据读取范围无效")
         try:
             evidence_id = UUID(args["evidence_id"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("证据标识无效") from exc
         with pool.connection() as conn:
-            row = conn.execute("SELECT id,source,target,observed_at,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
+            row = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
             if row is None:
                 raise ValueError("证据不属于当前调查")
-            result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": _jsonable(dict(row)), "requeried": False}
-            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,'succeeded',%s)", (uuid4(), investigation_id, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
+            snapshot = _bounded_snapshot(dict(row), cursor, limit)
+            result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": snapshot, "next_cursor": snapshot["next_cursor"], "requeried": False}
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,%s,'succeeded',%s)", (uuid4(), investigation_id, model_round, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
             return result
     if settings.prometheus_url is None:
         raise PrometheusFailure("prometheus_unavailable")
-    adapter = PrometheusAdapter(settings.prometheus_url, timeout_seconds=settings.prometheus_timeout, max_response_bytes=settings.prometheus_max_response, max_range_seconds=settings.prometheus_max_range, max_points=settings.prometheus_max_points, username=settings.prometheus_username, password=settings.prometheus_password, bearer_token=settings.prometheus_bearer_token, allow_egress=settings.allow_egress)
+    adapter = PrometheusAdapter(settings.prometheus_url, timeout_seconds=settings.prometheus_timeout, max_response_bytes=settings.prometheus_max_response, max_points=settings.prometheus_max_points, username=settings.prometheus_username, password=settings.prometheus_password, bearer_token=settings.prometheus_bearer_token, allow_egress=settings.allow_egress)
     if tool_name == "prometheus_discover":
         args = _require_keys(arguments, {"operation"}, {"label", "match", "start", "end"})
         operation = args["operation"]
@@ -260,27 +286,32 @@ def execute_prometheus_tool(
         target, query = "query", args["query"]
     safe, count = policy.process(raw)
     evidence_id, call_record_id = uuid4(), uuid4()
-    result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": safe, "warnings": safe.get("warnings", []) if isinstance(safe, dict) else [], "requeried": True}
+    warnings = safe.get("warnings", []) if isinstance(safe, dict) else []
+    result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": safe, "warnings": warnings, "query_duration_ms": safe.get("duration_ms") if isinstance(safe, dict) else None, "completeness": _classify(safe.get("data") if isinstance(safe, dict) else safe, warnings), "requeried": True}
     with pool.connection() as conn:
         with conn.transaction():
-            existing = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND call_id=%s FOR UPDATE", (investigation_id, call_id)).fetchone()
+            existing = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s FOR UPDATE", (investigation_id, model_round, call_id)).fetchone()
             if existing is not None:
                 return dict(existing["result"])
-            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,'succeeded',%s)", (call_record_id, investigation_id, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
-            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_at,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'prometheus',%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, _parse_time(args.get("at")) if tool_name == "prometheus_query" and args.get("mode") == "instant" else None, query, None, _classify(safe.get("data") if isinstance(safe, dict) else safe), Jsonb(safe), Jsonb(safe.get("warnings", []) if isinstance(safe, dict) else []), count > 0))
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,%s,'succeeded',%s)", (call_record_id, investigation_id, model_round, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
+            observed_at = _parse_time(args.get("at")) if tool_name == "prometheus_query" and args.get("mode") == "instant" else None
+            observed_start = _parse_time(args.get("start")) if tool_name == "prometheus_query" and args.get("mode") == "range" else observed_at
+            observed_end = _parse_time(args.get("end")) if tool_name == "prometheus_query" and args.get("mode") == "range" else observed_at
+            step_seconds = float(args["step_seconds"]) if tool_name == "prometheus_query" and args.get("mode") == "range" else None
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'prometheus',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, observed_at, observed_start, observed_end, step_seconds, result["query_duration_ms"], query, None, result["completeness"], Jsonb(safe), Jsonb(warnings), count > 0))
     return result
 
 
-def record_tool_failure(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, tool_name: str, arguments: Any, result: dict[str, Any]) -> dict[str, Any]:
+def record_tool_failure(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, tool_name: str, arguments: Any, result: dict[str, Any], *, model_round: int = 1) -> dict[str, Any]:
     """在把失败结果交给 Agent 前可靠保存工具执行记录。"""
     if tool_name not in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"}:
         raise ValueError("未授权的调查工具")
     with pool.connection() as conn:
         with conn.transaction():
-            previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND call_id=%s FOR UPDATE", (investigation_id, call_id)).fetchone()
+            previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s FOR UPDATE", (investigation_id, model_round, call_id)).fetchone()
             if previous is not None:
                 return dict(previous["result"])
-            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,'failed',%s)", (uuid4(), investigation_id, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,%s,'failed',%s)", (uuid4(), investigation_id, model_round, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
     return result
 
 
@@ -483,7 +514,7 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
 def evidence_detail(pool: ConnectionPool[Any], investigation_id: UUID, evidence_id: UUID) -> dict[str, Any]:
     """读取已保存证据快照；不会重新查询 Prometheus。"""
     with pool.connection() as conn:
-        row = conn.execute("SELECT id,investigation_id,source,target,observed_at,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
+        row = conn.execute("SELECT id,investigation_id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
         if row is None:
             raise HTTPException(404, "证据不存在")
         return dict(row)
@@ -494,7 +525,7 @@ def evidence_listing(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[
     with pool.connection() as conn:
         if conn.execute("SELECT id FROM investigations WHERE id=%s", (investigation_id,)).fetchone() is None:
             raise HTTPException(404, "调查不存在")
-        rows = conn.execute("SELECT id,source,target,observed_at,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
+        rows = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
         return {"investigation_id": investigation_id, "evidence": rows}
 
 
@@ -516,6 +547,6 @@ def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
         if row is None:
             raise HTTPException(404, "调查不存在")
         result = dict(row)
-        result["tool_calls"] = conn.execute("SELECT id,call_id,tool_name,status,result,created_at,completed_at FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY created_at,id", (investigation_id,)).fetchall()
-        result["evidence"] = conn.execute("SELECT id,source,target,observed_at,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
+        result["tool_calls"] = conn.execute("SELECT id,call_id,model_round,tool_name,status,result,created_at,completed_at FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY created_at,id", (investigation_id,)).fetchall()
+        result["evidence"] = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
         return result

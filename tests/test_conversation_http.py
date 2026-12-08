@@ -111,6 +111,8 @@ class Harness:
                         owner.reply_overflow = True
                 try:
                     time.sleep(owner.delay)
+                    if callable(selected_reply):
+                        selected_reply = selected_reply(json.loads(body))
                     if selected_reply is None:
                         payload = b'data: {"error":{"message":"unexpected model call"}}\\n\\ndata: [DONE]\\n\\n'
                         status = 500

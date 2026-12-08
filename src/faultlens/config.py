@@ -71,7 +71,6 @@ class Settings:
     prometheus_bearer_token: str | None = field(default=None, repr=False)
     prometheus_timeout: float = 10.0
     prometheus_max_response: int = 1_000_000
-    prometheus_max_range: int = 7 * 24 * 3600
     prometheus_max_points: int = 2000
 
     @classmethod
@@ -213,7 +212,6 @@ class Settings:
         if not math.isfinite(prometheus_timeout) or not 0 < prometheus_timeout <= 60:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS")
         prometheus_max_response = limit("PROMETHEUS_MAX_RESPONSE_BYTES", 1_000_000)
-        prometheus_max_range = limit("PROMETHEUS_MAX_RANGE_SECONDS", 7 * 24 * 3600)
         prometheus_max_points = limit("PROMETHEUS_MAX_POINTS", 2000)
         if prometheus_max_points < 2:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_MAX_POINTS")
@@ -223,4 +221,4 @@ class Settings:
                    max_input_tokens, max_output_tokens, model_context_tokens, token_reserve, token_counter,
                    concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"), prometheus_url,
                    prometheus_username, prometheus_password, prometheus_bearer_token, prometheus_timeout,
-                   prometheus_max_response, prometheus_max_range, prometheus_max_points)
+                   prometheus_max_response, prometheus_max_points)
