@@ -5,17 +5,17 @@
 - GitHub repository：`Chenhaja/FaultLens`；本地没有配置 Git remote，`gh` 命令始终传 `--repo Chenhaja/FaultLens`。
 - 父规格：#18。当前票：#23，自然语言发起调查并交付首份报告。
 - Integration branch：`integration/first-release`。
-- 最近已记录的集成基线 HEAD：`ce66442880a1e026e7ebec98e632491495b39386`，包含验收关闭的 #19–#23 实现。
+- 最近已记录的集成基线 HEAD：`b62a204491eceb4d79c59e019c770ee1cf2cc48e`。该提交之后的每次 checkpoint 更新均须重新核对真实 HEAD/status。
 - 预期 canonical checkout：`D:/Repo/FaultLens`。通过 `git rev-parse --show-toplevel` 核对；不要把任意 `.claude/worktrees/agent-*` 当作 canonical。
 - #19–#23 基线已由用户授权提交；其余 research、deploy、prototype 及工作辅助文件仍保持未提交/未跟踪，不纳入 #24 ticket worktree。不得 reset、clean、批量覆盖或删除。
 
 ## 当前进度
 
-**状态：#24 `completed`，#25/#26/#27/#31/#32 等依赖 #24 的票现可进入前沿；#24 的 canonical 验收和 GitHub 同步完成。**
+**状态：#24 `completed`；#25 是当前唯一无阻塞 OPEN 实施票；#19–#24 已验收并同步 GitHub。**
 
-- #23 集成基线 commit：`ce66442880a1e026e7ebec98e632491495b39386`，branch `integration/first-release`。该提交只含被授权的 #19–#23 产品基线文件；剩余 research、deploy、prototype 和临时工具差异原样保留。
-- #23 canonical 实测：169 pytest passed；36 browser 场景、23 个模型 HTTP 替身调用、0 次付费调用；mypy、pip check、前端 typecheck/build、diff check 和迁移 wheel 验证通过，详见本 checkpoint 后段。
-- GitHub #23 已发布验收评论并关闭，详见远端同步记录。父规格 #18 仍 OPEN。
+- 当前 integration HEAD：`b62a204491eceb4d79c59e019c770ee1cf2cc48e`，包含 #24 合并和 #25 upstream error checkpoint 记录；剩余 research/deploy/prototype 原有未提交文件保留。
+- #19–#23 产品基线为 `ce66442880a1e026e7ebec98e632491495b39386`。#24 代码合并链：`1c3f8c2`（ticket 实现）、`6bbf2bf`（合并）、`7b31ff3`/`6fb23d1`（review 修复）、`d6771ed`（最终 canonical merge）；canonical final 后 checkpoint/父进度提交已到 `b62a204`。
+- GitHub #24 已发布验收评论并关闭；#25 OPEN，`Blocked by #24` 已解除，是当前唯一无阻塞票。
 
 ## 先前已知实现/审查问题
 
@@ -35,10 +35,9 @@
 
 ## 下一步
 
-1. 按 tracker 核对当前唯一 checkpoint、canonical checkout/branch/HEAD/status 与当前票 GitHub 状态/依赖。
-2. #24 的新实现使用从 integration tip `ce66442880a1e026e7ebec98e632491495b39386` 创建的独立 ticket worktree；先读取该票、研究笔记及实际模块，再按 TDD 实施。canonical 保持用户剩余研究/部署/原型文件不动。
-3. #24 验收完成后先在本 checkpoint 记录真实命令、解释器、PG/API/Worker、外部替身/付费调用结果，再按已授权流程评论并关闭 issue；提交/推送/PR 未授权。
-4. 依赖图推进其余票，最终父规格验收与 review 以实际 GitHub 状态和 canonical 集成成绩为准；不得把 agent worktree 测试成绩算作集成成绩。
+1. 继续 #25 Loki 工具/证据实现；从已保留草稿 worktree `D:/Repo/FaultLens/.claude/worktrees/agent-adda2850` 选择性继承 Loki adapter/config/migration/tool/UI/test 变更，不整文件覆盖、不清理旧 worktree。
+2. #25 ticket 实现完成后先 merge current integration tip，再于 canonical `D:/Repo/FaultLens` 跑完整 backend、browser、mypy、pip、frontend build 和 wheel/migration 验收；记录真实 PostgreSQL/API/Worker 与 Loki/model substitute 边界。
+3. 全部验收通过后更新本 checkpoint/README，发布已授权 GitHub 评论并关闭 #25；任一缺口保留 OPEN 并明确记录。#26/#27/#28/#29/#30/#31/#32/#33/#34/#35/#36 继续按 GitHub dependency graph 推进，不抢未解除阻塞票。
 
 ## GitHub 同步状态
 
@@ -88,7 +87,8 @@
 - 新 ticket worktree：`D:/Repo/FaultLens/.claude/worktrees/issue-24-resume`，branch `ticket/issue-24-prometheus-resume`，基于并已 `git merge --ff-only integration/first-release`；HEAD/integration tip 均为 `53dc3e0b786d1869e9e2935d1cdeba74a1221c1a`。未提交、未 push、未创建 PR 或 GitHub 写操作。
 - 代码来源：从 `agent-ac01df00` 复核并重写 adapter/test 首片；新增 `src/faultlens/prometheus.py`、`migrations/006_prometheus_evidence.sql`、Prometheus 配置、受控 Worker 工具 dispatch、证据/工具调用事务持久化、历史 evidence API、取消门禁和 UI 调用/证据链展示。保留 #19–#23 原有路径；未安装本地 Prometheus。
 - 实际测试解释器：`D:/app/Anaconda3/envs/faultlens/python.exe -s`，`PYTHONNOUSERSITE=1`，`FAULTLENS_TEST_TOKENIZER_PATH=D:/Repo/FaultLens/.local/deepseek-v41`；数据库为测试专用 `faultlens_test`，测试按隔离 schema 执行；模型为本地 HTTP 替身，Prometheus 为测试内标准 HTTP API fixture，付费模型调用 0。
-- #25 first implementer attempt `D:/Repo/FaultLens/.claude/worktrees/agent-a6b3767c` stopped before code edits with upstream proxy error `422 proxy_error: Responses upstream upstream_error: Upstream service temporarily unavailable`; HEAD `66c940a9e3c7a57b2dbcbdb6fc79002967d839ec` (canonical current base), only worktree-local `.claude/` untracked. No product tests, commits, GitHub writes, or claims of progress; preserve worktree and retry with a fresh implementer when upstream is available.
+- 随后的 #25 worktree `D:/Repo/FaultLens/.claude/worktrees/agent-adda2850` 在上游 `500 rate_limit_check_failed` 中断前已写出 Loki adapter、config、migration 007、Worker/API/UI 和标准 HTTP fixture 测试草稿；这些均未提交。新的 continuation `agent-a7acbb7dc4be5326f` 因从 HEAD checkout 的旧 checkpoint 读取到 #23 尚 active 而预检暂停，没有改代码。
+- 用户明确授权自动完成后提交/合并并同步关闭 issue。#25 issue body 已改为 no blocker；dependency API 复核为空数组，虽 issue dependency summary 暂显示一个阻塞计数，不据该缓存字段恢复旧关系。当前最新重试 continuation `agent-a7acbb7dc4be5326f` 仍因 upstream `422 proxy_error` 停在预检，未改代码。保留所有 worktree。
 - Canonical #24 final backend `PYTHONPATH=src PYTHONNOUSERSITE=1 FAULTLENS_TEST_TOKENIZER_PATH=D:/Repo/FaultLens/.local/deepseek-v41 D:/app/Anaconda3/envs/faultlens/python.exe -s -m pytest -q`: **180 passed, 1 warning, 668.73s**. Real dedicated `faultlens_test` PostgreSQL with isolated schemas, API/Worker; model is local HTTP substitute, Prometheus is test-local standard HTTP fixture, paid calls 0.
 - Canonical #24 final frontend/browser: typecheck/build passed; `frontend/tests/run_browser.py`: **37 scenarios passed, 25 model HTTP substitute calls, 0 paid calls**. Includes Prometheus evidence report links, capability view, dynamic evidence, cancellation/revision boundaries. `mypy` 17 files passed; `pip check` and `git diff --check` passed; wheel migrations 001–006 verified.
 - #24 limitations explicitly recorded: no real Prometheus/CNB smoke or real provider compatibility claim; these remain #36/available-environment work. Investigation crash recovery remains #29.
