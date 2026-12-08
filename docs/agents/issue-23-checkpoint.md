@@ -5,18 +5,17 @@
 - GitHub repository：`Chenhaja/FaultLens`；本地没有配置 Git remote，`gh` 命令始终传 `--repo Chenhaja/FaultLens`。
 - 父规格：#18。当前票：#23，自然语言发起调查并交付首份报告。
 - Integration branch：`integration/first-release`。
-- 最近已记录的共同基线 HEAD：`ebfbc753959bb540167cfe8e235c6bc4a957b3cb`。每次恢复都要重新读取 HEAD、分支、checkout 根和工作树状态；这个值不是之后会话的保证。
+- 最近已记录的集成基线 HEAD：`ce66442880a1e026e7ebec98e632491495b39386`，包含验收关闭的 #19–#23 实现。
 - 预期 canonical checkout：`D:/Repo/FaultLens`。通过 `git rev-parse --show-toplevel` 核对；不要把任意 `.claude/worktrees/agent-*` 当作 canonical。
-- 当前代码尚未形成提交；保留所有用户已有未提交文件。不得 reset、clean、批量覆盖、提交或推送。
+- #19–#23 基线已由用户授权提交；其余 research、deploy、prototype 及工作辅助文件仍保持未提交/未跟踪，不纳入 #24 ticket worktree。不得 reset、clean、批量覆盖或删除。
 
 ## 当前进度
 
-**状态：`in_progress`，主集成验收未完成。**
+**状态：#23 `completed`，#24 是当前唯一无阻塞 OPEN 实施票；#23 的验收和 GitHub 同步完成。**
 
-- 隔离实现来源：`D:/Repo/FaultLens/.claude/worktrees/agent-a014e7df`。
-- 主工作区有 #20–#22 与 V4.1 的未提交基底；已经出现部分 #23 文件，但共享 API、worker、App、测试等文件不是源快照的完整增量。上一轮合并代理停止时主目录不完整，之后一度出现 schema 5 migration/调查模块而没有完整 Worker/前端/测试。恢复时必须先跑 `git status` 和针对性文件检查，不能沿用本段的旧快照判断，也不能部署。
-- 源 worktree 最近记录：完整后端 suite **171 passed**；浏览器 **35 scenarios passed / 22 model HTTP stub calls / 0 paid calls**；mypy、pip、frontend typecheck/build、wheel 包含 `investigations.py` 和 migrations 001–005 通过。所有结果只属于源 worktree；绝不能据此声称主集成分支通过。
-- 主工作区的 README 现有 #20–#23 描述与代码工作树曾不一致。恢复后先审定并更新 README，使其准确分开 source 验收和 main 验收。
+- #23 集成基线 commit：`ce66442880a1e026e7ebec98e632491495b39386`，branch `integration/first-release`。该提交只含被授权的 #19–#23 产品基线文件；剩余 research、deploy、prototype 和临时工具差异原样保留。
+- #23 canonical 实测：169 pytest passed；36 browser 场景、23 个模型 HTTP 替身调用、0 次付费调用；mypy、pip check、前端 typecheck/build、diff check 和迁移 wheel 验证通过，详见本 checkpoint 后段。
+- GitHub #23 已发布验收评论并关闭，详见远端同步记录。父规格 #18 仍 OPEN。
 
 ## 先前已知实现/审查问题
 
@@ -34,19 +33,19 @@
 - 当前没有接入观测/遥测材料工具（后续 #24 范围）。报告是 Agent 基于用户/会话输入生成的有限 slice，不等于执行了现场取证。
 - 真实 DeepSeek 调查决策、工具协议兼容与诊断质量尚未验证。V4.1 是 tokenizer/serializer 的本地 token 估算，不是供应商 usage 或硬上界。
 
-## 下一步（必须按顺序）
+## 下一步
 
-1. 读取根 `CLAUDE.md`、本 tracker 和本 checkpoint；核对 checkout root、branch、HEAD、status，以及 GH #18/#23 当前只读状态。若 GH 读取失败，记 `sync_status: unavailable` 并暂停远端判断；不发评论。
-2. 逐文件比较主工作区与隔离 source 的调查增量，移植 `investigations.py`、005 migration 和 worker/API/queue/DB/history/frontend/test 增量；保留 main 特有的 #20–#22 SSE、worker admission/finally、token计量、敏感处理和竞态测试。不能直接覆盖共享整文件。
-3. 修复/确认上列已知问题；数据库 ownership 要有复合约束与真实负例测试；报告异常要有安全日志及显式终态。
-4. 在 canonical 主工作区运行完整 pytest、浏览器 runner、mypy、pip check、frontend typecheck/build、diff check 和 wheel migration inclusion。报告准确 interpreter/环境、真实 PG/API/Worker、model stub 数、paid calls=0；不得复制源 worktree 成绩冒充 main 成绩。
-5. 只读独立 review 后更新本 checkpoint 和 README；若没有全部完成，保持 `in_progress`。没有用户授权时不写 GH issue、不关票、不 commit/push。
+1. 按 tracker 核对当前唯一 checkpoint、canonical checkout/branch/HEAD/status 与当前票 GitHub 状态/依赖。
+2. #24 的新实现使用从 integration tip `ce66442880a1e026e7ebec98e632491495b39386` 创建的独立 ticket worktree；先读取该票、研究笔记及实际模块，再按 TDD 实施。canonical 保持用户剩余研究/部署/原型文件不动。
+3. #24 验收完成后先在本 checkpoint 记录真实命令、解释器、PG/API/Worker、外部替身/付费调用结果，再按已授权流程评论并关闭 issue；提交/推送/PR 未授权。
+4. 依赖图推进其余票，最终父规格验收与 review 以实际 GitHub 状态和 canonical 集成成绩为准；不得把 agent worktree 测试成绩算作集成成绩。
 
 ## GitHub 同步状态
 
-- 本次 `/implement-spec` 恢复核验：2026-12-07，canonical root `D:/Repo/FaultLens`、branch `integration/first-release`、HEAD `ebfbc753959bb540167cfe8e235c6bc4a957b3cb`，工作树仍有大量未提交文件。刚刚并行只读请求 GitHub REST #18 与 #23 均遇到 TLS handshake timeout；因此当前远端 issue 状态无法核实。按 `CLAUDE.md` 暂停整个 #18 task graph 的 implement-spec，不猜测当前 frontier，也不启动 implementer。
-- GitHub 写入：`sync_status: not-authorized`。不自动发布评论、改写 issue、关闭票或建 PR。
-- 主工作区仍未整合 #23；现有文件状态与下文此前记录一致，任何后续 session 仍须重新运行 `git status`。
+- #19 已关闭，评论状态/产品验收见此前记录；#20/#21/#22 已关闭并分别发布验收评论。
+- #23 已在 2026-12-07 发布 canonical 验收评论 https://github.com/Chenhaja/FaultLens/issues/23#issuecomment-7484768370，并通过 REST PATCH 关闭；`gh issue view` 复核 CLOSED，关闭时间 2026-12-07 14:15:16Z。
+- #24 当前 OPEN，前置 #23 已关闭。#18 仍 OPEN；勿由 #23 关闭推断父规格完成。
+- 本会话授权范围：逐票验收后发布评论及关闭对应 subissue；未授权创建 PR、push。提交仅有用户后来明确授权的 #19–#23 产品基线 commit `ce66442`。
 
 ## 验收记录
 
@@ -69,7 +68,8 @@
 
 ## 2026-12-07 #23 canonical 集成与验收
 
-- canonical 身份仍为 `D:/Repo/FaultLens` / `integration/first-release` / HEAD `ebfbc753959bb540167cfe8e235c6bc4a957b3cb`；用户既有未提交改动保留，未提交/推送代码。
+- canonical 复核（2026-12-08）：root `D:/Repo/FaultLens`，branch `integration/first-release`，HEAD `ce66442880a1e026e7ebec98e632491495b39386`。#19–#23 基线已提交；研究文档、`deploy/`、`prototype/`、临时工具和 `.claude/` 仍留在原工作区未提交/未跟踪，后续 ticket worktree 不携带这些差异，禁止清理或覆盖。
+- GitHub 只读复核：#18 OPEN；#23 CLOSED；#24 OPEN，前置 #23 CLOSED。#24 为当前唯一无阻塞实施票。
 - 复用已校验 V4.1 tokenizer：revision `314113f8a7dadb388215396ba5fbee2c610a04d6`、SHA256 `c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b`；目标 `.local/deepseek-v41` 为忽略目录。保持本地估算保护，不宣称供应商实际 usage 或硬上界。
 - 修复 schema 5 连接池版本门禁及 queue 三返回值调用；实现流式 tool call 拼装、受控调查交接和报告 worker、历史报告关联、独立调查幂等 API/UI、报告单次 Agent 修正/失败收敛、调查报告导航和独立调查可选快捷入口。`call_id` 不再复用全局 `request_id`；历史旧工具调用按当前完整上下文计量但不重新暴露旧工具 schema；调查失败草稿在一次修正前持久保存。
 - 最终后端命令 `PYTHONNOUSERSITE=1 FAULTLENS_TEST_TOKENIZER_PATH=D:/Repo/FaultLens/.local/deepseek-v41 D:/app/Anaconda3/envs/faultlens/python.exe -s -m pytest -q`：**169 passed, 1 warning, 607.51s**。使用真实 `faultlens_test` PostgreSQL、API 与原生 Worker，模型端为本地 HTTP 替身，付费模型调用 0。
@@ -78,4 +78,7 @@
 - review：Standards 发现一次报告修正前草稿仅在内存中；已在 correction attempt 前保存草稿。Spec 发现独立调查 API 缺少 UI 创建入口；已加入非必选快捷入口，普通会话自然语言自动路由仍可用。对“元数据校验”意见：报告精确字段集、确定度/终态映射和材料引用检查已覆盖当前无观测 slice；证据集合为空，任何非空引用 fail-fast；未宣称存在现场材料。
 - 意外临时产物记录：为检查 wheel 误将 `.scratch/review22-wheel/faultlens-0.1.0-py3-none-any.whl` 作为输出目录构建，覆盖了原 38,921-byte 临时 wheel；现有目录内容已变为 #23 wheel。未覆盖源码或业务数据。最终 #23 wheel 放在新的 `.scratch/issue23-final-wheel/`。此前 wheel 无副本可恢复，本 checkpoint 明确记录此事。
 - 父规格任务图同步：通过 `gh api repos/Chenhaja/FaultLens/issues?state=all&per_page=100` 读到 #19–#23 已 CLOSED；#24–#36 OPEN；#24「Prometheus 指标调查与证据回查」`Blocked by #23` 已解除，是当前唯一无阻塞的实施票。#25/#27/#31/#32 依赖 #24；#28/#29 还依赖已关闭的 #21/#22 及 #24；其余继续按各票依赖链推进。#18 和设计地图 #2 仍 OPEN。
-- `/implement-spec` 下一票 #24 前的工作树限制：canonical 现有 #19–#23 基线以及研究/部署/配置等内容均未提交，而标准 ticket worktree 只从 HEAD 创建，不含这些变化。未经用户明确授权，不提交共享基线；未经批准也不把当前 worktree 补丁猜测性复制到 ticket worktree。暂停 implementer，先请用户决定是否允许将选定的已验收产品基线提交到 `integration/first-release`（仅暂存 #19–#23 相关文件，保留其余未提交工作），再按 ticket worktree 流程处理 #24。
+- #24 远端依赖同步：implementer 只读发现 #24 `dependencies/blocked_by` 仍含已关闭 #23，故先暂停。经用户明确授权后，REST DELETE `repos/Chenhaja/FaultLens/issues/24/dependencies/blocked_by/6805698481` 成功，依赖摘要复核 `blocked_by=0`；随后 PATCH issue body 移除陈旧 blocker 文本并改为 `None — issue #23 is complete`，`gh issue view` 复核 #24 OPEN、文本一致。错误地先用 issue number `23` 而非数据库 issue ID 请求返回 404，未产生副作用；后续以正确 ID 成功。
+- #24 首次 implementer worktree `D:/Repo/FaultLens/.claude/worktrees/agent-ad9a4e4d` 只读发现 issue body 仍有 stale blocker 后暂停，未改代码；第二次 `D:/Repo/FaultLens/.claude/worktrees/agent-a683d1f0` 也未改代码，因 ticket worktree 中 checkpoint 是 HEAD 旧版本、仍显示 #23 active，且读取 ADR 时遇到异常而暂停；其 `.claude/settings.local.json` 保持未动。
+- 用户已确认测试 seam：测试内 Prometheus HTTP API 替身使用标准 API 响应 fixture；不安装/依赖本地 Prometheus，测试仍走真实 PG/API/Worker；真实 CNB/Prometheus smoke 留到 #36/有环境时执行；其他中间件各按自己的 API 合同使用小型 fixture，不建设通用 fake service。
+- 部分 #24 实现 worktree `D:/Repo/FaultLens/.claude/worktrees/agent-a56bb619/.claude/worktrees/issue-24` branch `worktree-issue-24`、HEAD `ce66442880a1e026e7ebec98e632491495b39386`，只完成 adapter/TDD 首片；`src/faultlens/prometheus.py`、`tests/test_prometheus.py` 未提交，3 个 HTTPX MockTransport 测试通过，未连接 PG/API/Worker/Prometheus/模型。worktree 保留；fresh continuation 必须读取并继承这两文件，不能清理或遗失。
