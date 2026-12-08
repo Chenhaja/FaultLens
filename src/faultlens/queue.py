@@ -9,30 +9,31 @@ from procrastinate.tasks import Task
 from faultlens.config import Settings
 
 
-def create_queue(settings: Settings, execute: Any = None) -> tuple[procrastinate.App, Task[Any, Any, Any]]:
-    """注册唯一普通会话任务及显式禁止重试。
+def create_queue(settings: Settings, execute: Any = None, execute_investigation: Any = None) -> tuple[procrastinate.App, Task[Any, Any, Any], Task[Any, Any, Any]]:
+    """注册会话及独立调查任务，均显式禁止队列自动重试。
 
     Args:
         settings: 部署配置。
-        execute: 仅 Worker 进程提供的实际执行函数。
+        execute: 仅 Worker 提供的会话执行函数。
+        execute_investigation: 仅 Worker 提供的调查执行函数。
 
     Returns:
-        原生队列应用与任务定义。
+        原生队列应用、会话任务与调查任务。
     """
     app = procrastinate.App(connector=procrastinate.PsycopgConnector(conninfo=settings.dsn))
 
-    @app.task(name="faultlens.answer", queue="conversations", retry=False)
-    async def answer(turn_id: str) -> None:
-        """将已持久化处理交给 Worker 执行。
-
-        Args:
-            turn_id: 已在接收事务保存的处理标识。
-
-        Raises:
-            RuntimeError: API 进程错误执行任务。
-        """
+    @app.task(name="faultlens.answer", queue="conversations", retry=False, pass_context=True)
+    async def answer(context: procrastinate.JobContext, turn_id: str) -> None:
+        """将持久会话任务交给 Worker 执行。"""
         if execute is None:
             raise RuntimeError("HTTP 进程禁止执行模型任务")
-        await execute(turn_id)
+        await execute(turn_id, context.job.id)
 
-    return app, answer
+    @app.task(name="faultlens.investigate", queue="investigations", retry=False, pass_context=True)
+    async def investigate(context: procrastinate.JobContext, investigation_id: str) -> None:
+        """将持久调查任务交给 Worker 执行。"""
+        if execute_investigation is None:
+            raise RuntimeError("HTTP 进程禁止执行调查任务")
+        await execute_investigation(investigation_id, context.job.id)
+
+    return app, answer, investigate

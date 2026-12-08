@@ -1,14 +1,18 @@
-"""独立原生 Procrastinate Worker，无模型自动重试与中断恢复。"""
+"""独立原生 Worker；执行身份围栏与本机监督退出证明配合。"""
 from __future__ import annotations
 
+from contextlib import suppress
 import asyncio
+import json
 import logging
 import sys
 import time
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from faultlens import investigations
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
@@ -16,6 +20,7 @@ from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
+from faultlens.supervisor import register_worker
 
 logger = logging.getLogger("faultlens.worker")
 
@@ -31,30 +36,103 @@ async def run() -> None:
     settings = Settings.load()
     policy = SensitivePolicy(settings)
     pool = create_pool(settings)
+    try:
+        worker_run_id = register_worker(pool)
+    except BaseException:
+        pool.close()
+        raise
 
-    def fail(turn_id: str, code: str) -> None:
-        """在成功事务回滚后单独持久化固定安全失败原因。"""
+    def owned(conn: Any, turn_id: str, attempt_id: UUID) -> dict[str, Any] | None:
+        """在每个调用和写入边界检查 attempt 与未退出 worker 身份。"""
+        row = conn.execute("SELECT t.id,t.status FROM turns t JOIN worker_runs w ON w.id=t.worker_run_id WHERE t.id=%s AND t.attempt_id=%s AND t.worker_run_id=%s AND w.exited_at IS NULL AND w.reconciled_at IS NULL", (turn_id, attempt_id, worker_run_id)).fetchone()
+        return dict(row) if row is not None else None
+
+    def fail(turn_id: str, attempt_id: UUID, code: str) -> None:
+        """仅在成功事务回滚后给当前领取持久化固定安全失败原因。"""
         with pool.connection() as conn:
             conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-            conn.execute("UPDATE turns SET status='failed',error_code=%s,error_message=%s WHERE id=%s AND status='running'", (code, "处理失败，未保存助手回答（" + code + "）", turn_id))
+            if owned(conn, turn_id, attempt_id) is None:
+                return
+            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
+            conn.execute("UPDATE turns SET status='failed',error_code=%s,error_message=%s WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'", (code, "处理失败，未保存助手回答（" + code + "）", turn_id, attempt_id, worker_run_id))
 
-    async def execute(turn_id: str) -> None:
+    def settle_cancel(turn_id: str, attempt_id: UUID) -> None:
+        """仅在本地调用已退出且仍持有当前身份时收敛取消。"""
+        with pool.connection() as conn:
+            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
+            if owned(conn, turn_id, attempt_id) is None:
+                return
+            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
+        logger.info("会话处理已停止", extra={"event": "turn_cancelled", "turn_id": turn_id})
+
+    async def call_until_stopped(turn_id: str, attempt_id: UUID, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+        """轮询取消信号并等待异步调用退出，不等待远端停止证明。
+
+        Args:
+            turn_id: 当前处理尝试身份。
+            attempt_id: 本次领取围栏身份。
+            messages: 允许外发的正式上下文。
+
+        Returns:
+            完整模型产物；已取消时返回空，不生成替代内容。
+
+        Raises:
+            ModelFailure: 模型调用失败。
+            RuntimeError: 处理记录缺失。
+        """
+        calling: asyncio.Task[dict[str, Any]] | None = None
+        try:
+            # 同一会话锁覆盖最后准入和任务创建；清理也必须覆盖事务提交失败。
+            with pool.connection() as conn:
+                conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
+                turn = owned(conn, turn_id, attempt_id)
+                if turn is None:
+                    raise RuntimeError("处理记录缺失")
+                if turn["status"] == "cancelling":
+                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
+                    logger.info("调用准入前已取消", extra={"event": "turn_cancelled", "turn_id": turn_id})
+                    return None
+                if turn["status"] != "running":
+                    raise RuntimeError("处理不再允许模型调用")
+                calling = asyncio.create_task(complete(settings, messages, tools=tools))
+            while True:
+                done, _ = await asyncio.wait({calling}, timeout=0.05)
+                with pool.connection() as conn:
+                    turn = owned(conn, turn_id, attempt_id)
+                if turn is None:
+                    raise RuntimeError("处理记录缺失")
+                if turn["status"] == "cancelling":
+                    calling.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await calling
+                    settle_cancel(turn_id, attempt_id)
+                    return None
+                if done:
+                    return await calling
+        finally:
+            if calling is not None and not calling.done():
+                calling.cancel()
+                with suppress(asyncio.CancelledError):
+                    await calling
+
+    async def execute(turn_id: str, job_id: int) -> None:
         """领取处理，调用模型，并原子提交完整成功产物。
 
         Args:
             turn_id: 处理标识。
+            job_id: 原生领取的任务标识，拒绝旧 job 唤醒新处理。
 
         Raises:
             Exception: 非预期故障安全记录且保存失败后继续向原生队列传播。
         """
         started = time.monotonic()
-        context = {"turn_id": turn_id}
+        context = {"turn_id": turn_id, "worker_run_id": str(worker_run_id), "job_id": job_id}
         logger.info("会话处理开始", extra={"event": "turn_started", **context})
         try:
             attempt_id = uuid4()
             with pool.connection() as conn:
                 conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-                turn = conn.execute("UPDATE turns SET status='running',attempt_id=%s WHERE id=%s AND status='queued' RETURNING conversation_id", (attempt_id, turn_id)).fetchone()
+                turn = conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s AND job_id=%s AND status='queued' AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL AND reconciled_at IS NULL) RETURNING conversation_id", (attempt_id, worker_run_id, turn_id, job_id, worker_run_id)).fetchone()
                 if turn is None:
                     logger.info("处理已经领取或结束，不重复调用模型", extra={"event": "turn_completed", "count": 0, **context})
                     return
@@ -62,7 +140,26 @@ async def run() -> None:
                 messages = conn.execute("SELECT role,content FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
             safe_messages, input_count = policy.process(messages)
-            response = await complete(settings, safe_messages)
+            response = await call_until_stopped(turn_id, attempt_id, safe_messages, [investigations.CREATE_INVESTIGATION_TOOL])
+            if response is None:
+                return
+            if response["choices"][0]["finish_reason"] == "tool_calls":
+                calls = response["choices"][0]["message"]["tool_calls"]
+                if len(calls) != 1 or calls[0]["function"]["name"] != "create_investigation":
+                    raise ModelFailure("unsupported_tool_call")
+                arguments = json.loads(calls[0]["function"]["arguments"])
+                if set(arguments) != {"question", "scope"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "scope")):
+                    raise ModelFailure("invalid_investigation_tool_arguments")
+                agent_message = response["choices"][0]["message"]
+                agent_message.setdefault("content", None)
+                safe_context, tool_count = policy.process(safe_messages + [agent_message])
+                investigations.handoff(
+                    pool, investigation_task, conversation_id, UUID(turn_id), attempt_id, worker_run_id,
+                    calls[0]["id"], arguments["question"], arguments["scope"], safe_context,
+                    input_count + tool_count > 0,
+                )
+                logger.info("调查已可靠创建并交接", extra={"event": "investigation_handed_off", "conversation_id": str(conversation_id), **context})
+                return
             response, output_count = policy.process(response)
             response = validate_response(response)
             content = response["choices"][0]["message"]["content"]
@@ -70,30 +167,94 @@ async def run() -> None:
             save_fragment(pool, turn_id, attempt_id, 2, content, "validated")
             with pool.connection() as conn:
                 conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
-                active = conn.execute("SELECT id FROM turns WHERE id=%s AND status='running' FOR UPDATE", (turn_id,)).fetchone()
-                if active is None:
+                active = owned(conn, turn_id, attempt_id)
+                if active is not None and active["status"] == "cancelling":
+                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
+                    logger.info("取消后返回的产物不发布为回答", extra={"event": "turn_cancelled", **context})
+                    return
+                if active is None or active["status"] != "running":
                     raise RuntimeError("处理不再处于执行状态")
                 row = conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s RETURNING next_seq-1 AS seq", (conversation_id,)).fetchone()
                 if row is None:
                     raise RuntimeError("处理所属会话缺失")
                 message_id = uuid4()
                 conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'assistant',%s,%s)", (message_id, conversation_id, content, row["seq"]))
-                conn.execute("UPDATE turns SET response=%s,assistant_message_id=%s,status='succeeded',sensitive_processed=sensitive_processed OR %s WHERE id=%s", (Jsonb(response), message_id, input_count + output_count > 0, turn_id))
+                conn.execute("UPDATE turns SET response=%s,assistant_message_id=%s,status='succeeded',sensitive_processed=sensitive_processed OR %s WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'", (Jsonb(response), message_id, input_count + output_count > 0, turn_id, attempt_id, worker_run_id))
         except (ModelFailure, SensitiveFailure) as exc:
             code = exc.code if isinstance(exc, ModelFailure) else "sensitive_processing_failed"
-            fail(turn_id, code)
+            fail(turn_id, attempt_id, code)
             logger.warning("会话处理失败，无重试或替代回答", exc_info=True, extra={"event": "turn_failed", "error_code": code, "duration_ms": round((time.monotonic()-started)*1000), **context})
             return
         except Exception:
             logger.exception("会话处理发生非预期错误", extra={"event": "turn_failed", "error_code": "internal_error", **context})
-            fail(turn_id, "internal_error")
+            fail(turn_id, attempt_id, "internal_error")
             raise
         logger.info("会话处理及完整产物保存完成", extra={"event": "turn_completed", "duration_ms": round((time.monotonic()-started)*1000), "count": 1, "output_bytes": len(content.encode()), **context})
 
-    queue, _ = create_queue(settings, execute)
+    async def execute_investigation(investigation_id: str, job_id: int) -> None:
+        """领取独立调查并提交 Agent 实际生成的正式报告。"""
+        identifier = UUID(investigation_id)
+        context = {"investigation_id": investigation_id, "job_id": job_id}
+        claimed = investigations.claim(pool, identifier, job_id)
+        if claimed is None:
+            return
+        started = time.monotonic()
+        draft: Any = None
+        try:
+            safe_context, input_count = policy.process(claimed["model_context"])
+            messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS}, *safe_context]
+            for correction in range(2):
+                response = await complete(settings, messages, tools=[investigations.SUBMIT_REPORT_TOOL])
+                response, output_count = policy.process(response)
+                response = validate_response(response)
+                if response["choices"][0]["finish_reason"] != "tool_calls":
+                    raise ModelFailure("missing_agent_report")
+                calls = response["choices"][0]["message"]["tool_calls"]
+                if len(calls) != 1 or calls[0]["function"]["name"] != "submit_report":
+                    raise ModelFailure("unsupported_investigation_tool")
+                agent_message = response["choices"][0]["message"]
+                agent_message.setdefault("content", None)
+                draft, report_count = policy.process(json.loads(calls[0]["function"]["arguments"]))
+                try:
+                    investigations.validate_report(draft, set())
+                except ValueError:
+                    if correction:
+                        raise
+                    investigations.save_draft(pool, identifier, job_id, draft)
+                    messages.extend([
+                        agent_message,
+                        {"role": "tool", "tool_call_id": calls[0]["id"], "content": "报告结构或引用校验失败。请只修正报告字段；不允许新增观测或材料。"},
+                    ])
+                    continue
+                report_id = investigations.complete(pool, identifier, job_id, draft, set())
+                logger.info("Agent 调查报告已验证并保存", extra={
+                    "event": "investigation_completed", "report_id": str(report_id),
+                    "sensitive_processed": input_count + output_count + report_count > 0,
+                    "count": 1, "duration_ms": round((time.monotonic()-started)*1000),
+                })
+                return
+            raise ValueError("Agent 报告修正次数耗尽")
+        except (ModelFailure, SensitiveFailure, ValueError) as exc:
+            code = exc.code if isinstance(exc, ModelFailure) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "report_validation_failed"
+            logger.warning("调查未能交付有效报告", exc_info=True, extra={"event": "investigation_failed", "error_code": code, **context})
+            try:
+                investigations.fail(pool, identifier, job_id, code, draft)
+            except Exception:
+                logger.exception("调查失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": code, **context})
+                raise
+        except Exception:
+            logger.exception("调查执行异常，尝试收敛为显式失败", extra={"event": "investigation_failed", "error_code": "investigation_execution_failed", **context})
+            try:
+                investigations.fail(pool, identifier, job_id, "investigation_execution_failed", draft)
+            except Exception:
+                logger.exception("调查异常失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": "investigation_execution_failed", **context})
+                raise
+            raise
+
+    queue, _, investigation_task = create_queue(settings, execute, execute_investigation)
     try:
         async with queue.open_async():
-            await queue.run_worker_async(queues=["conversations"], concurrency=settings.conversation_concurrency)
+            await queue.run_worker_async(queues=["conversations", "investigations"], concurrency=settings.conversation_concurrency)
     finally:
         pool.close()
 

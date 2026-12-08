@@ -1,50 +1,28 @@
-"""显式准备固定摘要的官方 tokenizer，仅保存两个 JSON 工件。"""
+"""显式从本地审核工件准备固定 V4.1 词表，绝不联网或保存 Python。"""
 from __future__ import annotations
 
 import argparse
-import hashlib
-import io
 import json
 from pathlib import Path
-import zipfile
 
-import httpx
-
-from faultlens.tokens import ARCHIVE_SHA256, FILE_SHA256, TOKENIZER_URL, load_tokenizer, validate_data
-
-MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+from faultlens.tokens import FILE_SHA256, load_tokenizer, validate_data
 
 
-def prepare_tokenizer(destination: Path) -> None:
-    """下载并校验官方 ZIP，只读取允许的 JSON，不提取或执行 Python 文件。
+def prepare_tokenizer(destination: Path, source: Path) -> None:
+    """从显式本地来源校验并复制白名单数据，验证失败前不写目标。
 
     Args:
-        destination: 存储两个经过校验 JSON 文件的本地目录。
+        destination: 目标数据目录。
+        source: 已下载并审核的固定 V4.1 工件目录。
 
     Raises:
-        ValueError: 下载过大、ZIP 或 JSON 摘要不匹配、工件无法加载。
-        httpx.HTTPError: 官方下载请求失败。
-        OSError: 本地工件无法写入。
+        ValueError: 文件缺失或摘要不匹配。
+        OSError: 本地工件不能读写。
     """
-    archive = bytearray()
-    with httpx.Client(trust_env=False, follow_redirects=False, timeout=60) as client:
-        with client.stream("GET", TOKENIZER_URL) as response:
-            response.raise_for_status()
-            for chunk in response.iter_bytes():
-                if len(archive) + len(chunk) > MAX_ARCHIVE_BYTES:
-                    raise ValueError("官方 tokenizer ZIP 超过准备限额")
-                archive.extend(chunk)
-    if hashlib.sha256(archive).hexdigest() != ARCHIVE_SHA256:
-        raise ValueError("官方 tokenizer ZIP 摘要不匹配")
-    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
-        files = {}
-        for name in FILE_SHA256:
-            member = bundle.getinfo("deepseek_v4_tokenizer/" + name)
-            if member.file_size > MAX_ARCHIVE_BYTES:
-                raise ValueError("官方 tokenizer JSON 超过准备限额")
-            data = bundle.read(member)
-            validate_data(name, data)
-            files[name] = data
+    files = {name: (source / name).read_bytes() for name in FILE_SHA256}
+    for name, data in files.items():
+        validate_data(name, data)
+    load_tokenizer(source)
     destination.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         (destination / name).write_bytes(data)
@@ -52,18 +30,18 @@ def prepare_tokenizer(destination: Path) -> None:
 
 
 def main() -> None:
-    """执行显式联网准备命令，输出固定工件摘要；不读取模型凭证或部署配置。
+    """执行显式离线准备，不读取模型凭证或部署配置。
 
     Raises:
         ValueError: 工件校验失败。
-        httpx.HTTPError: 官方下载失败。
-        OSError: 本地写入失败。
+        OSError: 本地工件不能读写。
     """
-    parser = argparse.ArgumentParser(description="准备固定官方 V4 tokenizer JSON（不调用模型 API）")
-    parser.add_argument("--destination", type=Path, default=Path(".local/deepseek-v4"))
+    parser = argparse.ArgumentParser(description="离线准备固定官方 V4.1 tokenizer 数据")
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--destination", type=Path, required=True)
     args = parser.parse_args()
-    prepare_tokenizer(args.destination)
-    print(json.dumps({"archive_sha256": ARCHIVE_SHA256, "files_sha256": FILE_SHA256}))
+    prepare_tokenizer(args.destination, args.source)
+    print(json.dumps({"files_sha256": FILE_SHA256}))
 
 
 if __name__ == "__main__":

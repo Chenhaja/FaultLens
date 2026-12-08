@@ -159,7 +159,7 @@ class Settings:
             raise ValueError("会话执行并发必须为 1 到 4")
         model_name = required("MODEL_NAME")
         if model_name != "deepseek-flash":
-            raise ValueError("FAULTLENS_MODEL_NAME 与固定 V4 tokenizer 不匹配")
+            raise ValueError("FAULTLENS_MODEL_NAME 与固定 V4.1 tokenizer 不匹配")
         max_input_tokens = token_limit("MAX_INPUT_TOKENS")
         max_output_tokens = token_limit("MAX_OUTPUT_TOKENS")
         model_context_tokens = token_limit("MODEL_CONTEXT_TOKENS")

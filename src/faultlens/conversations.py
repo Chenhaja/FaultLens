@@ -55,11 +55,96 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         scope = scope_snapshot(conn, conversation_id)
         messages = conn.execute("SELECT id,role,content,seq FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
-        turns = conn.execute("SELECT id,status,user_message_id,assistant_message_id,error_code,error_message FROM turns WHERE conversation_id=%s ORDER BY created_at,id", (conversation_id,)).fetchall()
+        turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
+        latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
+        latest_turn = turns[-1]["id"] if turns else None
+        for turn in turns:
+            turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
         return {"id": conversation_id, "messages": messages, "turns": turns, "cursor": cursor(scope)}
 
 
-def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, sensitive_processed: bool = False) -> dict[str, Any]:
+def _accepted(turn: Any) -> dict[str, Any]:
+    """返回原始接收回执，不把当前执行状态冒充另一接收结果。"""
+    return {"id": turn["id"], "status": "queued", "user_message_id": turn["user_message_id"]}
+
+
+def _retransmission(conn: Any, conversation_id: UUID, submission_id: UUID, fingerprint: str) -> dict[str, Any] | None:
+    """在共同会话锁内先识别重传或身份冲突。"""
+    previous = conn.execute("SELECT id,user_message_id,submission_fingerprint FROM turns WHERE conversation_id=%s AND submission_id=%s", (conversation_id, submission_id)).fetchone()
+    if previous is None:
+        return None
+    if previous["submission_fingerprint"] != fingerprint:
+        raise HTTPException(409, "提交身份已用于不同内容或操作")
+    return _accepted(previous)
+
+
+def _check_gate(conn: Any, conversation_id: UUID) -> None:
+    """发送与重试共用业务门禁，未来调查交接仍从此处检查。"""
+    if conn.execute("SELECT id FROM turns WHERE conversation_id=%s AND status IN ('queued','running','cancelling')", (conversation_id,)).fetchone():
+        raise HTTPException(409, "会话已有活动处理")
+
+
+def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
+    """在共同门禁内接受取消，排队处理直接停止，在途处理等待执行者确认。
+
+    Args:
+        pool: 当前进程连接池。
+        conversation_id: 会话身份。
+
+    Returns:
+        当前处理身份与真实取消进度；无处理时返回空身份。
+
+    Raises:
+        HTTPException: 会话不存在。
+        psycopg.Error: 事务写入失败。
+    """
+    with pool.connection() as conn:
+        if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone() is None:
+            raise HTTPException(404, "会话不存在")
+        turn = conn.execute("SELECT t.id,t.status FROM turns t JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,)).fetchone()
+        if turn is None:
+            return {"id": None, "status": None}
+        if turn["status"] in {"queued", "running"}:
+            status = "cancelled" if turn["status"] == "queued" else "cancelling"
+            conn.execute("UPDATE turns SET status=%s WHERE id=%s", (status, turn["id"]))
+            turn["status"] = status
+        return dict(turn)
+
+
+def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, turn_id: UUID, submission_id: UUID) -> dict[str, Any]:
+    """为仍具资格的失败原消息原子登记新的处理尝试。
+
+    Args:
+        pool: 当前进程连接池。
+        task: 原生会话任务。
+        conversation_id: 会话身份。
+        turn_id: 用户主动选择的失败尝试。
+        submission_id: 本次重试操作的稳定提交身份。
+
+    Returns:
+        新尝试或网络重传的原接收回执。
+
+    Raises:
+        HTTPException: 会话不存在、门禁占用或原消息已失去资格。
+        psycopg.Error: 写入或入队失败，整体回滚。
+    """
+    with pool.connection() as conn:
+        if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone() is None:
+            raise HTTPException(404, "会话不存在")
+        previous = _retransmission(conn, conversation_id, submission_id, "retry:" + str(turn_id))
+        if previous is not None:
+            return previous
+        _check_gate(conn, conversation_id)
+        original = conn.execute("SELECT t.user_message_id,t.attempt_number,t.sensitive_processed FROM turns t JOIN messages m ON m.id=t.user_message_id WHERE t.id=%s AND t.conversation_id=%s AND t.status='failed' AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.conversation_id=t.conversation_id AND n.role='user' AND n.seq>m.seq) AND NOT EXISTS (SELECT 1 FROM turns n WHERE n.user_message_id=t.user_message_id AND n.attempt_number>t.attempt_number)", (turn_id, conversation_id)).fetchone()
+        if original is None:
+            raise HTTPException(409, "原消息不具备重试资格")
+        new_id = uuid4()
+        job_id = task.configure(connection=conn).defer(turn_id=str(new_id))
+        conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status,sensitive_processed,submission_id,submission_fingerprint,retry_of,attempt_number) VALUES (%s,%s,%s,%s,'queued',%s,%s,%s,%s,%s)", (new_id, conversation_id, original["user_message_id"], job_id, original["sensitive_processed"], submission_id, "retry:" + str(turn_id), turn_id, original["attempt_number"] + 1))
+        return _accepted({"id": new_id, "user_message_id": original["user_message_id"]})
+
+
+def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False) -> dict[str, Any]:
     """用同一连接原子保存用户输入、处理与队列任务。
 
     Args:
@@ -67,6 +152,9 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
         task: 原生任务定义。
         conversation_id: 会话标识。
         content: 允许持久化的用户正文。
+        submission_id: 同次发送的稳定身份。
+        fingerprint: 原始正文摘要，用于识别脱敏前内容冲突。
+        sensitive_processed: 正文是否经过敏感处理。
 
     Returns:
         已排队处理标识与输入消息标识。
@@ -81,10 +169,12 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
             row = conn.execute("SELECT next_seq FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "会话不存在")
-            if conn.execute("SELECT id FROM turns WHERE conversation_id=%s AND status IN ('queued','running')", (conversation_id,)).fetchone():
-                raise HTTPException(409, "会话已有活动处理")
+            previous = _retransmission(conn, conversation_id, submission_id, fingerprint)
+            if previous is not None:
+                return previous
+            _check_gate(conn, conversation_id)
             conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user',%s,%s)", (message_id, conversation_id, content, row["next_seq"]))
             conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
             job_id = task.configure(connection=conn).defer(turn_id=str(turn_id))
-            conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status,sensitive_processed) VALUES (%s,%s,%s,%s,'queued',%s)", (turn_id, conversation_id, message_id, job_id, sensitive_processed))
+            conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status,sensitive_processed,submission_id,submission_fingerprint) VALUES (%s,%s,%s,%s,'queued',%s,%s,%s)", (turn_id, conversation_id, message_id, job_id, sensitive_processed, submission_id, fingerprint))
     return {"id": turn_id, "status": "queued", "user_message_id": message_id}

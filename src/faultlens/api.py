@@ -1,4 +1,4 @@
-"""全站认证的普通会话 HTTP 服务，禁止在 HTTP 路径调用模型。"""
+"""全站认证的普通会话与调查 HTTP 服务；HTTP 不调用模型。"""
 import asyncio
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import base64
 import binascii
 import hmac
+import hashlib
 import logging
 import time
 import psycopg
@@ -18,7 +19,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, FileResponse
 from procrastinate.exceptions import ConnectorException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -26,6 +27,7 @@ from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.queue import create_queue
 from faultlens import conversations
+from faultlens import investigations
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging, request_id
 
@@ -33,14 +35,35 @@ logger = logging.getLogger("faultlens.api")
 
 
 class MessageInput(BaseModel):
-    """接收唯一正文内容，拒绝未知协议字段。
+    """接收带稳定身份的正文，拒绝未知协议字段。
 
     Args:
         content: 用户正式文本。
+        submission_id: 同次发送跨网络重传沿用的身份。
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
     content: str
+    submission_id: UUID = Field(strict=False)
+
+
+class InvestigationInput(BaseModel):
+    """接收不伪造会话消息的自然语言调查请求。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    question: str
+    submission_id: UUID = Field(strict=False)
+
+
+class SubmissionInput(BaseModel):
+    """接收主动重试的稳定操作身份。
+
+    Args:
+        submission_id: 同次重试跨网络重传沿用的身份。
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    submission_id: UUID = Field(strict=False)
 
 
 class SiteSecurity(BaseHTTPMiddleware):
@@ -139,15 +162,36 @@ def create_app() -> FastAPI:
     configure_logging()
     settings = Settings.load()
     policy = SensitivePolicy(settings)
-    queue, task = create_queue(settings)
+    queue, task, investigation_task = create_queue(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         """在当前进程管理连接池生命周期。"""
         app.state.pool = create_pool(settings)
+        stop_cleanup = asyncio.Event()
+
+        async def cleanup() -> None:
+            """独立周期清理单批临时记录，失败显式记录后在下一周期重试。"""
+            while not stop_cleanup.is_set():
+                started = time.monotonic()
+                logger.info("临时记录清理开始", extra={"event": "fragment_cleanup_started"})
+                try:
+                    count = await run_in_threadpool(realtime.cleanup_fragments, app.state.pool)
+                except Exception:
+                    logger.exception("临时记录清理失败", extra={"event": "fragment_cleanup_failed"})
+                else:
+                    logger.info("临时记录清理完成", extra={"event": "fragment_cleanup_completed", "count": count, "duration_ms": round((time.monotonic()-started)*1000)})
+                try:
+                    await asyncio.wait_for(stop_cleanup.wait(), timeout=1)
+                except TimeoutError:
+                    continue
+
+        cleanup_task = asyncio.create_task(cleanup())
         try:
             yield
         finally:
+            stop_cleanup.set()
+            await cleanup_task
             app.state.pool.close()
             queue.close()
 
@@ -204,6 +248,28 @@ def create_app() -> FastAPI:
         """
         return conversations.history(request.app.state.pool, conversation_id)
 
+    @app.post("/api/investigations", status_code=202)
+    def create_independent_investigation(body: InvestigationInput, request: Request) -> dict[str, object]:
+        """创建不插入伪造会话消息的独立调查。"""
+        if not settings.allow_egress:
+            raise HTTPException(403, "部署未许可模型外发")
+        if not body.question.strip() or "\x00" in body.question:
+            raise HTTPException(422, "调查问题为空或包含不可保存字符")
+        try:
+            encoded = body.question.encode("utf-8")
+            safe_question, _ = policy.process(body.question)
+        except (UnicodeError, SensitiveFailure):
+            raise HTTPException(422, "调查问题无法按部署规则安全处理") from None
+        if len(encoded) > settings.max_input:
+            raise HTTPException(413, "调查问题超过限额")
+        return investigations.create_independent(request.app.state.pool, investigation_task, body.submission_id,
+            hashlib.sha256(body.question.encode("utf-8")).hexdigest(), safe_question)
+
+    @app.get("/api/investigations/{investigation_id}")
+    def investigation_detail(investigation_id: UUID, request: Request) -> dict[str, object]:
+        """读取调查状态及唯一正式报告。"""
+        return investigations.detail(request.app.state.pool, investigation_id)
+
     @app.get("/api/conversations/{conversation_id}/events")
     async def events(conversation_id: UUID, request: Request, cursor: str | None = None) -> Response:
         """接续当前会话视图，不绑定 Worker 生命周期。
@@ -219,31 +285,52 @@ def create_app() -> FastAPI:
         Raises:
             HTTPException: 游标无效、跨范围或过期。
         """
+        started = time.monotonic()
+        logger.info("实时订阅开始", extra={"event": "sse_started", "method": "GET", "path": "/api/conversations/{conversation_id}/events"})
         position = request.headers.get("last-event-id") or cursor
-        if not position:
-            raise HTTPException(400, "必须提供历史游标")
-        await run_in_threadpool(realtime.read_batch, request.app.state.pool, conversation_id, position)
+        try:
+            if not position:
+                raise HTTPException(400, "必须提供历史游标")
+            await run_in_threadpool(realtime.read_batch, request.app.state.pool, conversation_id, position)
+        except Exception:
+            logger.exception("实时订阅首读失败", extra={"event": "sse_failed", "count": 0, "duration_ms": round((time.monotonic()-started)*1000)})
+            raise
 
         async def stream() -> AsyncIterator[str]:
-            """短事务增量读取后释放连接，断线只结束展示。"""
+            """短事务释放连接，头发送后的错误只记录并结束流，不改写 JSON。"""
             current = position
             seen: dict[tuple[str, str], int] = {}
-            while True:
-                try:
-                    changes, fragments = await run_in_threadpool(realtime.read_batch, request.app.state.pool, conversation_id, current)
-                except HTTPException as exc:
-                    yield realtime.event("reload_required", {"reason": "cursor_expired" if exc.status_code == 410 else "cursor_invalid"})
-                    return
-                for change in changes:
-                    current = change.pop("cursor")
-                    yield realtime.event("change", {**change, "reload": True}, current)
-                for fragment in fragments:
-                    key = (str(fragment["turn_id"]), str(fragment["attempt_id"]))
-                    if fragment["sequence"] > seen.get(key, 0):
-                        seen[key] = fragment["sequence"]
-                        yield realtime.event("fragment", fragment)
-                yield ": keepalive\n\n"
-                await asyncio.sleep(0.2)
+            count = 0
+            failed = False
+            try:
+                while True:
+                    try:
+                        changes, fragments = await run_in_threadpool(realtime.read_batch, request.app.state.pool, conversation_id, current)
+                    except HTTPException as exc:
+                        failed = True
+                        logger.exception("实时订阅游标失效", extra={"event": "sse_failed", "count": count, "duration_ms": round((time.monotonic()-started)*1000)})
+                        yield realtime.event("reload_required", {"reason": "cursor_expired" if exc.status_code == 410 else "cursor_invalid"})
+                        return
+                    for change in changes:
+                        current = change.pop("cursor")
+                        count += 1
+                        yield realtime.event("change", {**change, "reload": True}, current)
+                    for fragment in fragments:
+                        key = (str(fragment["turn_id"]), str(fragment["attempt_id"]))
+                        if fragment["sequence"] > seen.get(key, 0):
+                            seen[key] = fragment["sequence"]
+                            count += 1
+                            yield realtime.event("fragment", fragment)
+                    yield ": keepalive\n\n"
+                    await asyncio.sleep(0.2)
+            except Exception:
+                failed = True
+                logger.exception("实时订阅读取失败，连接结束", extra={"event": "sse_failed", "count": count, "duration_ms": round((time.monotonic()-started)*1000)})
+                # 响应头已经发送；只结束传输，由客户端从最后成功应用游标续接。
+                return
+            finally:
+                if not failed:
+                    logger.info("实时订阅结束", extra={"event": "sse_completed", "count": count, "duration_ms": round((time.monotonic()-started)*1000)})
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
@@ -273,7 +360,40 @@ def create_app() -> FastAPI:
             content, count = policy.process(body.content)
         except SensitiveFailure:
             raise HTTPException(422, "输入无法按部署规则安全处理") from None
-        return conversations.submit(request.app.state.pool, task, conversation_id, content, count > 0)
+        return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256(body.content.encode("utf-8")).hexdigest(), count > 0)
+
+    @app.post("/api/conversations/{conversation_id}/cancel", status_code=202)
+    def cancel(conversation_id: UUID, request: Request) -> dict[str, object]:
+        """接受会话处理取消，不以 HTTP 返回冒充本地已停止。
+
+        Args:
+            conversation_id: 会话身份。
+            request: 已认证请求。
+
+        Returns:
+            取消进度。
+        """
+        return conversations.cancel(request.app.state.pool, conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/turns/{turn_id}/retry", status_code=202)
+    def retry(conversation_id: UUID, turn_id: UUID, body: SubmissionInput, request: Request) -> dict[str, object]:
+        """主动重试失败原消息，不追加用户消息。
+
+        Args:
+            conversation_id: 会话身份。
+            turn_id: 失败尝试身份。
+            body: 稳定重试提交身份。
+            request: 已认证请求。
+
+        Returns:
+            原子接收回执。
+
+        Raises:
+            HTTPException: 部署未批准模型外发或业务拒收。
+        """
+        if not settings.allow_egress:
+            raise HTTPException(403, "部署未许可模型外发")
+        return conversations.retry(request.app.state.pool, task, conversation_id, turn_id, body.submission_id)
 
     @app.get("/{path:path}")
     def static(path: str) -> Response:

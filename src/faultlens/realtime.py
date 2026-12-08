@@ -94,16 +94,58 @@ def event(name: str, data: dict[str, Any], position: str | None = None) -> str:
 
 
 def save_fragment(pool: ConnectionPool[Any], turn_id: str, attempt_id: UUID, sequence: int, text: str, phase: str) -> None:
-    """跨进程保存已安全处理的临时片段，仅清理临时表。
+    """按安全 SSE 字节上限原子保存连续临时片段，不改变正式游标。
 
     Args:
         pool: Worker 连接池。
         turn_id: 当前会话处理。
         attempt_id: 当前生成尝试。
-        sequence: 尝试内递增编号。
+        sequence: 本次保存的起始编号，后续分片使用连续编号。
         text: 完整验证及脱敏后的文本，生成中为空。
         phase: 固定安全进展阶段。
+
+    Returns:
+        无返回值；全部分片在同一事务中保存。
+
+    Raises:
+        ValueError: 元数据或单字符已超出帧上限，无法安全运输。
+    """
+    offset = 0
+    with pool.connection() as conn:
+        while True:
+            data = {"turn_id": turn_id, "attempt_id": attempt_id, "sequence": sequence, "text": "", "phase": phase}
+            if len(event("fragment", data).encode("utf-8")) > 65536:
+                raise ValueError("临时片段元数据超过安全帧上限")
+            # 对实际 JSON 转义及 UTF-8 编码后的完整帧二分，不能按字符数估算。
+            low, high = 0, len(text) - offset
+            while low < high:
+                middle = (low + high + 1) // 2
+                data["text"] = text[offset:offset + middle]
+                if len(event("fragment", data).encode("utf-8")) <= 65536:
+                    low = middle
+                else:
+                    high = middle - 1
+            if low == 0 and offset < len(text):
+                raise ValueError("临时片段无法在安全帧内运输")
+            conn.execute("INSERT INTO temporary_fragments(turn_id,attempt_id,sequence,text,phase) VALUES(%s,%s,%s,%s,%s)", (turn_id, attempt_id, sequence, text[offset:offset + low], phase))
+            offset += low
+            sequence += 1
+            if offset == len(text):
+                break
+
+
+def cleanup_fragments(pool: ConnectionPool[Any]) -> int:
+    """清理单批过期临时记录，不触碰正式变化。
+
+    Args:
+        pool: 当前 API 进程连接池。
+
+    Returns:
+        本批删除数量，最多五百条。
+
+    Raises:
+        psycopg.Error: 清理失败，交由生命周期记录错误。
     """
     with pool.connection() as conn:
-        conn.execute("DELETE FROM temporary_fragments WHERE expires_at<=clock_timestamp()")
-        conn.execute("INSERT INTO temporary_fragments(turn_id,attempt_id,sequence,text,phase) VALUES(%s,%s,%s,%s,%s)", (turn_id, attempt_id, sequence, text, phase))
+        result = conn.execute("DELETE FROM temporary_fragments WHERE ctid IN (SELECT ctid FROM temporary_fragments WHERE expires_at<=clock_timestamp() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)")
+        return int(result.rowcount)

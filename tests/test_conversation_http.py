@@ -19,6 +19,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 import pytest
+from faultlens.investigations import CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, validate_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("FAULTLENS_TEST_DSN", "host=localhost dbname=faultlens_test user=postgres")
@@ -53,6 +54,8 @@ def stream_reply(reply: Any) -> bytes:
     metadata = {key: value for key, value in reply.items() if key != "choices"}
     content = message.get("content")
     delta = {key: value for key, value in message.items() if key != "content"}
+    if "tool_calls" in delta:
+        delta["tool_calls"] = [{"index": index, **call} for index, call in enumerate(delta["tool_calls"])]
     chunks = [{**metadata, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}]
     if isinstance(content, str):
         middle = len(content) // 2
@@ -74,6 +77,8 @@ class Harness:
         self.schema = "test_" + uuid4().hex
         self.calls: list[dict[str, Any]] = []
         self.reply: Any = {"id": "completion-audit", "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "模型审计回答", "reasoning_content": "不应展示的推理"}}]}
+        self.replies: list[Any] | None = None
+        self.reply_overflow = False
         self.delay = 0.0
         self.active_calls = 0
         self.peak_calls = 0
@@ -97,10 +102,22 @@ class Harness:
                 with owner.call_lock:
                     owner.active_calls += 1
                     owner.peak_calls = max(owner.peak_calls, owner.active_calls)
+                    if owner.replies is None:
+                        selected_reply = owner.reply
+                    elif owner.replies:
+                        selected_reply = owner.replies.pop(0)
+                    else:
+                        selected_reply = None
+                        owner.reply_overflow = True
                 try:
                     time.sleep(owner.delay)
-                    payload = owner.raw_reply if owner.raw_reply is not None else stream_reply(owner.reply)
-                    self.send_response(owner.model_status)
+                    if selected_reply is None:
+                        payload = b'data: {"error":{"message":"unexpected model call"}}\\n\\ndata: [DONE]\\n\\n'
+                        status = 500
+                    else:
+                        payload = owner.raw_reply if owner.raw_reply is not None else stream_reply(selected_reply)
+                        status = owner.model_status
+                    self.send_response(status)
                     self.send_header("Content-Type", owner.response_type)
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
@@ -137,7 +154,7 @@ class Harness:
             FAULTLENS_MAX_INPUT_BYTES="2048", FAULTLENS_MAX_CONTEXT_BYTES="4096",
             FAULTLENS_MAX_INPUT_TOKENS="1024", FAULTLENS_MAX_OUTPUT_TOKENS="128",
             FAULTLENS_MODEL_CONTEXT_TOKENS="2048", FAULTLENS_TOKEN_RESERVE="32",
-            FAULTLENS_TOKENIZER_PATH=str(ROOT / ".local" / "deepseek-v4"),
+            FAULTLENS_TOKENIZER_PATH=os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41")),
             FAULTLENS_MAX_RESPONSE_BYTES="4096", FAULTLENS_SENSITIVE_FIELDS='["private_field"]',
             FAULTLENS_SENSITIVE_PATTERNS='["PRIVATE-[0-9]+"]')
         with psycopg.connect(DSN, autocommit=True) as conn:
@@ -193,17 +210,18 @@ class Harness:
         assert response.status_code == 201, response.text
         return str(response.json()["id"])
 
-    def send(self, conversation: str, content: str = "请回答") -> httpx.Response:
+    def send(self, conversation: str, content: str = "请回答", submission_id: str | None = None) -> httpx.Response:
         """通过产品边界提交消息。
 
         Args:
             conversation: 会话标识。
             content: 输入正文。
+            submission_id: 同次提交的稳定身份；缺省代表主动新发送。
 
         Returns:
             实际 HTTP 响应。
         """
-        return self.client.post(f"/api/conversations/{conversation}/messages", json={"content": content})
+        return self.client.post(f"/api/conversations/{conversation}/messages", json={"content": content, "submission_id": submission_id or str(uuid4())})
 
     def history(self, conversation: str, status: str | None = None) -> dict[str, Any]:
         """刷新读取历史，必要时等待处理达到指定状态。
@@ -265,6 +283,308 @@ def app(tmp_path: Path) -> Iterator[Harness]:
         harness.close()
 
 
+@pytest.mark.parametrize("started", [False, True], ids=["pending-task", "started-task"])
+def test_admission_commit_failure_never_sends_model_request(app: Harness, started: bool) -> None:
+    """准入事务真实提交失败后，旧调用退出才允许新发送。
+
+    Args:
+        app: 真实 API、PG 与可审计 HTTP 模型替身。
+        started: 是否用 eager 调度将旧调用推进到首个挂起点。
+    """
+    app.start()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("CREATE TABLE admission_parent (id integer PRIMARY KEY)")
+        conn.execute("CREATE TABLE admission_probe (parent_id integer REFERENCES admission_parent(id) DEFERRABLE INITIALLY DEFERRED)")
+    conversation = app.create()
+    assert app.send(conversation, "提交失败的原消息").status_code == 202
+    # 只在独立 Worker 的第一次准入 SELECT 后制造待提交约束违例；
+    # 不替换事务管理器、COMMIT、队列或模型客户端。
+    app.spawn("worker-commit-failure", ["-c", '''
+import asyncio
+from pathlib import Path
+import sys
+import psycopg
+from faultlens import worker
+
+original_execute = psycopg.Connection.execute
+armed = True
+
+def execute(self, query, params=None, **kwargs):
+    """仅给真实准入事务添加延迟约束违例，保留原生提交路径。"""
+    global armed
+    result = original_execute(self, query, params, **kwargs)
+    if armed and isinstance(query, str) and query.startswith("SELECT t.id,t.status FROM turns t JOIN worker_runs"):
+        armed = False
+        original_execute(self, "INSERT INTO admission_probe(parent_id) VALUES (%s)", (1,))
+    return result
+
+psycopg.Connection.execute = execute
+if sys.argv[1] == "started":
+    audit = Path(sys.argv[2])
+    original_complete = worker.complete
+    original_run = worker.run
+    first_call = True
+
+    async def audited_complete(settings, messages, *, tools=None):
+        """仅给首次真实模型客户端加取消退出屏障，不替代模型产物。
+
+        Args:
+            settings: 产品部署配置。
+            messages: 产品准入后的上下文。
+
+        Returns:
+            原模型客户端产物。
+        """
+        global first_call
+        first = first_call
+        first_call = False
+        try:
+            return await original_complete(settings, messages, tools=tools)
+        except asyncio.CancelledError:
+            if first:
+                (audit / "cancel-received").touch()
+            raise
+        finally:
+            if first:
+                (audit / "cleanup-started").touch()
+                while not (audit / "release-cleanup").exists():
+                    await asyncio.sleep(0.01)
+                (audit / "cleanup-exited").touch()
+
+    def task_factory(loop, coro, context=None):
+        """只让被审计模型任务立即启动，其他队列任务保持正常调度。
+
+        Args:
+            loop: 当前事件循环。
+            coro: 待调度协程。
+            context: 任务上下文。
+
+        Returns:
+            对应的异步任务。
+        """
+        if getattr(coro, "cr_code", None) is audited_complete.__code__:
+            return asyncio.eager_task_factory(loop, coro, context=context)
+        return asyncio.Task(coro, loop=loop, context=context)
+
+    async def audited_run():
+        """在真实 Worker 入口安装仅影响模型任务的调度探针。"""
+        asyncio.get_running_loop().set_task_factory(task_factory)
+        await original_run()
+
+    worker.complete = audited_complete
+    worker.run = audited_run
+worker.main()
+''', "started" if started else "pending", str(app.tmp)])
+    if started:
+        deadline = time.monotonic() + 10
+        while not (app.tmp / "cleanup-started").exists():
+            assert time.monotonic() < deadline, app.log_text()
+            threading.Event().wait(0.02)
+        assert (app.tmp / "cancel-received").exists()
+        assert not (app.tmp / "cleanup-exited").exists()
+        assert app.history(conversation)["turns"][-1]["status"] == "running"
+        assert app.send(conversation, "取消清理未退出时的新发送").status_code == 409
+        turn_id = app.history(conversation)["turns"][-1]["id"]
+        assert app.client.post(f"/api/conversations/{conversation}/turns/{turn_id}/retry", json={"submission_id": str(uuid4())}).status_code == 409
+        assert app.calls == []
+        (app.tmp / "release-cleanup").touch()
+    failed = app.history(conversation, "failed")
+    if started:
+        assert (app.tmp / "cleanup-exited").exists()
+    assert failed["turns"][-1]["error_code"] == "internal_error"
+    assert failed["turns"][-1]["can_retry"] is True
+    assert all(message["role"] == "user" for message in failed["messages"])
+    assert '"exception_type": "ForeignKeyViolation"' in app.log_text()
+    assert app.calls == [], "准入提交失败不得留下脱管模型请求"
+    assert app.send(conversation, "故障后的新发送").status_code == 202
+    app.history(conversation, "succeeded")
+    assert len(app.calls) == 1, "仅新处理允许外发，旧 task 不得在解锁后外发"
+    assert app.peak_calls == 1
+
+
+def test_submission_identity_precedes_busy_gate(app: Harness) -> None:
+    """同身份重传复用接收结果，冲突与新发送均不绕过门禁。
+
+    Args:
+        app: 真实 API、PG 与 Worker 测试环境。
+    """
+    app.start()
+    conversation = app.create()
+    identity = str(uuid4())
+    first = app.send(conversation, "相同文字", identity)
+    assert first.status_code == 202, first.text
+    repeated = app.send(conversation, "相同文字", identity)
+    assert repeated.status_code == 202, repeated.text
+    assert repeated.json() == first.json()
+    conflict = app.send(conversation, "不同文字", identity)
+    assert conflict.status_code == 409 and "身份" in conflict.text
+    assert app.send(conversation, "相同文字").status_code == 409
+    assert len(app.history(conversation)["messages"]) == 1
+    assert app.calls == []
+    app.worker()
+    app.history(conversation, "succeeded")
+    assert app.send(conversation, "相同文字", identity).json() == first.json()
+    assert app.send(conversation, "相同文字").status_code == 202
+    data = app.history(conversation, "succeeded")
+    assert len([message for message in data["messages"] if message["role"] == "user"]) == 2
+    assert len(app.calls) == 2
+
+
+@pytest.mark.parametrize("winner", ["retry", "send"])
+def test_retry_original_message_and_send_share_gate(app: Harness, winner: str) -> None:
+    """主动重试不追加用户消息，与新发送双向互斥且不复活旧资格。
+
+    Args:
+        app: 真实 API、PG 与 Worker 测试环境。
+        winner: 先接受的操作，用于验证两种提交顺序。
+    """
+    app.reply = {}
+    app.start(worker=True)
+    conversation = app.create()
+    original_identity = str(uuid4())
+    first = app.send(conversation, "原消息", original_identity).json()
+    failed = app.history(conversation, "failed")
+    assert failed["turns"][-1]["can_retry"] is True
+    assert len(failed["messages"]) == 1 and len(app.calls) == 1
+    app.delay = 0.7
+    app.reply = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "主动重试模型产物"}}]}
+    retry_id = str(uuid4())
+    url = f"/api/conversations/{conversation}/turns/{first['id']}/retry"
+    if winner == "retry":
+        accepted = app.client.post(url, json={"submission_id": retry_id})
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["id"] != first["id"]
+        assert accepted.json()["user_message_id"] == first["user_message_id"]
+        assert app.send(conversation, "拒收草稿").status_code == 409
+        assert app.client.post(url, json={"submission_id": retry_id}).json() == accepted.json()
+        assert app.send(conversation, "原消息", original_identity).json() == first
+        done = app.history(conversation, "succeeded")
+        assert len(done["messages"]) == 2
+    else:
+        assert app.send(conversation, "后续消息").status_code == 202
+        assert app.client.post(url, json={"submission_id": retry_id}).status_code == 409
+        app.history(conversation, "succeeded")
+        assert app.client.post(url, json={"submission_id": retry_id}).status_code == 409
+    assert len(app.calls) == 2
+    assert all(not turn["can_retry"] for turn in app.history(conversation)["turns"])
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> None:
+    """排队取消零调用，在途取消真实停止后解锁且不生成回答或重试。
+
+    Args:
+        app: 真实 API、PG 与 Worker 测试环境。
+        running: 是否等待外部模型请求已在途后取消。
+    """
+    app.delay = 5
+    app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "10"
+    app.start(worker=running)
+    conversation = app.create()
+    turn = app.send(conversation).json()
+    if running:
+        deadline = time.monotonic() + 10
+        while not app.calls and time.monotonic() < deadline:
+            threading.Event().wait(0.02)
+        assert len(app.calls) == 1
+    cancel_started = time.monotonic()
+    cancelled = app.client.post(f"/api/conversations/{conversation}/cancel")
+    assert cancelled.status_code == 202, cancelled.text
+    assert cancelled.json()["status"] in {"cancelling", "cancelled"}
+    if not running:
+        app.worker()
+    data = app.history(conversation, "cancelled")
+    if running:
+        assert time.monotonic() - cancel_started < 2, "不能等待模型延迟或超时来冒充在途取消"
+    assert len(data["messages"]) == 1
+    assert data["turns"][-1]["can_retry"] is False
+    assert data["turns"][-1]["error_code"] is None
+    assert len(app.calls) == int(running)
+    assert app.client.post(f"/api/conversations/{conversation}/turns/{turn['id']}/retry", json={"submission_id": str(uuid4())}).status_code == 409
+    repeated = app.client.post(f"/api/conversations/{conversation}/cancel")
+    assert repeated.status_code == 202
+    app.delay = 0
+    assert app.send(conversation, "取消后的新消息").status_code == 202
+    done = app.history(conversation, "succeeded")
+    assert len(done["messages"]) == 3
+    assert len(app.calls) == int(running) + 1
+
+
+def test_cancel_before_model_admission_starts_no_call(app: Harness) -> None:
+    """取消先于模型准入提交时，Worker 不得在准备阶段结束后发出调用。
+
+    Args:
+        app: 真实 API、PG 与 Worker 测试环境。
+    """
+    app.start()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("CREATE FUNCTION pause_preparation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='generating' THEN PERFORM pg_sleep(1); END IF; RETURN NEW; END $$")
+        conn.execute("CREATE TRIGGER pause_preparation BEFORE INSERT ON temporary_fragments FOR EACH ROW EXECUTE FUNCTION pause_preparation()")
+    conversation = app.create()
+    assert app.send(conversation).status_code == 202
+    app.worker()
+    app.history(conversation, "running")
+    response = app.client.post(f"/api/conversations/{conversation}/cancel")
+    assert response.status_code == 202 and response.json()["status"] == "cancelling"
+    assert app.send(conversation, "停止前必须拒收").status_code == 409
+    data = app.history(conversation, "cancelled")
+    assert len(data["messages"]) == 1
+    assert app.calls == []
+
+
+def test_simultaneous_retry_and_send_accept_only_one(app: Harness) -> None:
+    """真实 HTTP 并发竞争只接收重试或新发送之一，不追加隐式历史分支。
+
+    Args:
+        app: 真实 API、PG 与 Worker 测试环境。
+    """
+    app.reply = {}
+    app.start(worker=True)
+    conversation = app.create()
+    first = app.send(conversation).json()
+    app.history(conversation, "failed")
+    app.delay = 0.7
+    barrier = threading.Barrier(2)
+
+    def retry_request() -> httpx.Response:
+        """同时放行主动重试请求。"""
+        barrier.wait()
+        return app.client.post(f"/api/conversations/{conversation}/turns/{first['id']}/retry", json={"submission_id": str(uuid4())})
+
+    def send_request() -> httpx.Response:
+        """同时放行新发送请求。"""
+        barrier.wait()
+        return app.send(conversation, "竞争新消息")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        retrying = executor.submit(retry_request)
+        sending = executor.submit(send_request)
+        responses = [retrying.result(), sending.result()]
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    data = app.history(conversation, "failed")
+    assert len(data["turns"]) == 2
+    assert len(app.calls) == 2
+    assert len(data["messages"]) == (1 if responses[0].status_code == 202 else 2)
+
+
+def test_concurrent_retransmission_and_strict_identity_protocol(app: Harness) -> None:
+    """并发重传只接收一条消息，不保留无身份的旧提交协议。
+
+    Args:
+        app: 真实 API、PG 与 Worker 测试环境。
+    """
+    app.start()
+    conversation = app.create()
+    identity = str(uuid4())
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        responses = list(executor.map(lambda _: app.send(conversation, "同次发送", identity), range(4)))
+    assert all(response.status_code == 202 for response in responses)
+    assert all(response.json() == responses[0].json() for response in responses)
+    assert len(app.history(conversation)["messages"]) == 1
+    assert app.client.post(f"/api/conversations/{conversation}/messages", json={"content": "旧协议"}).status_code == 422
+    assert app.calls == []
+
+
 def test_authenticated_queued_without_worker(app: Harness) -> None:
     """认证覆盖页面与 API，HTTP 接收不调用模型。"""
     app.start()
@@ -296,7 +616,7 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     call = app.calls[0]
     assert call["path"] == "/v1/chat/completions"
     assert call["authorization"] == "Bearer model-secret-test"
-    assert call["body"] == {"model": "deepseek-flash", "messages": [{"role": "user", "content": "第一问"}], "stream": True, "thinking": {"type": "disabled"}, "max_tokens": 128}
+    assert call["body"] == {"model": "deepseek-flash", "messages": [{"role": "user", "content": "第一问"}], "tools": [CREATE_INVESTIGATION_TOOL], "tool_choice": "auto", "stream": True, "thinking": {"type": "disabled"}, "max_tokens": 128}
     assert app.history(conversation) == history
     assert len(app.calls) == 1
     app.reply["choices"][0]["message"]["content"] = "第二次模型回答"
@@ -389,9 +709,9 @@ def test_context_limit_refuses_egress_without_truncation(app: Harness) -> None:
 
 
 @pytest.mark.parametrize("content,limit,status", [
-    ("你好", 36, "succeeded"), ("你好", 35, "failed"),
-    ("Hello world", 37, "succeeded"), ("Hello world", 36, "failed"),
-    ("🙂🚀", 39, "succeeded"), ("🙂🚀", 38, "failed"),
+    ("你好", 342, "succeeded"), ("你好", 341, "failed"),
+    ("Hello world", 343, "succeeded"), ("Hello world", 342, "failed"),
+    ("🙂🚀", 345, "succeeded"), ("🙂🚀", 344, "failed"),
 ])
 def test_token_boundary_before_http(app: Harness, content: str, limit: int, status: str) -> None:
     """独立字面量边界含官方角色包装及 32 预留，超一时零模型调用。
@@ -419,9 +739,9 @@ def test_token_boundary_before_http(app: Harness, content: str, limit: int, stat
         assert app.calls[0]["body"]["max_tokens"] == 128
 
 
-@pytest.mark.parametrize("limit,status", [(45, "succeeded"), (44, "failed")])
+@pytest.mark.parametrize("limit,status", [(352, "succeeded"), (351, "failed")])
 def test_history_token_boundary_without_truncation(app: Harness, limit: int, status: str) -> None:
-    """三消息独立边界为 13 加 32，失败保留完整历史且不发第二次请求。
+    """三消息独立 V4.1 边界为 15 加 32，失败保留完整历史且不发第二次请求。
 
     Args:
         app: 真实 HTTP、PG 与 Worker 测试环境。
@@ -593,9 +913,9 @@ def test_token_profile_rejects_unsupported_capacity(app: Harness, output: int, c
     assert app.calls == []
 
 
-@pytest.mark.parametrize("artifact", ["missing", "tokenizer.json", "tokenizer_config.json"])
+@pytest.mark.parametrize("artifact", ["missing", "tokenizer.json"])
 def test_tokenizer_data_failure_prevents_startup(app: Harness, tmp_path: Path, artifact: str) -> None:
-    """缺失或错摘要的两种 JSON 都不能启动，不联网、不回显原文。
+    """缺失或错摘要的固定 V4.1 词表不能启动，不联网、不回显原文。
 
     Args:
         app: 隔离的产品测试环境。
@@ -605,8 +925,8 @@ def test_tokenizer_data_failure_prevents_startup(app: Harness, tmp_path: Path, a
     destination = tmp_path / "broken-tokenizer"
     destination.mkdir()
     if artifact != "missing":
-        for name in ("tokenizer.json", "tokenizer_config.json"):
-            data = (ROOT / ".local" / "deepseek-v4" / name).read_bytes()
+        for name in ("tokenizer.json",):
+            data = (Path(app.env["FAULTLENS_TOKENIZER_PATH"]) / name).read_bytes()
             (destination / name).write_bytes(b"SECRET_TOKENIZER_DATA" if name == artifact else data)
     app.env["FAULTLENS_TOKENIZER_PATH"] = str(destination)
     result = subprocess.run([sys.executable, "-s", "-m", "uvicorn", "faultlens.api:create_app", "--factory", "--port", str(app.port)], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
@@ -631,7 +951,7 @@ def test_structured_logs_have_context_and_no_content(app: Harness) -> None:
     assert {line["event"] for line in lines} >= {"turn_started", "turn_completed", "model_started", "model_completed"}
     assert any(line["event"] == "model_completed" and line["output_bytes"] > 0 and line["duration_ms"] >= 0 for line in lines)
     estimate = next(line for line in lines if line["event"] == "model_input_estimated")
-    assert estimate["token_count_method"] == "estimated_deepseek_v4_text_chat_template_v1"
+    assert estimate["token_count_method"] == "estimated_deepseek_v41_text_tools_reference_v1"
     assert estimate["estimated_input_tokens"] > 0
     assert estimate["token_reserve"] == 32
     assert estimate["max_output_tokens"] == 128
@@ -676,7 +996,7 @@ def test_unpersistable_input_is_rejected_before_enqueue(app: Harness, content: s
     """不可持久化的输入在 HTTP 接收前拒绝，不留下业务记录。"""
     app.start()
     conversation = app.create()
-    body = json.dumps({"content": content}).encode()
+    body = json.dumps({"content": content, "submission_id": str(uuid4())}).encode()
     response = app.client.post(f"/api/conversations/{conversation}/messages", content=body, headers={"Content-Type": "application/json"})
     assert response.status_code == 422
     assert app.history(conversation)["messages"] == []
@@ -709,6 +1029,43 @@ def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harne
     assert len(app.calls) == 1
 
 
+def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:
+    """真实会话经受控工具交接后，Worker 保存同一份不确定正式报告。"""
+    create_id = str(uuid4())
+    create = {"id": create_id, "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务变慢？", "scope": "没有现场观测材料"})}}
+    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少观测材料"], "recommendations": ["补充相关时间范围的指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
+    submit = {"id": "call-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [submit]}}]},
+    ]
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    history = app.history(conversation, "handed_off")
+    investigation_id = history["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    else:
+        pytest.fail("调查未进入终态 " + json.dumps(detail))
+    assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
+    assert detail["report"]["conclusion"] == report["conclusion"]
+    assert detail["report_id"] == app.history(conversation, "handed_off")["turns"][0]["report_id"]
+    assert len(history["messages"]) == 1
+    assert len(app.calls) == 2
+    assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
+    assert app.calls[1]["body"]["tools"] == [SUBMIT_REPORT_TOOL]
+
+
+
 def test_unsupported_response_media_type_fails(app: Harness) -> None:
     """不将协议之外的媒体类型误认成完整模型响应。"""
     app.response_type = "application/json"
@@ -734,3 +1091,102 @@ def test_deployment_controls_worker_concurrency(app: Harness) -> None:
         assert len(app.history(conversation, "succeeded")["messages"]) == 2
     assert len(app.calls) == 3
     assert app.peak_calls == 2
+
+
+@pytest.mark.parametrize("repair_valid", [True, False])
+def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair_valid: bool) -> None:
+    """无效报告只允许 Agent 修正一次，不新增观测或由程序补报告。"""
+    create = {"id": "create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务慢", "scope": "无观测"})}}
+    bad = {"coverage": "无观测", "certainty": "maybe", "conclusion": "未知", "evidence": [], "alternatives": [], "gaps": [], "recommendations": [], "risks": [], "recovery_status": "未验证"}
+    good = {"coverage": "无现场材料", "certainty": "inconclusive", "conclusion": "信息不足", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["无指标"], "recommendations": ["补充指标"], "risks": ["不构成根因"], "recovery_status": "未验证"}
+    first = {"id": "report-1", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(bad)}}
+    second = {"id": "report-2", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(good if repair_valid else bad)}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [first]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [second]}}]},
+    ]
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为何变慢？").status_code == 202
+    history = app.history(conversation, "handed_off")
+    identifier = history["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert len(app.calls) == 3
+    assert app.calls[2]["body"]["messages"][-1]["content"].startswith("报告结构或引用校验失败")
+    if repair_valid:
+        assert detail["status"] == "completed_inconclusive"
+        assert detail["report"]["conclusion"] == good["conclusion"]
+    else:
+        assert detail["status"] == "failed"
+        assert detail["report_id"] is None
+        assert detail["draft"] == bad
+        assert detail["failure_code"] == "report_validation_failed"
+
+
+def test_independent_investigation_is_idempotent_without_fake_chat_message(app: Harness) -> None:
+    """独立调查重传复用身份，不创建伪造会话消息并交付同一正式报告。"""
+    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+        "id": "independent-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)},
+    }]}}]}]
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.start(worker=True)
+    submission_id = str(uuid4())
+    body = {"question": "服务为什么变慢？", "submission_id": submission_id}
+    first = app.client.post("/api/investigations", json=body)
+    replay = app.client.post("/api/investigations", json=body)
+    conflict = app.client.post("/api/investigations", json={**body, "question": "数据库为何异常？"})
+    assert first.status_code == 202
+    assert replay.json()["id"] == first.json()["id"]
+    assert conflict.status_code == 409
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{first.json()['id']}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive"
+    assert app.client.get("/api/conversations").json()["conversations"] == []
+    create = {"id": submission_id, "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "没有现场材料"})}}
+    report_call = {"id": "report-after-create", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [report_call]}}]},
+    ]
+    conversation = app.create()
+    assert app.send(conversation, "服务为何变慢？").status_code == 202
+    history = app.history(conversation, "handed_off")
+    identifier = history["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        linked = app.client.get(f"/api/investigations/{identifier}").json()
+        if linked["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert linked["status"] == "completed_inconclusive", json.dumps(linked)
+    assert len(app.calls) == 3
+    assert not app.reply_overflow
+
+
+def test_report_certainty_wrong_type_fails_validation() -> None:
+    """Malformed non-string certainty is a report-contract error, not an internal TypeError."""
+    report = {
+        "coverage": "仅有用户描述", "certainty": [], "conclusion": "不能判断",
+        "evidence": [], "alternatives": ["存在其他解释"], "gaps": ["没有现场材料"],
+        "recommendations": ["补充观测"], "risks": ["误判"], "recovery_status": "未验证",
+    }
+    with pytest.raises(ValueError, match="确定程度"):
+        validate_report(report, set())

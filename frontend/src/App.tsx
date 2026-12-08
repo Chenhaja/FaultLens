@@ -1,16 +1,31 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { subscribe, SubscriptionError } from './realtime';
 
 interface ConversationSummary { id: string; created_at: string }
 interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number }
 interface Turn {
   id: string;
-  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'handed_off';
+  can_retry: boolean;
+  submission_id: string | null;
+  attempt_number: number;
   user_message_id: string;
   assistant_message_id: string | null;
   error_code: string | null;
   error_message: string | null;
+  attempt_id: string | null;
+  investigation_id: string | null;
 }
-interface Conversation { id: string; messages: Message[]; turns: Turn[] }
+interface Conversation { id: string; messages: Message[]; turns: Turn[]; cursor: string }
+interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string }
+interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null }
+interface Fragment { turn_id: string; attempt_id: string; sequence: number; text: string; phase: string; unavailable?: boolean }
+
+/** 保留 HTTP 状态，使明确拒收与结果不明不会混为一谈。 */
+class RequestError extends Error {
+  /** 保存服务端状态及可公开的错误说明。 */
+  constructor(message: string, readonly status: number) { super(message); }
+}
 
 /** 请求同源业务接口；错误仅显示服务端公开的安全说明。 */
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -21,12 +36,35 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error('连接失败，结果可能尚未确认。请重新读取会话，不要自动重发。');
   }
   if (!response.ok) {
-    if (response.status === 401) throw new Error('认证失效，请重新登录后读取会话。');
+    if (response.status === 401) throw new SubscriptionError('认证失效，请重新登录后读取会话。');
     const body: unknown = await response.json().catch(() => null);
     const detail = body && typeof body === 'object' && 'detail' in body ? body.detail : null;
-    throw new Error(typeof detail === 'string' ? detail : `请求未被接受（${response.status}），草稿已保留。`);
+    throw new RequestError(typeof detail === 'string' ? detail : `请求未确认（${response.status}），草稿已保留。`, response.status);
   }
   return response.json() as Promise<T>;
+}
+
+interface PendingSubmission { digest: string; submission_id: string }
+const pendingKey = 'faultlens.pending-submissions';
+
+/** 仅保存正文摘要用于确认同次提交，原始正文只留在页面内存。 */
+async function contentDigest(content: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** 恢复当前标签未确认的提交，不因刷新把网络重传变成新发送。 */
+function readPending(): Record<string, PendingSubmission> {
+  const raw = sessionStorage.getItem(pendingKey);
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('未确认提交记录无效，请保留草稿后清理当前标签存储。');
+  for (const entry of Object.values(parsed)) {
+    if (!entry || typeof entry !== 'object' || typeof entry.digest !== 'string' || !/^[0-9a-f]{64}$/.test(entry.digest) || 'content' in entry || typeof entry.submission_id !== 'string') {
+      throw new Error('未确认提交记录无效，请保留草稿后清理当前标签存储。');
+    }
+  }
+  return parsed as Record<string, PendingSubmission>;
 }
 
 /** 从地址栏恢复会话身份，刷新仅重新读取，不重新提交输入。 */
@@ -34,8 +72,12 @@ function initialSelection(): string | null {
   return new URL(window.location.href).searchParams.get('conversation');
 }
 
+function initialInvestigation(): string | null {
+  return new URL(window.location.href).searchParams.get('investigation');
+}
+
 /**
- * 展示普通会话、处理结果与可见失败，不将会话处理冒充调查。
+ * 展示普通会话、调查交接和唯一正式报告。
  *
  * Returns:
  *   认证工作区内的会话页面。
@@ -43,7 +85,14 @@ function initialSelection(): string | null {
 export default function App() {
   const [sessions, setSessions] = useState<ConversationSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(initialSelection);
+  const [investigationId, setInvestigationId] = useState<string | null>(initialInvestigation);
+  const [investigation, setInvestigation] = useState<Investigation | null>(null);
+  const [directInvestigation, setDirectInvestigation] = useState(false);
+  const [investigationQuestion, setInvestigationQuestion] = useState('');
+  const independentSubmission = useRef<{ question: string; submission_id: string } | null>(null);
   const [conversation, setConversation] = useState<Conversation | null>(null);
+  const pending = useRef<Record<string, PendingSubmission>>(readPending());
+  const retrySubmissions = useRef<Record<string, string>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -52,8 +101,12 @@ export default function App() {
   const input = useRef<HTMLTextAreaElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const [newMessages, setNewMessages] = useState(false);
+  const [fragments, setFragments] = useState<Record<string, Fragment>>({});
+  const refresh = useRef<{ id: string; read: () => Promise<void> } | null>(null);
+  const viewGeneration = useRef(0);
   const draft = selected ? drafts[selected] ?? '' : '';
-  const active = conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running') ?? false;
+  const active = conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false;
 
   useEffect(() => {
     let stopped = false;
@@ -64,31 +117,138 @@ export default function App() {
   }, [reload]);
 
   useEffect(() => {
-    setConversation(null);
-    if (!selected) return;
-    const id = selected;
+    setInvestigation(null);
+    if (!investigationId) return;
+    const id = investigationId;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    setLoading(true);
-    /** 当前视图只保留一个串行读取循环；切换后丢弃旧请求结果。 */
-    async function read() {
+    async function readInvestigation() {
       try {
-        const result = await request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`);
+        const result = await request<Investigation>(`/api/investigations/${encodeURIComponent(id)}`);
         if (stopped) return;
-        setConversation(result);
-        setLoading(false);
-        if (result.turns.some(turn => turn.status === 'queued' || turn.status === 'running')) {
-          timer = setTimeout(read, 700);
-        }
+        if (result.id !== id) throw new SubscriptionError('调查详情身份不匹配。');
+        setInvestigation(result);
+        if (result.status === 'queued' || result.status === 'running') timer = setTimeout(() => void readInvestigation(), 500);
       } catch (cause) {
-        if (!stopped) {
-          setError(cause instanceof Error ? cause.message : '读取失败，请重新读取。');
+        if (!stopped) setError(cause instanceof Error ? cause.message : '调查详情读取失败。');
+      }
+    }
+    void readInvestigation();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [investigationId, reload]);
+
+  useEffect(() => {
+    setConversation(null);
+    setFragments({});
+    setNewMessages(false);
+    if (!selected) return;
+    const id = selected;
+    const generation = ++viewGeneration.current;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let appliedCursor = '';
+    let snapshot: Conversation | null = null;
+    let inFlight: Promise<void> | null = null;
+    let dirty = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let wake: (() => void) | undefined;
+    const appliedChanges = new Set<string>();
+    const temporary = new Map<string, Fragment>();
+    setLoading(true);
+
+    /** 合并并串行读取同一视图，只有校验并应用快照后才更新可靠游标。 */
+    function read(): Promise<void> {
+      dirty = true;
+      if (inFlight) return inFlight;
+      inFlight = (async () => {
+        while (dirty && !signal.aborted) {
+          dirty = false;
+          const result = await request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`, { signal });
+          if (signal.aborted || generation !== viewGeneration.current) return;
+          if (result.id !== id || !Array.isArray(result.messages) || !Array.isArray(result.turns)
+              || typeof result.cursor !== 'string' || !result.cursor.startsWith(`v1.conversation.${id}.`)
+              || !/^v1\.conversation\.[^.]+\.[^.]+\.\d+$/.test(result.cursor)) {
+            throw new SubscriptionError('历史快照无效，请重新读取。');
+          }
+          if (snapshot && !pinned.current && result.messages.some(message => !snapshot!.messages.some(old => old.id === message.id))) setNewMessages(true);
+          snapshot = result;
+          for (const [turnId, fragment] of temporary) {
+            if (!result.turns.some(turn => turn.id === turnId && turn.status === 'running' && turn.attempt_id === fragment.attempt_id)) temporary.delete(turnId);
+          }
+          setConversation(result);
+          setFragments(current => Object.fromEntries(Object.entries(current).filter(([, fragment]) => result.turns.some(turn => turn.id === fragment.turn_id && turn.status === 'running' && turn.attempt_id === fragment.attempt_id))));
+          appliedCursor = result.cursor;
           setLoading(false);
+        }
+      })().finally(() => { inFlight = null; });
+      return inFlight;
+    }
+    refresh.current = { id, read };
+
+    /** 有界退避只重建 GET 订阅，不重发输入或重启后台处理。 */
+    async function connect() {
+      let failures = 0;
+      try { await read(); }
+      catch (cause) {
+        if (!signal.aborted) { setLoading(false); setError(cause instanceof Error ? cause.message : '历史读取失败，请重新读取。'); }
+        return;
+      }
+      while (!signal.aborted) {
+        try {
+          await subscribe(`/api/conversations/${encodeURIComponent(id)}/events?cursor=${encodeURIComponent(appliedCursor)}`, signal, async frame => {
+            if (signal.aborted || generation !== viewGeneration.current) return;
+            if (frame.event === 'reload_required') throw new SubscriptionError('实时游标已失效，请点击重新读取加载完整历史。');
+            if (frame.event !== 'change' && frame.event !== 'fragment') return;
+            let data: Record<string, unknown>;
+            try { data = JSON.parse(frame.data) as Record<string, unknown>; }
+            catch { throw new SubscriptionError('实时数据格式无效，请重新读取。'); }
+            if (!data || typeof data !== 'object') throw new SubscriptionError('实时数据格式无效，请重新读取。');
+            if (frame.event === 'change') {
+              if (typeof data.change_id !== 'string' || !frame.id.startsWith(`v1.conversation.${id}.`)) throw new SubscriptionError('实时变化身份无效，请重新读取。');
+              if (appliedChanges.has(data.change_id)) return;
+              await read();
+              if (signal.aborted) return;
+              appliedChanges.add(data.change_id);
+              if (appliedChanges.size > 1000) appliedChanges.delete(appliedChanges.values().next().value!);
+              failures = 0;
+              setError('');
+            } else {
+              if (typeof data.turn_id !== 'string' || typeof data.attempt_id !== 'string' || !Number.isSafeInteger(data.sequence)
+                  || (data.sequence as number) < 1 || typeof data.text !== 'string' || !['generating', 'validated'].includes(data.phase as string)) {
+                throw new SubscriptionError('临时进展格式无效，请重新读取。');
+              }
+              const fragment = data as unknown as Fragment;
+              if (!snapshot?.turns.some(turn => turn.id === fragment.turn_id && turn.status === 'running' && turn.attempt_id === fragment.attempt_id)) return;
+              const previous = temporary.get(fragment.turn_id);
+              const sameAttempt = previous?.attempt_id === fragment.attempt_id;
+              if (sameAttempt && (previous.unavailable || previous.sequence >= fragment.sequence)) return;
+              if (fragment.sequence !== (sameAttempt ? previous.sequence + 1 : 1)) {
+                // TTL 缺口仅使当前 attempt 的临时展示失效，不能停止正式变化或伪装拼接完整。
+                const unavailable = { ...fragment, text: sameAttempt ? previous.text : '', unavailable: true };
+                temporary.set(fragment.turn_id, unavailable);
+                setFragments(current => ({ ...current, [fragment.turn_id]: unavailable }));
+                console.warn('temporary_fragment_unavailable', { turn_id: fragment.turn_id, attempt_id: fragment.attempt_id });
+                return;
+              }
+              const combined = { ...fragment, text: (sameAttempt ? previous.text : '') + fragment.text };
+              temporary.set(fragment.turn_id, combined);
+              setFragments(current => ({ ...current, [fragment.turn_id]: combined }));
+            }
+          });
+        } catch (cause) {
+          if (signal.aborted || generation !== viewGeneration.current) return;
+          // 已失效 attempt 跨重连保持显式标记，不循环重放残片或隐藏已收到的临时正文。
+          for (const [turnId, fragment] of temporary) if (!fragment.unavailable) temporary.delete(turnId);
+          setFragments(Object.fromEntries(temporary));
+          const message = cause instanceof Error ? cause.message : '实时连接失败。';
+          if (cause instanceof SubscriptionError || (cause instanceof RequestError && cause.status >= 400 && cause.status < 500) || ++failures > 5) { setError(`${message} 实时接续已停止，请重新读取。`); return; }
+          setError(`${message} 正在从最后成功应用位置接续，不会自动重发。`);
+          await new Promise<void>(resolve => { wake = resolve; timer = setTimeout(resolve, Math.min(500 * 2 ** (failures - 1), 8000)); });
         }
       }
     }
-    void read();
-    return () => { stopped = true; clearTimeout(timer); };
+    void connect();
+    return () => { controller.abort(); clearTimeout(timer); wake?.(); if (refresh.current?.read === read) refresh.current = null; };
   }, [selected, reload]);
 
   useEffect(() => {
@@ -102,7 +262,7 @@ export default function App() {
 
   useEffect(() => {
     /** 浏览器前进／后退只改变读取范围，不产生消息。 */
-    function onPopState() { setSelected(initialSelection()); setError(''); }
+    function onPopState() { setSelected(initialSelection()); setInvestigationId(initialInvestigation()); setDirectInvestigation(false); setError(''); }
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -111,10 +271,65 @@ export default function App() {
   function select(id: string) {
     const url = new URL(window.location.href);
     url.searchParams.set('conversation', id);
+    url.searchParams.delete('investigation');
     window.history.pushState(null, '', url);
+    setInvestigationId(null);
+    setDirectInvestigation(false);
+    independentSubmission.current = null;
     pinned.current = true;
     setSelected(id);
     setError('');
+  }
+
+  function openInvestigation(id: string) {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('conversation');
+    url.searchParams.set('investigation', id);
+    window.history.pushState(null, '', url);
+    setSelected(null);
+    setDirectInvestigation(false);
+    setInvestigationId(id);
+    setError('');
+  }
+
+  function startIndependentInvestigation() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('conversation');
+    url.searchParams.delete('investigation');
+    window.history.pushState(null, '', url);
+    setSelected(null);
+    setInvestigationId(null);
+    setInvestigation(null);
+    setDirectInvestigation(true);
+    setInvestigationQuestion('');
+    independentSubmission.current = null;
+    setError('');
+  }
+
+  /** 显式入口复用自然语言问题，不创建虚构会话消息。 */
+  async function submitIndependentInvestigation(event: FormEvent) {
+    event.preventDefault();
+    const question = investigationQuestion;
+    if (!question.trim() || busy || loading) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (independentSubmission.current && independentSubmission.current.question !== question) {
+        throw new Error('存在结果不明的调查提交。请重新输入原问题后沿用原提交身份；当前问题未发送。');
+      }
+      const submission = independentSubmission.current ?? { question, submission_id: crypto.randomUUID() };
+      independentSubmission.current = submission;
+      const result = await request<{ id: string; status: string }>('/api/investigations', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, submission_id: submission.submission_id }),
+      });
+      independentSubmission.current = null;
+      setInvestigationQuestion('');
+      openInvestigation(result.id);
+    } catch (cause) {
+      if (cause instanceof RequestError && [400, 403, 409, 413, 422].includes(cause.status)) independentSubmission.current = null;
+      setError(cause instanceof Error ? cause.message : '调查提交失败，问题已保留。');
+    } finally { setBusy(false); }
   }
 
   /** 创建真实会话，创建结果不明时不自动重试。 */
@@ -136,16 +351,63 @@ export default function App() {
     if (!selected || !draft.trim() || busy || active || loading) return;
     const id = selected;
     const submitted = draft;
+    const generation = viewGeneration.current;
     setBusy(true);
     setError('');
     try {
+      const digest = await contentDigest(submitted);
+      const previous = pending.current[id];
+      if (previous && previous.digest !== digest) {
+        throw new Error('存在结果不明的提交。请重新输入原文确认，摘要匹配后才可沿用原提交身份；当前草稿未发送。');
+      }
+      const submission = previous ?? { digest, submission_id: crypto.randomUUID() };
+      pending.current[id] = submission;
+      // 存储失败则不发送，避免断网后失去可重传身份。
+      sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       await request(`/api/conversations/${encodeURIComponent(id)}/messages`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id }),
       });
+      delete pending.current[id];
+      sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       setDrafts(current => current[id] === submitted ? { ...current, [id]: '' } : current);
-      setReload(current => current + 1);
+      if (generation === viewGeneration.current && refresh.current?.id === id) await refresh.current.read();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '发送失败，草稿已保留。');
+      if (cause instanceof RequestError && [400, 409, 422].includes(cause.status)) {
+        delete pending.current[id];
+        sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
+      }
+      if (generation === viewGeneration.current && refresh.current?.id === id) setError(cause instanceof Error ? cause.message : '发送失败，草稿已保留。');
+    } finally { setBusy(false); }
+  }
+
+  /** 主动操作共用本地互斥，真正资格及取消收敛由服务端决定。
+   *
+   * Args:
+   *   action: 用户选择的重试或取消。
+   *   turn: 主动重试的失败尝试；取消时不传。
+   * Returns:
+   *   操作与当前视图刷新完成的异步结果。
+   */
+  async function act(action: 'retry' | 'cancel', turn?: Turn) {
+    if (!selected || busy || loading || (action === 'retry' && (active || !turn?.can_retry))) return;
+    const id = selected;
+    const generation = viewGeneration.current;
+    setBusy(true);
+    setError('');
+    try {
+      let body: string | undefined;
+      if (turn) {
+        retrySubmissions.current[turn.id] ??= crypto.randomUUID();
+        body = JSON.stringify({ submission_id: retrySubmissions.current[turn.id] });
+      }
+      const suffix = action === 'cancel' ? 'cancel' : `turns/${encodeURIComponent(turn!.id)}/retry`;
+      await request(`/api/conversations/${encodeURIComponent(id)}/${suffix}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+      });
+      if (turn) delete retrySubmissions.current[turn.id];
+      if (generation === viewGeneration.current && refresh.current?.id === id) await refresh.current.read();
+    } catch (cause) {
+      if (generation === viewGeneration.current && refresh.current?.id === id) setError(cause instanceof Error ? cause.message : '操作未确认，请重新读取。');
     } finally { setBusy(false); }
   }
 
@@ -153,6 +415,7 @@ export default function App() {
     <aside className="sidebar" aria-label="会话导航">
       <a className="brand" href="/">FaultLens<span>故障调查工作区</span></a>
       <button className="new-session" disabled={busy} onClick={() => void create()}>新建会话</button>
+      <button className="subtle" disabled={busy} onClick={startIndependentInvestigation}>新建独立调查</button>
       <nav aria-label="会话列表">
         {sessions.map((session, index) => <button key={session.id} aria-current={selected === session.id ? 'page' : undefined}
           onClick={() => select(session.id)} disabled={busy}>
@@ -162,36 +425,81 @@ export default function App() {
       <p className="sidebar-note">共享运维工作区<br />普通会话 · 首期切片</p>
     </aside>
     <main>
-      <header><div><span className="eyebrow">CONVERSATION</span><h1>{selected ? '普通会话' : '开始一次交流'}</h1></div>
+      <header><div><span className="eyebrow">{investigationId ? 'INVESTIGATION' : 'CONVERSATION'}</span><h1>{investigationId ? '调查详情' : directInvestigation ? '新建独立调查' : selected ? '普通会话' : '开始一次交流'}</h1></div>
+        {investigationId && investigation?.conversation_id && <button className="subtle" onClick={() => select(investigation.conversation_id!)}>返回发起会话</button>}
         <button className="subtle" disabled={busy} onClick={() => { setError(''); setReload(current => current + 1); }}>重新读取</button>
       </header>
       {error && <div className="error" role="alert">{error}</div>}
+      {selected && pending.current[selected] && <p role="status">存在结果不明的提交，浏览器未保存原文。请重新输入原文确认，摘要匹配后才会沿用原提交身份；不会自动补发。</p>}
       <div className="messages" ref={scroller} onScroll={() => {
         const element = scroller.current;
-        if (element) pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 60;
+        if (element) {
+          pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 60;
+          if (pinned.current) setNewMessages(false);
+        }
       }} aria-label="消息历史" aria-busy={loading}>
-        {!selected && <section className="welcome"><h2>从一个问题开始</h2><p>新建会话后发送消息。回答由后台处理并保存，刷新不会重新生成。</p><p>本切片仅支持普通回答，尚不执行观测查询或故障调查。</p></section>}
+        {!investigationId && !selected && <section className="welcome"><h2>从一个问题开始</h2><p>新建会话后直接描述问题。助手可回答、澄清或发起调查。</p></section>}
+        {investigationId && !investigation && <p className="status" role="status">正在读取调查详情…</p>}
+        {investigationId && investigation && <article className="investigation-report" data-testid="investigation-report">
+          <p className="status">调查状态：{investigation.status}</p>
+          {investigation.status === 'failed' && <p className="turn-error" role="alert">调查失败：{investigation.failure_message ?? '未能交付有效报告。'}<small>{investigation.failure_code}</small></p>}
+          {!investigation.report && investigation.status !== 'failed' && <p role="status">调查尚未交付正式报告。</p>}
+          {investigation.report && <>
+            <h2>{investigation.report.conclusion}</h2><p>范围：{investigation.report.coverage}</p>
+            <p>确定程度：{investigation.report.certainty === 'conclusive' ? '有依据' : '证据不足'}</p>
+            <h3>依据</h3><ul>{investigation.report.evidence.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            <h3>其他解释</h3><ul>{investigation.report.alternatives.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            <h3>信息缺口</h3><ul>{investigation.report.gaps.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            <h3>建议</h3><ul>{investigation.report.recommendations.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            <h3>风险</h3><ul>{investigation.report.risks.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            <p>恢复状态：{investigation.report.recovery_status}</p>
+          </>}
+        </article>}
         {selected && !loading && conversation?.messages.length === 0 && <section className="welcome"><h2>有什么可以帮助你？</h2><p>会话内容会发送至部署者批准的模型。请勿输入凭证或未经批准的敏感信息。</p></section>}
         {loading && <p className="status" role="status">正在读取会话…</p>}
         {conversation?.messages.map(message => <article className={`message ${message.role}`} key={message.id}>
           <span className="speaker">{message.role === 'user' ? '你' : 'FaultLens'}</span>
           <div className="message-content" data-testid={message.role === 'assistant' ? 'assistant-message' : undefined}>{message.content}</div>
           {conversation.turns.filter(turn => turn.user_message_id === message.id).map(turn => <div key={turn.id}>
+            <small>处理尝试 {turn.attempt_number}</small>
+            {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}
+            {turn.status === 'cancelled' && <p className="status" role="status">已取消，未交付回答</p>}
+            {turn.can_retry && <button type="button" disabled={busy || active || loading} onClick={() => void act('retry', turn)}>重试原消息</button>}
+            {turn.status === 'handed_off' && turn.investigation_id && <p className="status">调查已可靠交接。<button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>查看调查报告</button></p>}
             {turn.status === 'queued' && <p className="status" role="status">已接收，等待后台处理</p>}
             {turn.status === 'running' && <p className="status" role="status">正在生成完整回答…</p>}
+            {turn.status === 'running' && fragments[turn.id]?.attempt_id === turn.attempt_id && <div className="temporary-progress" role="status" aria-label="临时进展">
+              <small>临时进展 · 尚未正式保存</small>
+              {fragments[turn.id].unavailable && <p>临时片段已失效，无法恢复完整临时展示；等待正式回答自动到达。</p>}
+              <div>{fragments[turn.id].text || (fragments[turn.id].unavailable ? '' : '后台正在生成，完整验证后交付')}</div>
+            </div>}
             {turn.status === 'failed' && <p className="turn-error" role="alert">处理失败：{turn.error_message ?? '无法交付完整回答。'}<small>{turn.error_code}</small></p>}
           </div>)}
         </article>)}
       </div>
-      <form onSubmit={event => void send(event)} className="composer">
+      {newMessages && <button className="subtle" onClick={() => {
+        pinned.current = true; setNewMessages(false);
+        if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+      }}>有新消息，回到底部</button>}
+      {!investigationId && directInvestigation && <form onSubmit={event => void submitIndependentInvestigation(event)} className="composer">
+        <label htmlFor="investigation-question">调查问题</label>
+        <textarea id="investigation-question" ref={input} value={investigationQuestion} disabled={busy} rows={3}
+          placeholder="用自然语言描述需要调查的问题；没有现场观测时报告会明确说明限制"
+          onChange={event => setInvestigationQuestion(event.target.value)} />
+        <div className="composer-actions"><span>独立调查不会创建虚构会话消息；调查由后台执行并保存正式报告</span>
+          <button type="submit" disabled={!investigationQuestion.trim() || busy || loading}>发起调查</button>
+        </div>
+      </form>}
+      {!investigationId && !directInvestigation && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
         <textarea id="message" ref={input} value={draft} disabled={!selected || busy} rows={3}
           placeholder={selected ? '描述你的问题，请勿输入密钥或凭证' : '请先新建或选择会话'}
           onChange={event => { if (selected) setDrafts(current => ({ ...current, [selected]: event.target.value })); }} />
         <div className="composer-actions"><span>{active ? '当前消息仍在处理中' : '完整回答保存后可刷新读取；本页不会自动重发'}</span>
+          {active && <button type="button" disabled={busy || conversation?.turns.some(turn => turn.status === 'cancelling')} onClick={() => void act('cancel')}>取消处理</button>}
           <button type="submit" disabled={!selected || !draft.trim() || active || busy || loading}>发送</button>
         </div>
-      </form>
+      </form>}
     </main>
   </div>;
 }

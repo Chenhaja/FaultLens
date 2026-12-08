@@ -23,15 +23,17 @@ def main() -> None:
         conn.execute("SELECT pg_advisory_xact_lock(1919001)")
         conn.execute("CREATE TABLE IF NOT EXISTS faultlens_schema_version (version integer PRIMARY KEY)")
         rows = conn.execute("SELECT version FROM faultlens_schema_version").fetchall()
-        if rows not in ([], [(1,)], [(2,)]):
+        version = rows[0][0] if rows else 0
+        if version not in (0, 1, 2, 3, 4, 5) or len(rows) > 1:
             raise ValueError("不支持的数据库版本")
-        if not rows:
+        if version == 0:
             conn.execute(SchemaManager.get_schema())
             conn.execute((directory / "001_initial.sql").read_text(encoding="utf-8"))
             conn.execute("INSERT INTO faultlens_schema_version VALUES (1)")
-        if rows != [(2,)]:
-            conn.execute((directory / "002_realtime.sql").read_text(encoding="utf-8"))
-            conn.execute("UPDATE faultlens_schema_version SET version=2")
+        for target, filename in ((2, "002_realtime.sql"), (3, "003_conversation_control.sql"), (4, "004_worker_exit.sql"), (5, "005_investigations.sql")):
+            if version < target:
+                conn.execute((directory / filename).read_text(encoding="utf-8"))
+                conn.execute("UPDATE faultlens_schema_version SET version=%s", (target,))
 
 
 if __name__ == "__main__":

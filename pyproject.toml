@@ -19,7 +19,7 @@ test = ["pytest==9.2.0", "mypy==2.4.1"]
 where = ["src"]
 
 [tool.setuptools.data-files]
-"migrations" = ["migrations/001_initial.sql", "migrations/002_realtime.sql"]
+"migrations" = ["migrations/001_initial.sql", "migrations/002_realtime.sql", "migrations/003_conversation_control.sql", "migrations/004_worker_exit.sql", "migrations/005_investigations.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

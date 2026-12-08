@@ -1,5 +1,48 @@
 import { expect, test } from '@playwright/test';
 
+test('用户可直接创建独立调查并刷新读取报告而不创建会话', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建独立调查' }).click();
+  const input = page.getByRole('textbox', { name: '调查问题' });
+  await input.fill('服务为什么变慢？');
+  await page.getByRole('button', { name: '发起调查', exact: true }).click();
+  await expect(page).toHaveURL(/investigation=/);
+  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
+  const url = page.url();
+  await page.reload();
+  await expect(page).toHaveURL(url);
+  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因');
+  await expect(page.locator('article.user')).toHaveCount(0);
+});
+
+test('自然语言问题可交接调查并阅读正式报告后返回会话', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('服务为什么变慢？');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByText('调查已可靠交接。')).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: '查看调查报告' }).click();
+  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
+  await expect(page.getByText('当前没有现场观测材料')).toHaveCount(0);
+  await page.getByRole('button', { name: '返回发起会话' }).click();
+  await expect(page.getByText('调查已可靠交接。')).toBeVisible();
+  await expect(input).toBeEnabled();
+});
+test('实时双标签空闲视图收到另一标签的正式回答', async ({ page, context }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  await expect(page.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await expect(other.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+  await page.getByRole('textbox', { name: '消息' }).fill('跨标签实时问题');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(other.getByTestId('assistant-message')).toHaveText('模型审计回答', { timeout: 15_000 });
+  await expect(other.getByText('跨标签实时问题', { exact: true })).toBeVisible();
+  await other.close();
+});
+
 test('用户创建会话、发送并在刷新后读取同一完整回答', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();
@@ -15,6 +58,129 @@ test('用户创建会话、发送并在刷新后读取同一完整回答', async
   await page.reload();
   await expect(page).toHaveURL(url);
   await expect(page.getByTestId('assistant-message')).toHaveText('模型审计回答');
+});
+
+for (const lostResponse of ['network', '503']) {
+test(`断网重发沿用提交身份，主动同文发送使用新身份（${lostResponse}）`, async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('身份不能因断网丢失');
+  const submissions: string[] = [];
+  let interrupted = false;
+  await page.route('**/messages', async route => {
+    submissions.push(route.request().postDataJSON().submission_id);
+    if (!interrupted) {
+      interrupted = true;
+      // 服务端已接收而响应丢失，比请求未送达更容易制造重复消息。
+      await route.fetch();
+      if (lostResponse === 'network') await route.abort('connectionfailed');
+      else await route.fulfill({ status: 503, json: { detail: '上游响应丢失，结果不明' } });
+    } else await route.continue();
+  });
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText(lostResponse === 'network' ? '连接失败' : '结果不明');
+  await expect(input).toHaveValue('身份不能因断网丢失');
+  await input.fill('用户删除原文后编辑的新草稿');
+  await page.reload();
+  await expect(input).toHaveValue('');
+  await expect(page.getByText('存在结果不明的提交，浏览器未保存原文。', { exact: false })).toBeVisible();
+  await expect(page.getByTestId('assistant-message')).toHaveCount(1, { timeout: 30_000 });
+  expect(submissions).toHaveLength(1);
+  expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain('身份不能因断网丢失');
+  await input.fill('与原文不匹配的新正文');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('当前草稿未发送');
+  expect(submissions).toHaveLength(1);
+  await input.fill('身份不能因断网丢失');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(input).toHaveValue('');
+  await expect(page.getByTestId('assistant-message')).toHaveCount(1, { timeout: 30_000 });
+  await expect(page.locator('article.user')).toHaveCount(1);
+  expect(submissions[0]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(submissions[1]).toBe(submissions[0]);
+  await input.fill('身份不能因断网丢失');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByTestId('assistant-message')).toHaveCount(2, { timeout: 30_000 });
+  expect(submissions[2]).not.toBe(submissions[0]);
+});
+}
+
+for (const status of [400, 409, 422, 500, 503, 0]) {
+  for (const edited of ['', '已经删除敏感字段的新草稿']) {
+    test(`敏感正文不残留：${status} 后编辑为 ${edited || '空'} 再刷新`, async ({ page }) => {
+      await page.goto('/');
+      await page.getByRole('button', { name: '新建会话' }).click();
+      await expect(page.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+      const input = page.getByRole('textbox', { name: '消息' });
+      const original = '敏感字段 PRIVATE-987654321 不得存入浏览器';
+      let requests = 0;
+      await page.route('**/messages', async route => {
+        requests++;
+        if (status === 0) await route.abort('connectionfailed');
+        else await route.fulfill({ status, json: { detail: '测试拒收或结果不明' } });
+      });
+      await input.fill(original);
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByRole('alert')).toBeVisible();
+      await expect(input).toHaveValue(original);
+      const stored = await page.evaluate(() => JSON.stringify(sessionStorage));
+      expect(stored).not.toContain(original);
+      expect(stored).not.toContain('PRIVATE-987654321');
+      if ([400, 409, 422].includes(status)) expect(stored).not.toContain('submission_id');
+      else expect(stored).toContain('submission_id');
+      await input.fill(edited);
+      await page.reload();
+      await expect(page.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+      await expect(input).toHaveValue('');
+      expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain('PRIVATE-987654321');
+      expect(requests).toBe(1);
+    });
+  }
+}
+
+test('失败消息主动重试后仍失败，取消排队或运行消息后进入真实终态', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('用于重试失败');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByRole('button', { name: '重试原消息' })).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: '重试原消息' }).click();
+  await expect(page.getByText('处理尝试 2', { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('button', { name: '重试原消息' })).toBeEnabled();
+  await expect(page.locator('article.user')).toHaveCount(1);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(0);
+  await input.fill('这次主动取消');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '取消处理', exact: true }).click();
+  await expect(page.getByText('已取消，未交付回答', { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('button', { name: '重试原消息' })).toHaveCount(0);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(0);
+  await input.fill('停止后仍可编辑草稿');
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
+});
+
+test('双标签服务端拒收保留草稿，不显示发送成功也不自动补发', async ({ page, context }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  await expect(page).toHaveURL(/conversation=/);
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await expect(other.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+  await other.getByRole('textbox', { name: '消息' }).fill('拒收后保留的草稿');
+  await page.getByRole('textbox', { name: '消息' }).fill('第一个标签接收');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await other.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(other.getByRole('alert')).toContainText('活动处理');
+  await expect(other.getByRole('textbox', { name: '消息' })).toHaveValue('拒收后保留的草稿');
+  await expect(other.locator('article.user').getByText('拒收后保留的草稿', { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(1, { timeout: 30_000 });
+  await other.getByRole('button', { name: '重新读取' }).click();
+  await expect(other.getByTestId('assistant-message')).toHaveCount(1);
+  await expect(other.locator('article.user')).toHaveCount(1);
+  await expect(other.getByRole('textbox', { name: '消息' })).toHaveValue('拒收后保留的草稿');
+  await other.close();
 });
 
 test('模型缺失必要回答时展示失败，刷新不出现兜底回答', async ({ page }) => {
