@@ -5,7 +5,7 @@
 - GitHub 仓库：`Chenhaja/FaultLens`。当前 checkout 没有配置 Git remote；所有 `gh` 命令必须显式指定 `--repo Chenhaja/FaultLens`。
 - 父规格：[#18](https://github.com/Chenhaja/FaultLens/issues/18)。
 - 当前 checkpoint：[`issue-23-checkpoint.md`](issue-23-checkpoint.md)。这是唯一活动进度记录。
-- 当前票：[#24 — Prometheus 指标调查与证据回查](https://github.com/Chenhaja/FaultLens/issues/24)，其前置 #23 已关闭。
+- 当前票：[#25 — Loki 日志与统计参与调查](https://github.com/Chenhaja/FaultLens/issues/25)，其前置 #24 已关闭；#26/#27/#31/#32 同样因 #24 关闭而进入候选前沿。
 
 GitHub 负责远端 issue 状态和依赖；checkpoint 负责本地 checkout/branch/HEAD、未提交实现、证据和下一步。二者记录的是不同状态，不相互代替。
 

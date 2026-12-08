@@ -11,7 +11,7 @@
 
 ## 当前进度
 
-**状态：#23 `completed`，#24 是当前唯一无阻塞 OPEN 实施票；#23 的验收和 GitHub 同步完成。**
+**状态：#24 `completed`，#25/#26/#27/#31/#32 等依赖 #24 的票现可进入前沿；#24 的 canonical 验收和 GitHub 同步完成。**
 
 - #23 集成基线 commit：`ce66442880a1e026e7ebec98e632491495b39386`，branch `integration/first-release`。该提交只含被授权的 #19–#23 产品基线文件；剩余 research、deploy、prototype 和临时工具差异原样保留。
 - #23 canonical 实测：169 pytest passed；36 browser 场景、23 个模型 HTTP 替身调用、0 次付费调用；mypy、pip check、前端 typecheck/build、diff check 和迁移 wheel 验证通过，详见本 checkpoint 后段。
@@ -44,7 +44,7 @@
 
 - #19 已关闭，评论状态/产品验收见此前记录；#20/#21/#22 已关闭并分别发布验收评论。
 - #23 已在 2026-12-07 发布 canonical 验收评论 https://github.com/Chenhaja/FaultLens/issues/23#issuecomment-7484768370，并通过 REST PATCH 关闭；`gh issue view` 复核 CLOSED，关闭时间 2026-12-07 14:15:16Z。
-- #24 当前 OPEN，前置 #23 已关闭。#18 仍 OPEN；勿由 #23 关闭推断父规格完成。
+- #24 已按用户授权发布验收评论 https://github.com/Chenhaja/FaultLens/issues/24#issuecomment-7515721036 并通过 REST PATCH 关闭；`gh issue view` 复核 `CLOSED`，关闭时间 2026-12-08 11:39:25Z。#25/#26/#27/#31/#32 因 #24 关闭进入候选前沿；#18 仍 OPEN，#36 仍受后续票据阻塞。
 - 本会话授权范围：逐票验收后发布评论及关闭对应 subissue；未授权创建 PR、push。提交仅有用户后来明确授权的 #19–#23 产品基线 commit `ce66442`。
 
 ## 验收记录
