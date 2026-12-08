@@ -23,7 +23,7 @@ class PrometheusFixture:
                     payload: Any = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"job": "api"}, "value": [1700000000, "1"]}]}, "warnings": [], "infos": []}
                 else:
                     payload = {"status": "success", "data": [], "warnings": [], "infos": []}
-                encoded = json.dumps(payload).encode()
+                encoded = json.dumps(owner.payload if owner.payload is not None else payload).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
@@ -34,6 +34,7 @@ class PrometheusFixture:
                 return
 
         self.calls: list[str] = []
+        self.payload: dict[str, Any] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -97,6 +98,125 @@ def test_agent_prometheus_query_persists_evidence_and_history_read_does_not_requ
         assert snapshot.status_code == 200
         assert snapshot.json()["query"] == 'up{job="api"}'
         assert app.client.get(f"/api/investigations/{investigation_id}/evidence/{uuid4()}").status_code == 404
+        assert len(fixture.calls) == 1
+    finally:
+        fixture.close()
+
+
+def test_cancel_during_investigation_model_call_blocks_new_observation(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    model_started = threading.Event()
+    release_model = threading.Event()
+    try:
+        app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "create-cancel", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "Prometheus"})},
+            }]}}]},
+            lambda body: (model_started.set(), release_model.wait(5), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "query-after-cancel", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+            }]}}]})[-1],
+        ]
+        app.start(worker=True)
+        conversation = app.create()
+        assert app.send(conversation, "服务为什么变慢？").status_code == 202
+        handoff = app.history(conversation, "handed_off")
+        investigation_id = handoff["turns"][0]["investigation_id"]
+        assert model_started.wait(10)
+        cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
+        assert cancelled.status_code == 202
+        release_model.set()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"cancelled", "failed", "completed_inconclusive"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "cancelled", detail
+        assert fixture.calls == []
+    finally:
+        release_model.set()
+        fixture.close()
+
+
+def test_report_correction_cannot_start_new_prometheus_observation(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    try:
+        app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "query-repair", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+            }]}}]},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "invalid-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                    "coverage": "Prometheus", "certainty": "conclusive", "conclusion": "证据足够", "evidence": [str(uuid4())],
+                    "alternatives": ["其他原因"], "gaps": ["缺少更多时间范围"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
+                })},
+            }]}}]},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "query-during-repair", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "rate(http_requests_total[5m])", "mode": "instant"})},
+            }]}}]},
+        ]
+        app.start(worker=True)
+        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
+        assert response.status_code == 202
+        investigation_id = response.json()["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"failed", "completed_inconclusive", "completed_conclusive"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "failed", detail
+        assert len(fixture.calls) == 1
+        assert len(detail["tool_calls"]) == 2
+    finally:
+        fixture.close()
+
+
+def test_report_can_reference_returned_evidence_id_without_requery(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    try:
+        app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "query-evidence", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+            }]}}]},
+            lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "read-evidence", "type": "function", "function": {"name": "prometheus_read_evidence", "arguments": json.dumps({"evidence_id": json.loads(body["messages"][-1]["content"])["evidence_ids"][0]})},
+            }]}}]},
+            lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "report-evidence", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                    "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断", "evidence": [json.loads(body["messages"][-1]["content"])["evidence_ids"][0]],
+                    "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
+                })},
+            }]}}]},
+        ]
+        app.start(worker=True)
+        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
+        assert response.status_code == 202
+        investigation_id = response.json()["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"failed", "completed_inconclusive", "completed_conclusive"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "completed_conclusive", detail
+        assert detail["report"]["evidence"] == [detail["evidence"][0]["id"]]
+        assert [call["model_round"] for call in detail["tool_calls"]] == [1, 2]
         assert len(fixture.calls) == 1
     finally:
         fixture.close()

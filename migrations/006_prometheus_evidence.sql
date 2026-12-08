@@ -12,6 +12,9 @@ CREATE TABLE investigation_tool_calls (
     UNIQUE(investigation_id, call_id),
     UNIQUE(investigation_id, id)
 );
+ALTER TABLE investigation_tool_calls ADD COLUMN model_round integer NOT NULL DEFAULT 1 CHECK (model_round > 0);
+ALTER TABLE investigation_tool_calls DROP CONSTRAINT investigation_tool_calls_investigation_id_call_id_key;
+ALTER TABLE investigation_tool_calls ADD CONSTRAINT investigation_tool_calls_round_call_key UNIQUE(investigation_id, model_round, call_id);
 CREATE TABLE investigation_evidence (
     id uuid PRIMARY KEY,
     investigation_id uuid NOT NULL REFERENCES investigations(id),
@@ -28,6 +31,10 @@ CREATE TABLE investigation_evidence (
     sensitive_processed boolean NOT NULL DEFAULT false,
     UNIQUE(investigation_id,id)
 );
+ALTER TABLE investigation_evidence ADD COLUMN observed_start timestamptz;
+ALTER TABLE investigation_evidence ADD COLUMN observed_end timestamptz;
+ALTER TABLE investigation_evidence ADD COLUMN step_seconds double precision;
+ALTER TABLE investigation_evidence ADD COLUMN query_duration_ms double precision;
 ALTER TABLE investigation_evidence ADD CONSTRAINT investigation_evidence_call_ownership_fk
     FOREIGN KEY(investigation_id,tool_call_id) REFERENCES investigation_tool_calls(investigation_id,id);
 CREATE INDEX investigation_evidence_investigation_time ON investigation_evidence(investigation_id,executed_at,id);

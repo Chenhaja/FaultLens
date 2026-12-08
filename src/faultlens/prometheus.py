@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import time
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -27,7 +28,6 @@ class PrometheusAdapter:
         *,
         timeout_seconds: float = 10,
         max_response_bytes: int = 1_000_000,
-        max_range_seconds: int = 7 * 24 * 3600,
         max_points: int = 2000,
         username: str | None = None,
         password: str | None = None,
@@ -49,12 +49,11 @@ class PrometheusAdapter:
             raise ValueError("Prometheus 地址不受支持")
         if (username is not None) != (password is not None) or (bearer_token is not None and not bearer_token.strip()):
             raise ValueError("Prometheus 认证配置不完整")
-        if not 0 < timeout_seconds <= 60 or max_response_bytes < 256 or max_range_seconds < 1 or max_points < 2:
+        if not 0 < timeout_seconds <= 60 or max_response_bytes < 256 or max_points < 2:
             raise ValueError("Prometheus 限额无效")
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
-        self.max_range_seconds = max_range_seconds
         self.max_points = max_points
         self.auth = (username, password) if username is not None and password is not None else None
         self.headers = {"Authorization": "Bearer " + bearer_token} if bearer_token else {}
@@ -64,6 +63,7 @@ class PrometheusAdapter:
     def _request(self, endpoint: str, params: dict[str, str] | list[tuple[str, str]]) -> dict[str, Any]:
         if not self.allow_egress:
             raise PrometheusFailure("egress_denied")
+        started = time.monotonic()
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds, transport=self.transport) as client:
                 with client.stream("GET", self.base_url + "/api/v1/" + endpoint, params=cast(Any, params), headers=self.headers, auth=self.auth) as response:
@@ -93,7 +93,7 @@ class PrometheusAdapter:
         data = value["data"]
         if not isinstance(data, (dict, list)):
             raise PrometheusFailure("invalid_response")
-        return {"status": "success", "data": data, "warnings": self._strings(value.get("warnings", [])), "infos": self._strings(value.get("infos", []))}
+        return {"status": "success", "data": data, "warnings": self._strings(value.get("warnings", [])), "infos": self._strings(value.get("infos", [])), "duration_ms": round((time.monotonic() - started) * 1000, 3)}
 
     @staticmethod
     def _strings(value: Any) -> list[str]:
@@ -116,7 +116,7 @@ class PrometheusAdapter:
     def query_range(self, query: str, start: datetime, end: datetime, step: timedelta) -> dict[str, Any]:
         seconds = (end - start).total_seconds()
         step_seconds = step.total_seconds()
-        if seconds <= 0 or seconds > self.max_range_seconds or not math.isfinite(seconds) or step_seconds <= 0 or not math.isfinite(step_seconds):
+        if seconds <= 0 or not math.isfinite(seconds) or step_seconds <= 0 or not math.isfinite(step_seconds):
             raise PrometheusFailure("invalid_range")
         if math.ceil(seconds / step_seconds) + 1 > self.max_points:
             raise PrometheusFailure("query_point_limit")
