@@ -65,6 +65,14 @@ class Settings:
     sensitive_fields: tuple[str, ...] = field(repr=False)
     sensitive_patterns: tuple[str, ...] = field(repr=False)
     sensitive_secrets: tuple[str, ...] = field(repr=False)
+    prometheus_url: str | None = field(default=None, repr=False)
+    prometheus_username: str | None = field(default=None, repr=False)
+    prometheus_password: str | None = field(default=None, repr=False)
+    prometheus_bearer_token: str | None = field(default=None, repr=False)
+    prometheus_timeout: float = 10.0
+    prometheus_max_response: int = 1_000_000
+    prometheus_max_range: int = 7 * 24 * 3600
+    prometheus_max_points: int = 2000
 
     @classmethod
     def load(cls) -> Settings:
@@ -175,8 +183,44 @@ class Settings:
         if max_input_tokens + max_output_tokens > model_context_tokens:
             raise ValueError("MAX_INPUT_TOKENS 与 MAX_OUTPUT_TOKENS 之和不能超过 MODEL_CONTEXT_TOKENS")
         token_counter = load_tokenizer(required("TOKENIZER_PATH"))
+        prometheus_url = os.environ.get("FAULTLENS_PROMETHEUS_URL", "").strip() or None
+        prometheus_username = os.environ.get("FAULTLENS_PROMETHEUS_USERNAME", "").strip() or None
+        prometheus_password = os.environ.get("FAULTLENS_PROMETHEUS_PASSWORD", "") or None
+        prometheus_bearer_token = os.environ.get("FAULTLENS_PROMETHEUS_BEARER_TOKEN", "") or None
+        if prometheus_url is not None:
+            try:
+                prometheus_parts = urlsplit(prometheus_url)
+                prometheus_port = prometheus_parts.port
+            except ValueError:
+                raise ValueError("不支持 FAULTLENS_PROMETHEUS_URL") from None
+            if (prometheus_parts.scheme not in {"http", "https"} or not prometheus_parts.hostname
+                    or prometheus_parts.username or prometheus_parts.password or prometheus_parts.query
+                    or prometheus_parts.fragment or prometheus_parts.path not in {"", "/"}
+                    or (prometheus_parts.scheme == "http" and prometheus_parts.hostname not in {"localhost", "127.0.0.1", "::1"})):
+                raise ValueError("不支持 FAULTLENS_PROMETHEUS_URL")
+            if prometheus_port is not None and not 1 <= prometheus_port <= 65535:
+                raise ValueError("不支持 FAULTLENS_PROMETHEUS_URL")
+            if (prometheus_username is None) != (prometheus_password is None):
+                raise ValueError("Prometheus 用户名密码必须同时配置")
+            if prometheus_bearer_token is not None and not prometheus_bearer_token.strip():
+                raise ValueError("不支持 FAULTLENS_PROMETHEUS_BEARER_TOKEN")
+        elif any(value is not None for value in (prometheus_username, prometheus_password, prometheus_bearer_token)):
+            raise ValueError("Prometheus 认证不能脱离 URL 配置")
+        try:
+            prometheus_timeout = float(os.environ.get("FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS", "10"))
+        except ValueError:
+            raise ValueError("不支持 FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS") from None
+        if not math.isfinite(prometheus_timeout) or not 0 < prometheus_timeout <= 60:
+            raise ValueError("不支持 FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS")
+        prometheus_max_response = limit("PROMETHEUS_MAX_RESPONSE_BYTES", 1_000_000)
+        prometheus_max_range = limit("PROMETHEUS_MAX_RANGE_SECONDS", 7 * 24 * 3600)
+        prometheus_max_points = limit("PROMETHEUS_MAX_POINTS", 2000)
+        if prometheus_max_points < 2:
+            raise ValueError("不支持 FAULTLENS_PROMETHEUS_MAX_POINTS")
         return cls(dsn, required("AUTH_USER"), required("AUTH_PASSWORD"), url,
                    model_name, required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
                    limit("MAX_INPUT_BYTES", 16384), limit("MAX_CONTEXT_BYTES", 65536), limit("MAX_RESPONSE_BYTES", 262144),
                    max_input_tokens, max_output_tokens, model_context_tokens, token_reserve, token_counter,
-                   concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"))
+                   concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"), prometheus_url,
+                   prometheus_username, prometheus_password, prometheus_bearer_token, prometheus_timeout,
+                   prometheus_max_response, prometheus_max_range, prometheus_max_points)

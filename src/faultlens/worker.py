@@ -16,6 +16,7 @@ from faultlens import investigations
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
+from faultlens.prometheus import PrometheusFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
@@ -202,38 +203,60 @@ async def run() -> None:
         draft: Any = None
         try:
             safe_context, input_count = policy.process(claimed["model_context"])
+            toolset = [*investigations.PROMETHEUS_TOOLS, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url else [investigations.SUBMIT_REPORT_TOOL]
             messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS}, *safe_context]
-            for correction in range(2):
-                response = await complete(settings, messages, tools=[investigations.SUBMIT_REPORT_TOOL])
+            repair_attempts = 0
+            while True:
+                if investigations.is_cancelled(pool, identifier):
+                    with pool.connection() as conn:
+                        conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
+                    return
+                response = await complete(settings, messages, tools=toolset)
                 response, output_count = policy.process(response)
                 response = validate_response(response)
                 if response["choices"][0]["finish_reason"] != "tool_calls":
                     raise ModelFailure("missing_agent_report")
                 calls = response["choices"][0]["message"]["tool_calls"]
-                if len(calls) != 1 or calls[0]["function"]["name"] != "submit_report":
+                if len(calls) != 1:
                     raise ModelFailure("unsupported_investigation_tool")
+                call = calls[0]
+                name = call["function"]["name"]
+                try:
+                    arguments = json.loads(call["function"]["arguments"])
+                except ValueError as exc:
+                    raise ModelFailure("invalid_investigation_tool_arguments") from exc
                 agent_message = response["choices"][0]["message"]
                 agent_message.setdefault("content", None)
-                draft, report_count = policy.process(json.loads(calls[0]["function"]["arguments"]))
+                if name in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"}:
+                    try:
+                        tool_result = await asyncio.to_thread(investigations.execute_prometheus_tool, pool, identifier, call["id"], name, arguments, settings, policy)
+                    except (PrometheusFailure, SensitiveFailure, ValueError) as exc:
+                        code = exc.code if isinstance(exc, PrometheusFailure) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_prometheus_arguments"
+                        tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, call["id"], name, arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False})
+                    messages.extend([agent_message, {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}])
+                    continue
+                if name != "submit_report" or set(arguments) != {"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}:
+                    raise ModelFailure("unsupported_investigation_tool")
+                draft, report_count = policy.process(arguments)
                 try:
-                    investigations.validate_report(draft, set())
+                    investigations.validate_report(draft, investigations.evidence_ids(pool, identifier))
                 except ValueError:
-                    if correction:
+                    if repair_attempts:
                         raise
+                    repair_attempts = 1
                     investigations.save_draft(pool, identifier, job_id, draft)
                     messages.extend([
                         agent_message,
-                        {"role": "tool", "tool_call_id": calls[0]["id"], "content": "报告结构或引用校验失败。请只修正报告字段；不允许新增观测或材料。"},
+                        {"role": "tool", "tool_call_id": call["id"], "content": "报告结构或引用校验失败。请只修正报告字段和已有 evidence_id；不允许新增观测或材料。"},
                     ])
                     continue
-                report_id = investigations.complete(pool, identifier, job_id, draft, set())
+                report_id = investigations.complete(pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier))
                 logger.info("Agent 调查报告已验证并保存", extra={
                     "event": "investigation_completed", "report_id": str(report_id),
                     "sensitive_processed": input_count + output_count + report_count > 0,
                     "count": 1, "duration_ms": round((time.monotonic()-started)*1000),
                 })
                 return
-            raise ValueError("Agent 报告修正次数耗尽")
         except (ModelFailure, SensitiveFailure, ValueError) as exc:
             code = exc.code if isinstance(exc, ModelFailure) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "report_validation_failed"
             logger.warning("调查未能交付有效报告", exc_info=True, extra={"event": "investigation_failed", "error_code": code, **context})

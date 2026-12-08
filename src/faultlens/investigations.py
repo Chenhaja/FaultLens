@@ -1,6 +1,7 @@
 """调查创建、状态转换和正式报告的唯一业务入口。"""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from typing import Any
@@ -10,6 +11,10 @@ from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
+
+from faultlens.config import Settings
+from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
+from faultlens.safety import SensitivePolicy, SensitiveFailure
 
 
 CREATE_INVESTIGATION_TOOL = {
@@ -53,7 +58,64 @@ SUBMIT_REPORT_TOOL = {
     },
 }
 
-REPORT_INSTRUCTIONS = "你是调查 Agent。只根据提供的内容撰写完整报告；没有观测证据时明确说明不确定，不得编造材料。当前没有已验证的现场观测材料，evidence 必须为空列表。通过 submit_report 提交报告。"
+PROMETHEUS_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "prometheus_discover",
+            "description": "发现 Prometheus 的标签、标签值或时间范围内的序列；不接受 URL。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["label_names", "label_values", "series"]},
+                    "label": {"type": "string"},
+                    "match": {"type": "array", "items": {"type": "string"}},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                },
+                "required": ["operation"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prometheus_query",
+            "description": "对已配置 Prometheus 执行有界即时或区间 PromQL 查询；不接受 URL。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["instant", "range"]},
+                    "at": {"type": "string"},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                    "step_seconds": {"type": "number"},
+                },
+                "required": ["query", "mode"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "prometheus_read_evidence",
+            "description": "读取当前调查已保存的 Prometheus 证据快照，不重新查询上游。",
+            "parameters": {
+                "type": "object",
+                "properties": {"evidence_id": {"type": "string"}},
+                "required": ["evidence_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+PROMETHEUS_TOOL_NAMES: tuple[str, ...] = ("prometheus_discover", "prometheus_query", "prometheus_read_evidence")
+
+REPORT_INSTRUCTIONS = "你是调查 Agent。按需使用受控 Prometheus 工具发现、查询或读取已保存证据；只根据提供的内容撰写完整报告。不要把无数据当作不存在，不要编造材料。evidence 只能填写工具返回的 evidence_id。通过 submit_report 提交报告。"
 
 
 def _fingerprint(value: dict[str, Any]) -> str:
@@ -91,6 +153,142 @@ def validate_report(report: Any, material_ids: set[str]) -> dict[str, Any]:
     if any(reference not in material_ids for reference in report["evidence"]):
         raise ValueError("报告引用不属于当前调查")
     return report
+def _parse_time(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError("时间参数无效")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("时间参数无效") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("时间参数必须带时区")
+    return parsed
+
+
+def _require_keys(arguments: Any, required: set[str], optional: set[str]) -> dict[str, Any]:
+    if not isinstance(arguments, dict) or set(arguments) - required - optional or not required.issubset(arguments):
+        raise ValueError("Prometheus 工具参数无效")
+    return arguments
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _jsonable(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_jsonable(child) for child in value]
+    return value
+
+
+def _classify(data: Any) -> str:
+    if isinstance(data, dict) and isinstance(data.get("result"), list):
+        return "empty" if not data["result"] else "complete"
+    if isinstance(data, list):
+        return "empty" if not data else "complete"
+    return "complete"
+
+
+def execute_prometheus_tool(
+    pool: ConnectionPool[Any],
+    investigation_id: UUID,
+    call_id: str,
+    tool_name: str,
+    arguments: Any,
+    settings: Settings,
+    policy: SensitivePolicy,
+) -> dict[str, Any]:
+    """执行一个受控 Prometheus 调用，并在返回前原子保存结果与证据。"""
+    if tool_name not in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"} or not call_id:
+        raise ValueError("未授权的调查工具")
+    with pool.connection() as conn:
+        previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND call_id=%s", (investigation_id, call_id)).fetchone()
+        if previous is not None:
+            return dict(previous["result"])
+    if tool_name == "prometheus_read_evidence":
+        args = _require_keys(arguments, {"evidence_id"}, set())
+        try:
+            evidence_id = UUID(args["evidence_id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("证据标识无效") from exc
+        with pool.connection() as conn:
+            row = conn.execute("SELECT id,source,target,observed_at,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
+            if row is None:
+                raise ValueError("证据不属于当前调查")
+            result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": _jsonable(dict(row)), "requeried": False}
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,'succeeded',%s)", (uuid4(), investigation_id, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
+            return result
+    if settings.prometheus_url is None:
+        raise PrometheusFailure("prometheus_unavailable")
+    adapter = PrometheusAdapter(settings.prometheus_url, timeout_seconds=settings.prometheus_timeout, max_response_bytes=settings.prometheus_max_response, max_range_seconds=settings.prometheus_max_range, max_points=settings.prometheus_max_points, username=settings.prometheus_username, password=settings.prometheus_password, bearer_token=settings.prometheus_bearer_token, allow_egress=settings.allow_egress)
+    if tool_name == "prometheus_discover":
+        args = _require_keys(arguments, {"operation"}, {"label", "match", "start", "end"})
+        operation = args["operation"]
+        start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
+        if operation == "label_names":
+            raw = adapter.label_names(start=start, end=end)
+            target = "label_names"
+        elif operation == "label_values":
+            if not isinstance(args.get("label"), str):
+                raise ValueError("标签参数无效")
+            raw = adapter.label_values(args["label"], start=start, end=end)
+            target = "label_values:" + args["label"]
+        elif operation == "series":
+            if not isinstance(args.get("match"), list) or not all(isinstance(value, str) for value in args["match"]):
+                raise ValueError("序列匹配参数无效")
+            raw = adapter.series(args["match"], start=start, end=end)
+            target = "series"
+        else:
+            raise ValueError("发现操作无效")
+        query = None
+    else:
+        args = _require_keys(arguments, {"query", "mode"}, {"at", "start", "end", "step_seconds"})
+        if not isinstance(args["query"], str) or args["mode"] not in {"instant", "range"}:
+            raise ValueError("Prometheus 查询参数无效")
+        if args["mode"] == "instant":
+            at = _parse_time(args.get("at"))
+            raw = adapter.query(args["query"], at=at)
+        else:
+            start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
+            if start is None or end is None or not isinstance(args.get("step_seconds"), (int, float)) or isinstance(args.get("step_seconds"), bool):
+                raise ValueError("区间查询参数无效")
+            raw = adapter.query_range(args["query"], start, end, timedelta(seconds=float(args["step_seconds"])))
+        target, query = "query", args["query"]
+    safe, count = policy.process(raw)
+    evidence_id, call_record_id = uuid4(), uuid4()
+    result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": safe, "warnings": safe.get("warnings", []) if isinstance(safe, dict) else [], "requeried": True}
+    with pool.connection() as conn:
+        with conn.transaction():
+            existing = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND call_id=%s FOR UPDATE", (investigation_id, call_id)).fetchone()
+            if existing is not None:
+                return dict(existing["result"])
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,'succeeded',%s)", (call_record_id, investigation_id, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_at,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'prometheus',%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, _parse_time(args.get("at")) if tool_name == "prometheus_query" and args.get("mode") == "instant" else None, query, None, _classify(safe.get("data") if isinstance(safe, dict) else safe), Jsonb(safe), Jsonb(safe.get("warnings", []) if isinstance(safe, dict) else []), count > 0))
+    return result
+
+
+def record_tool_failure(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, tool_name: str, arguments: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """在把失败结果交给 Agent 前可靠保存工具执行记录。"""
+    if tool_name not in {"prometheus_discover", "prometheus_query", "prometheus_read_evidence"}:
+        raise ValueError("未授权的调查工具")
+    with pool.connection() as conn:
+        with conn.transaction():
+            previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND call_id=%s FOR UPDATE", (investigation_id, call_id)).fetchone()
+            if previous is not None:
+                return dict(previous["result"])
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,'failed',%s)", (uuid4(), investigation_id, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
+    return result
+
+
+def evidence_ids(pool: ConnectionPool[Any], investigation_id: UUID) -> set[str]:
+    """读取当前调查已经可靠保存的材料身份。"""
+    with pool.connection() as conn:
+        rows = conn.execute("SELECT id FROM investigation_evidence WHERE investigation_id=%s", (investigation_id,)).fetchall()
+        return {str(row["id"]) for row in rows}
 
 
 def handoff(
@@ -211,6 +409,28 @@ def create_independent(
                 (investigation_id, request_id, fingerprint, job_id, Jsonb([{"role": "user", "content": question}])),
             )
             return {"id": investigation_id, "status": "queued"}
+def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
+    """接受调查取消；Worker 在下一模型或工具边界停止推进。"""
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute("SELECT id,status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "调查不存在")
+            if row["status"] == "queued":
+                conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s", (investigation_id,))
+                row["status"] = "cancelled"
+            elif row["status"] == "running":
+                conn.execute("UPDATE investigations SET status='cancelling' WHERE id=%s", (investigation_id,))
+                row["status"] = "cancelling"
+            return dict(row)
+
+
+def is_cancelled(pool: ConnectionPool[Any], investigation_id: UUID) -> bool:
+    with pool.connection() as conn:
+        row = conn.execute("SELECT status FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
+        return row is None or row["status"] in {"cancelling", "cancelled"}
+
+
 def claim(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int) -> dict[str, Any] | None:
     """使用原生 job 身份领取唯一排队调查。"""
     with pool.connection() as conn:
@@ -260,6 +480,24 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
     return report_id
 
 
+def evidence_detail(pool: ConnectionPool[Any], investigation_id: UUID, evidence_id: UUID) -> dict[str, Any]:
+    """读取已保存证据快照；不会重新查询 Prometheus。"""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT id,investigation_id,source,target,observed_at,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "证据不存在")
+        return dict(row)
+
+
+def evidence_listing(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
+    """读取调查的证据索引，不返回未授权调查的材料。"""
+    with pool.connection() as conn:
+        if conn.execute("SELECT id FROM investigations WHERE id=%s", (investigation_id,)).fetchone() is None:
+            raise HTTPException(404, "调查不存在")
+        rows = conn.execute("SELECT id,source,target,observed_at,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
+        return {"investigation_id": investigation_id, "evidence": rows}
+
+
 def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
     """读取独立调查视图，与会话交接链接共享同一正式报告。
 
@@ -277,4 +515,7 @@ def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
         row = conn.execute("SELECT i.id,i.conversation_id,i.source_message_id,i.status,i.failure_code,i.failure_message,i.draft,r.id AS report_id,r.content AS report FROM investigations i LEFT JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id=%s", (investigation_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "调查不存在")
-        return dict(row)
+        result = dict(row)
+        result["tool_calls"] = conn.execute("SELECT id,call_id,tool_name,status,result,created_at,completed_at FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY created_at,id", (investigation_id,)).fetchall()
+        result["evidence"] = conn.execute("SELECT id,source,target,observed_at,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
+        return result
