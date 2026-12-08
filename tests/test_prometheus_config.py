@@ -43,3 +43,6 @@ def test_prometheus_http_egress_and_bounds_are_explicit(monkeypatch: pytest.Monk
     monkeypatch.setenv("FAULTLENS_PROMETHEUS_MAX_POINTS", "100")
     configured = Settings.load()
     assert (configured.prometheus_timeout, configured.prometheus_max_response, configured.prometheus_max_points) == (3, 4096, 100)
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_MAX_RESPONSE_BYTES", "255")
+    with pytest.raises(ValueError, match="PROMETHEUS_MAX_RESPONSE_BYTES"):
+        Settings.load()

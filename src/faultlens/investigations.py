@@ -290,6 +290,16 @@ def execute_prometheus_tool(
     result = {"status": "success", "evidence_ids": [str(evidence_id)], "data": safe, "warnings": warnings, "query_duration_ms": safe.get("duration_ms") if isinstance(safe, dict) else None, "completeness": _classify(safe.get("data") if isinstance(safe, dict) else safe, warnings), "requeried": True}
     with pool.connection() as conn:
         with conn.transaction():
+            state = conn.execute("SELECT status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
+            if state is None:
+                raise PrometheusFailure("investigation_not_running")
+            returned_after_cancel = state["status"] in {"cancelling", "cancelled"}
+            if state["status"] != "running" and not returned_after_cancel:
+                raise PrometheusFailure("investigation_not_running")
+            if returned_after_cancel:
+                result["status"] = "cancelled"
+                result["returned_after_cancel"] = True
+                result["used_for_analysis"] = False
             existing = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s FOR UPDATE", (investigation_id, model_round, call_id)).fetchone()
             if existing is not None:
                 return dict(existing["result"])

@@ -212,6 +212,8 @@ class Settings:
         if not math.isfinite(prometheus_timeout) or not 0 < prometheus_timeout <= 60:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS")
         prometheus_max_response = limit("PROMETHEUS_MAX_RESPONSE_BYTES", 1_000_000)
+        if prometheus_max_response < 256:
+            raise ValueError("FAULTLENS_PROMETHEUS_MAX_RESPONSE_BYTES 必须至少为 256")
         prometheus_max_points = limit("PROMETHEUS_MAX_POINTS", 2000)
         if prometheus_max_points < 2:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_MAX_POINTS")
