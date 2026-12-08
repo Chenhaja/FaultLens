@@ -270,6 +270,35 @@ def create_app() -> FastAPI:
         """读取调查状态及唯一正式报告。"""
         return investigations.detail(request.app.state.pool, investigation_id)
 
+    @app.post("/api/investigations/{investigation_id}/cancel", status_code=202)
+    def cancel_investigation(investigation_id: UUID, request: Request) -> dict[str, object]:
+        """接受调查取消，不把 HTTP 回执冒充已停止。"""
+        return investigations.cancel(request.app.state.pool, investigation_id)
+
+    @app.get("/api/prometheus")
+    def prometheus_capabilities() -> dict[str, object]:
+        """返回不含凭证的已部署 Prometheus 能力摘要。"""
+        return {
+            "configured": settings.prometheus_url is not None,
+            "tools": list(investigations.PROMETHEUS_TOOL_NAMES) if settings.prometheus_url else [],
+            "bounds": {
+                "timeout_seconds": settings.prometheus_timeout,
+                "max_response_bytes": settings.prometheus_max_response,
+                "max_range_seconds": settings.prometheus_max_range,
+                "max_points": settings.prometheus_max_points,
+            } if settings.prometheus_url else None,
+        }
+
+    @app.get("/api/investigations/{investigation_id}/evidence")
+    def investigation_evidence(investigation_id: UUID, request: Request) -> dict[str, object]:
+        """读取当前调查的已保存证据索引，不重新查询上游。"""
+        return investigations.evidence_listing(request.app.state.pool, investigation_id)
+
+    @app.get("/api/investigations/{investigation_id}/evidence/{evidence_id}")
+    def investigation_evidence_detail(investigation_id: UUID, evidence_id: UUID, request: Request) -> dict[str, object]:
+        """读取单份历史证据快照，不重新查询上游。"""
+        return investigations.evidence_detail(request.app.state.pool, investigation_id, evidence_id)
+
     @app.get("/api/conversations/{conversation_id}/events")
     async def events(conversation_id: UUID, request: Request, cursor: str | None = None) -> Response:
         """接续当前会话视图，不绑定 Worker 生命周期。

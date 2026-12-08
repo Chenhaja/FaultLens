@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from faultlens.config import Settings
+
+
+def _env(monkeypatch: pytest.MonkeyPatch) -> None:
+    values = {
+        "DATABASE_DSN": "host=localhost dbname=faultlens_test user=postgres",
+        "AUTH_USER": "operator", "AUTH_PASSWORD": "test-only", "MODEL_URL": "https://model.example/v1/chat/completions",
+        "MODEL_NAME": "deepseek-flash", "MODEL_API_KEY": "test-only", "MODEL_THINKING": "disabled",
+        "MODEL_ALLOW_EGRESS": "true", "PUBLIC_ORIGIN": "http://localhost:8000", "MAX_INPUT_TOKENS": "1024",
+        "MAX_OUTPUT_TOKENS": "128", "MODEL_CONTEXT_TOKENS": "2048", "TOKEN_RESERVE": "32",
+        "TOKENIZER_PATH": os.environ["FAULTLENS_TEST_TOKENIZER_PATH"],
+    }
+    for name, value in values.items():
+        monkeypatch.setenv("FAULTLENS_" + name, value)
+
+
+def test_prometheus_configuration_is_optional_and_credentials_are_server_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    monkeypatch.delenv("FAULTLENS_PROMETHEUS_URL", raising=False)
+    assert Settings.load().prometheus_url is None
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_URL", "https://prometheus.example")
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_USERNAME", "operator")
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_PASSWORD", "prom-secret")
+    configured = Settings.load()
+    assert configured.prometheus_url == "https://prometheus.example"
+    assert configured.prometheus_password == "prom-secret"
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_URL", "https://user:secret@prometheus.example")
+    with pytest.raises(ValueError, match="PROMETHEUS_URL"):
+        Settings.load()
+
+
+def test_prometheus_http_egress_and_bounds_are_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_URL", "https://prometheus.example")
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_MAX_RESPONSE_BYTES", "4096")
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_MAX_RANGE_SECONDS", "3600")
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_MAX_POINTS", "100")
+    configured = Settings.load()
+    assert (configured.prometheus_timeout, configured.prometheus_max_response, configured.prometheus_max_range, configured.prometheus_max_points) == (3, 4096, 3600, 100)

@@ -18,7 +18,9 @@ interface Turn {
 }
 interface Conversation { id: string; messages: Message[]; turns: Turn[]; cursor: string }
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string }
-interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null }
+interface InvestigationToolCall { id: string; call_id: string; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
+interface InvestigationEvidence { id: string; source: string; target: string; observed_at: string | null; executed_at: string; query: string | null; unit: string | null; completeness: string; warnings: string[]; sensitive_processed: boolean }
+interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
 interface Fragment { turn_id: string; attempt_id: string; sequence: number; text: string; phase: string; unavailable?: boolean }
 
 /** 保留 HTTP 状态，使明确拒收与结果不明不会混为一谈。 */
@@ -332,7 +334,14 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
-  /** 创建真实会话，创建结果不明时不自动重试。 */
+  async function cancelInvestigation() {
+    if (!investigationId || busy || !['queued', 'running'].includes(investigation?.status ?? '')) return;
+    setBusy(true); setError('');
+    try { await request(`/api/investigations/${encodeURIComponent(investigationId)}/cancel`, { method: 'POST' }); setReload(current => current + 1); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '取消未确认，请重新读取。'); }
+    finally { setBusy(false); }
+  }
+
   async function create() {
     setBusy(true);
     setError('');
@@ -427,6 +436,7 @@ export default function App() {
     <main>
       <header><div><span className="eyebrow">{investigationId ? 'INVESTIGATION' : 'CONVERSATION'}</span><h1>{investigationId ? '调查详情' : directInvestigation ? '新建独立调查' : selected ? '普通会话' : '开始一次交流'}</h1></div>
         {investigationId && investigation?.conversation_id && <button className="subtle" onClick={() => select(investigation.conversation_id!)}>返回发起会话</button>}
+        {investigationId && investigation && ['queued', 'running'].includes(investigation.status) && <button className="subtle" disabled={busy} onClick={() => void cancelInvestigation()}>取消调查</button>}
         <button className="subtle" disabled={busy} onClick={() => { setError(''); setReload(current => current + 1); }}>重新读取</button>
       </header>
       {error && <div className="error" role="alert">{error}</div>}
@@ -442,6 +452,8 @@ export default function App() {
         {investigationId && !investigation && <p className="status" role="status">正在读取调查详情…</p>}
         {investigationId && investigation && <article className="investigation-report" data-testid="investigation-report">
           <p className="status">调查状态：{investigation.status}</p>
+          {investigation.tool_calls.length > 0 && <details open><summary>工具调用与证据链（{investigation.tool_calls.length}）</summary><ul>{investigation.tool_calls.map(call => <li key={call.id}><strong>{call.tool_name}</strong> · {call.status} · {call.result.evidence_ids instanceof Array ? `证据 ${call.result.evidence_ids.map(String).join(', ')}` : '无证据引用'}</li>)}</ul></details>}
+          {investigation.evidence.length > 0 && <details><summary>已保存证据快照（{investigation.evidence.length}）</summary><ul>{investigation.evidence.map(item => <li key={item.id}><a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id}</a> · {item.source} · {item.target} · {item.completeness}</li>)}</ul></details>}
           {investigation.status === 'failed' && <p className="turn-error" role="alert">调查失败：{investigation.failure_message ?? '未能交付有效报告。'}<small>{investigation.failure_code}</small></p>}
           {!investigation.report && investigation.status !== 'failed' && <p role="status">调查尚未交付正式报告。</p>}
           {investigation.report && <>
