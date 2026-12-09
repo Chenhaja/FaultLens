@@ -58,7 +58,7 @@ PostgreSQL 四组局部探针入口为 `prototype/postgres_feasibility_probe.py`
 
 ### 可选：部署 FaultLens 服务
 
-在完成 `bash start.sh` 后，若要让 FaultLens 通过内部网络访问 Loki/Prometheus，先确保 FaultLens 含 Loki 接入与容器文件的代码 revision 已发布并可从 CNB 获取。将该已审阅的 40 位提交 SHA 写入个人变量 `FAULTLENS_SOURCE_REVISION`；不要使用会移动的 `main` 标签。当前本地修改尚未发布，因此尚无可用于 CNB 构建的 source SHA。
+在完成 `bash start.sh` 后，若要让 FaultLens 通过内部网络访问 Loki/Prometheus，先确保 `faultlens-source` 分支上的 FaultLens revision 已审阅并推送到此 CNB 仓库。将该不可变 40 位提交 SHA 写入个人变量 `FAULTLENS_SOURCE_REVISION`；不要使用会移动的 `main` 标签。更新源码时需重新审核并更新固定 SHA。
 
 首次使用前，还需把已校验 SHA256 的固定 DeepSeek V4.1 tokenizer 两个文件放到忽略目录 `.runtime/faultlens/.local/deepseek-v41/`：`tokenizer.json`、`tokenizer_config.json`。该文件不随 Git 源码分发，不在镜像构建或启动时下载。不要把 `.local` 中的模型冒烟请求、响应或日志放入构建上下文。
 
