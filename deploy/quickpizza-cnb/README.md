@@ -20,7 +20,7 @@ FaultLens source and runtime:
 - `FAULTLENS_MAX_INPUT_TOKENS`, `FAULTLENS_MAX_OUTPUT_TOKENS`, `FAULTLENS_MODEL_CONTEXT_TOKENS`, and `FAULTLENS_TOKEN_RESERVE`.
 - Optionally `FAULTLENS_PREVIEW_PORT` (defaults to `8001`).
 
-Inject credentials through CNB personal variables only. Never commit secrets, `.env` files, tokenizer artifacts, or local smoke artifacts. The model endpoint must use HTTPS; no model request is made merely by starting containers.
+Inject credentials through CNB personal variables only. Never commit secrets, `.env` files, tokenizer artifacts, or local smoke artifacts. Alternatively, the launcher reads a trusted shell-format `.env.real-model` from `/workspace` (or the path in `FAULTLENS_ENV_FILE`) before validating settings. Protect this file with `chmod 600`; the launcher refuses group/world-readable modes and never prints its contents. It is ignored by Git. The model endpoint must use HTTPS; no model request is made merely by starting containers.
 
 ## Start and inspect
 
