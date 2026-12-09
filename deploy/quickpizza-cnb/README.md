@@ -12,7 +12,7 @@ Existing QuickPizza stack:
 FaultLens source and runtime:
 
 - `FAULTLENS_SOURCE_REVISION`: full 40-character SHA of the reviewed `faultlens-source` commit.
-- Provision the separately SHA-verified DeepSeek V4.1 tokenizer files at `.runtime/faultlens/.local/deepseek-v41/` after the pinned source checkout is created. The two files are `tokenizer.json` and `tokenizer_config.json`; do not add them to Git.
+- Provision the separately SHA-verified DeepSeek V4.1 `tokenizer.json` at `.runtime/faultlens/.local/deepseek-v41/` after the pinned source checkout is created; do not add it to Git.
 - `FAULTLENS_DB_PASSWORD`: a separate random hexadecimal password, not the QuickPizza DB password.
 - `FAULTLENS_AUTH_USER` and `FAULTLENS_AUTH_PASSWORD`: restricted UI/API Basic Auth credentials.
 - `FAULTLENS_MODEL_URL`, `FAULTLENS_MODEL_API_KEY`, `FAULTLENS_MODEL_NAME=deepseek-flash`, `FAULTLENS_MODEL_THINKING`, `FAULTLENS_MODEL_ALLOW_EGRESS`.
