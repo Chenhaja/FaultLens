@@ -33,6 +33,7 @@ class PrometheusAdapter:
         password: str | None = None,
         bearer_token: str | None = None,
         allow_egress: bool = True,
+        allow_insecure_monitoring_http: bool = False,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         parts = urlsplit(base_url)
@@ -44,7 +45,7 @@ class PrometheusAdapter:
             or parts.query
             or parts.fragment
             or parts.path not in {"", "/"}
-            or (parts.scheme == "http" and parts.hostname not in {"localhost", "127.0.0.1", "::1"} and not (transport is not None and parts.hostname.endswith(".test")))
+            or (parts.scheme == "http" and parts.hostname not in {"localhost", "127.0.0.1", "::1"} and not (allow_insecure_monitoring_http and parts.hostname == "prometheus") and not (transport is not None and parts.hostname.endswith(".test")))
         ):
             raise ValueError("Prometheus 地址不受支持")
         if (username is not None) != (password is not None) or (bearer_token is not None and not bearer_token.strip()):

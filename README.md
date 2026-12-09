@@ -38,7 +38,7 @@ PostgreSQL 四组局部探针入口为 `prototype/postgres_feasibility_probe.py`
 
 ## CNB QuickPizza 演示环境
 
-配置包位于 [`deploy/quickpizza-cnb/`](deploy/quickpizza-cnb/)，用于在**独立 CNB 仓库**运行现成的被观察业务，不是 FaultLens 产品部署。保留官方单体栈的 8 个默认服务：QuickPizza、PostgreSQL、Alloy、Prometheus、Loki、Tempo、Pyroscope、Grafana，不启用 OBI。源码固定到 `grafana/quickpizza` 的提交 `68840258987c81f494f0d8f32d71d5b493eb826f`；镜像使用该提交的标签，尚未锁定摘要。
+配置包位于 [`deploy/quickpizza-cnb/`](deploy/quickpizza-cnb/)，用于在**独立 CNB 仓库**运行现成的被观察业务，并可选在同一 Compose 网络中部署 FaultLens。QuickPizza 单体栈包含 8 个默认服务；FaultLens 用单独的 `bash start-faultlens.sh` 显式启动，不会随基础 `bash start.sh` 自动启用。QuickPizza 源码固定到 `grafana/quickpizza` 的提交 `68840258987c81f494f0d8f32d71d5b493eb826f`；镜像使用该提交的标签，尚未锁定摘要。
 
 ### 准备与启动
 
@@ -55,6 +55,27 @@ PostgreSQL 四组局部探针入口为 `prototype/postgres_feasibility_probe.py`
 
    脚本首次获取固定上游源码，保存到忽略目录 `.runtime/quickpizza/`。需要能访问 GitHub、GHCR 和相关镜像仓库；失败时保留现场并返回错误，不自动切换镜像来源。已有目录不符或有改动时不会重置或覆盖。初始化中断留下的目录需人工检查后再决定如何处理。
 5. 在 CNB 的端口面板访问 **3333**（QuickPizza）与 **3000**（Grafana）；Grafana 用户名为 `admin`，密码取上述个人变量。**私有仓库不等于预览地址私有**，务必确认预览访问限制，不要设置公开分享。配置将这两个端口绑定到 `0.0.0.0` 以支持 CNB 预览，其他服务不发布宿主端口。
+
+### 可选：部署 FaultLens 服务
+
+在完成 `bash start.sh` 后，若要让 FaultLens 通过内部网络访问 Loki/Prometheus，先确保 FaultLens 含 Loki 接入与容器文件的代码 revision 已发布并可从 CNB 获取。将该已审阅的 40 位提交 SHA 写入个人变量 `FAULTLENS_SOURCE_REVISION`；不要使用会移动的 `main` 标签。当前本地修改尚未发布，因此尚无可用于 CNB 构建的 source SHA。
+
+首次使用前，还需把已校验 SHA256 的固定 DeepSeek V4.1 tokenizer 两个文件放到忽略目录 `.runtime/faultlens/.local/deepseek-v41/`：`tokenizer.json`、`tokenizer_config.json`。该文件不随 Git 源码分发，不在镜像构建或启动时下载。不要把 `.local` 中的模型冒烟请求、响应或日志放入构建上下文。
+
+通过 CNB 个人变量注入以下 FaultLens 配置（只填变量，不把值写入仓库）：
+
+- `FAULTLENS_DB_PASSWORD`（独立随机十六进制密码）、`FAULTLENS_AUTH_USER`、`FAULTLENS_AUTH_PASSWORD`。
+- `FAULTLENS_MODEL_URL`（必须是 HTTPS 的现有 OpenAI-compatible Chat Completions URL）、`FAULTLENS_MODEL_NAME=deepseek-flash`、`FAULTLENS_MODEL_API_KEY`、`FAULTLENS_MODEL_THINKING`、`FAULTLENS_MODEL_ALLOW_EGRESS`。
+- `FAULTLENS_PUBLIC_ORIGIN`（CNB 预览的精确 HTTPS origin）、`FAULTLENS_MAX_INPUT_TOKENS`、`FAULTLENS_MAX_OUTPUT_TOKENS`、`FAULTLENS_MODEL_CONTEXT_TOKENS`、`FAULTLENS_TOKEN_RESERVE`。
+- 可选 `FAULTLENS_PREVIEW_PORT`（默认 8001）。
+
+之后执行：
+
+```bash
+bash start-faultlens.sh
+```
+
+该脚本只加入 FaultLens 自有 PostgreSQL、显式迁移、API 和独立 Worker；不会公开数据库、Loki 或 Prometheus 端口。Compose 内使用 `http://loki:3100` 和 `http://prometheus:9090`；部署仅对这两个精确服务名打开内部明文监控 API，远端模型 URL 仍必须 HTTPS。外部只发布受限 FaultLens 预览端口；确认 CNB 预览访问权限后才可使用。脚本要求源码 SHA、tokenizer 与所有配置就绪，并只运行 `docker compose config --quiet` 作校验，不输出展开后的凭据配置。启动成功不是 Loki 产品冒烟或模型调用通过的证明；不要在真实调用前省略费用/次数保护。
 
 查看与停止（停止不会删除容器或数据卷）：
 

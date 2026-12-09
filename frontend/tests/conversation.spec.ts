@@ -27,6 +27,41 @@ test('Prometheus证据报告提供可点击历史快照', async ({ page }) => {
   await expect(evidenceLink).toHaveAttribute('href', /\/api\/investigations\/[^/]+\/evidence\/[^/]+/);
 });
 
+test.describe('Loki connection capabilities', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.route('**/api/conversations', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ conversations: [] }) }));
+    await page.route('**/api/prometheus', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], limits: null }) }));
+  });
+
+  test('Loki 能力状态展示安全边界且不展示服务端凭据', async ({ page }) => {
+  await page.route('**/api/loki', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    configured: true,
+    tools: ['loki_discover', 'loki_query_logs', 'loki_query_stats', 'loki_read_evidence'],
+    bounds: { timeout_seconds: 10, max_response_bytes: 1000000, max_entries: 500, max_points: 1000 },
+    bearer_token: 'must-not-be-rendered',
+  }) }));
+  await page.goto('/');
+  const capability = page.getByText('Loki 连接与能力').locator('..');
+  await expect(capability).toContainText('已配置 Loki');
+  await expect(capability).toContainText('loki_query_logs');
+  await expect(capability).toContainText('500');
+  await expect(page.locator('body')).not.toContainText('must-not-be-rendered');
+});
+
+  test('未配置 Loki 时明确显示能力缺口', async ({ page }) => {
+  await page.route('**/api/loki', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], bounds: null }) }));
+  await page.goto('/');
+  await expect(page.getByText('Loki 连接与能力').locator('..')).toContainText('未配置 Loki');
+});
+
+  test('Loki 能力接口不可用时显示重新读取提示', async ({ page }) => {
+    await page.route('**/api/loki', route => route.abort());
+    await page.goto('/');
+    await expect(page.getByText('Loki 连接与能力').locator('..')).toContainText('能力信息暂不可用');
+  });
+});
+
+
 test('自然语言问题可交接调查并阅读正式报告后返回会话', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();

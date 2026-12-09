@@ -9,7 +9,14 @@ import pytest
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
 
 
-def test_query_range_uses_bounded_prometheus_http_contract() -> None:
+def test_internal_plain_http_is_narrowly_opt_in() -> None:
+    with pytest.raises(ValueError):
+        PrometheusAdapter("http://prometheus:9090")
+    PrometheusAdapter("http://prometheus:9090", allow_insecure_monitoring_http=True)
+    with pytest.raises(ValueError):
+        PrometheusAdapter("http://attacker.example", allow_insecure_monitoring_http=True)
+
+
     seen: list[httpx.Request] = []
     now = datetime.now(timezone.utc).replace(microsecond=0)
 

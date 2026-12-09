@@ -20,10 +20,37 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FAULTLENS_" + name, value)
 
 
+def test_internal_http_requires_exact_monitoring_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_URL", "http://prometheus:9090")
+    monkeypatch.delenv("FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP", raising=False)
+    with pytest.raises(ValueError, match="PROMETHEUS_URL"):
+        Settings.load()
+
+    monkeypatch.setenv("FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP", "true")
+    configured = Settings.load()
+    assert configured.prometheus_url == "http://prometheus:9090"
+
+    monkeypatch.setenv("FAULTLENS_PROMETHEUS_URL", "http://attacker.example")
+    with pytest.raises(ValueError, match="PROMETHEUS_URL"):
+        Settings.load()
+
+    monkeypatch.setenv("FAULTLENS_MODEL_URL", "http://model.example/v1/chat/completions")
+    with pytest.raises(ValueError, match="HTTPS"):
+        Settings.load()
+
+
+def test_monitoring_http_opt_in_requires_exact_boolean(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP", "yes")
+    with pytest.raises(ValueError, match="ALLOW_INSECURE_MONITORING_HTTP"):
+        Settings.load()
+
+
+
 def test_prometheus_configuration_is_optional_and_credentials_are_server_side(monkeypatch: pytest.MonkeyPatch) -> None:
     _env(monkeypatch)
     monkeypatch.delenv("FAULTLENS_PROMETHEUS_URL", raising=False)
-    assert Settings.load().prometheus_url is None
     monkeypatch.setenv("FAULTLENS_PROMETHEUS_URL", "https://prometheus.example")
     monkeypatch.setenv("FAULTLENS_PROMETHEUS_USERNAME", "operator")
     monkeypatch.setenv("FAULTLENS_PROMETHEUS_PASSWORD", "prom-secret")

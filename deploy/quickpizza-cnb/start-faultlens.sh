@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Explicitly build and start FaultLens alongside the pinned QuickPizza CNB stack.
+set -euo pipefail
+umask 077
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RUNTIME="${FAULTLENS_RUNTIME_DIR:-${ROOT}/.runtime/faultlens}"
+QUICKPIZZA="${QUICKPIZZA_RUNTIME_DIR:-${ROOT}/.runtime/quickpizza}"
+REPOSITORY="https://cnb.cool/dlmycc/faultlens-demo-env.git"
+REVISION="${FAULTLENS_SOURCE_REVISION:-}"
+
+if [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+  printf '%s\n' 'FAULTLENS_SOURCE_REVISION must be an explicitly reviewed 40-character commit SHA.' >&2
+  exit 1
+fi
+if [[ ! -d "$QUICKPIZZA/.git" ]] || [[ ! -f "$QUICKPIZZA/compose.grafana-local-stack.monolithic.yaml" ]]; then
+  printf '%s\n' 'Pinned QuickPizza Compose checkout is missing; this script does not initialize or modify it.' >&2
+  exit 1
+fi
+
+if [[ ! -e "$RUNTIME" ]]; then
+  mkdir -p -- "$(dirname -- "$RUNTIME")"
+  git init --quiet "$RUNTIME"
+  git -C "$RUNTIME" remote add origin "$REPOSITORY"
+  git -C "$RUNTIME" fetch --depth=1 origin "$REVISION"
+  git -C "$RUNTIME" checkout --quiet --detach FETCH_HEAD
+fi
+if [[ ! -d "$RUNTIME/.git" ]] ||
+   [[ "$(git -C "$RUNTIME" remote get-url origin)" != "$REPOSITORY" ]] ||
+   [[ "$(git -C "$RUNTIME" rev-parse HEAD)" != "$REVISION" ]] ||
+   [[ -n "$(git -C "$RUNTIME" status --porcelain)" ]]; then
+  printf '%s\n' 'FaultLens source checkout identity or clean-worktree check failed; no reset or overwrite was attempted.' >&2
+  exit 1
+fi
+if [[ ! -s "$RUNTIME/.local/deepseek-v41/tokenizer.json" ]]; then
+  printf '%s\n' 'The separately verified V4.1 tokenizer artifact must be provisioned at .local/deepseek-v41/tokenizer.json before building.' >&2
+  exit 1
+fi
+
+# Require the values that the Compose file interpolates without printing them.
+for name in QUICKPIZZA_DB_PASSWORD GRAFANA_ADMIN_PASSWORD \
+  FAULTLENS_DB_PASSWORD FAULTLENS_AUTH_USER FAULTLENS_AUTH_PASSWORD \
+  FAULTLENS_MODEL_URL FAULTLENS_MODEL_NAME FAULTLENS_MODEL_API_KEY \
+  FAULTLENS_MODEL_THINKING FAULTLENS_MODEL_ALLOW_EGRESS FAULTLENS_PUBLIC_ORIGIN \
+  FAULTLENS_MAX_INPUT_TOKENS FAULTLENS_MAX_OUTPUT_TOKENS \
+  FAULTLENS_MODEL_CONTEXT_TOKENS FAULTLENS_TOKEN_RESERVE; do
+  if [[ -z "${!name:-}" ]]; then
+    printf 'Missing required CNB environment variable: %s\n' "$name" >&2
+    exit 1
+  fi
+done
+if [[ ! "$QUICKPIZZA_DB_PASSWORD" =~ ^[0-9a-fA-F]{32,}$ ]] ||
+   [[ ! "$FAULTLENS_DB_PASSWORD" =~ ^[0-9a-fA-F]{32,}$ ]]; then
+  printf '%s\n' 'Database passwords must each be at least 32 random hexadecimal characters.' >&2
+  exit 1
+fi
+
+COMPOSE=(docker compose --project-name quickpizza-cnb --project-directory "$QUICKPIZZA" --env-file /dev/null
+  -f "$QUICKPIZZA/compose.grafana-local-stack.monolithic.yaml"
+  -f "$ROOT/compose.override.yaml"
+  -f "$ROOT/compose.faultlens.yaml")
+export FAULTLENS_SOURCE_DIR="$RUNTIME"
+"${COMPOSE[@]}" config --quiet
+"${COMPOSE[@]}" up -d --build faultlens-db faultlens-migrate faultlens-api faultlens-worker
+"${COMPOSE[@]}" ps -a
+printf '%s\n' \
+  'FaultLens Compose start command completed; health and functionality are not thereby verified.' \
+  'Only the configured preview port is published for FaultLens; the dedicated database is private.' \
+  'Restrict CNB preview access. Never publish resolved Compose configuration or container environment.'

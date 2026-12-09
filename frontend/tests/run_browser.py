@@ -89,6 +89,7 @@ def run() -> None:
             app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
             app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
             app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
+            app.env["FAULTLENS_LOKI_URL"] = prometheus.url
             app.start(worker=True)
             env = dict(os.environ, FAULTLENS_BROWSER_URL=app.origin,
                        FAULTLENS_AUTH_USER=app.env["FAULTLENS_AUTH_USER"],
@@ -207,9 +208,13 @@ def run() -> None:
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "自然语言问题可交接调查"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == investigation_calls_before + 2
+            loki_calls_before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "Loki connection capabilities"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == loki_calls_before, "Loki capability UI must not trigger model calls"
             assert not app.reply_overflow
-            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 37,
-                              "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "issue24_scenarios": 1, "shared_scenarios": 4,
+            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 40,
+                              "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "issue24_scenarios": 1, "issue25_scenarios": 3, "shared_scenarios": 4,
                               "model_stub_calls": len(app.calls), "shared_baseline_stub_calls": 3,
                               "issue20_additional_stub_calls": realtime_calls - 3,
                               "issue21_additional_stub_calls": issue21_calls - realtime_calls,

@@ -288,6 +288,20 @@ def create_app() -> FastAPI:
             } if settings.prometheus_url else None,
         }
 
+    @app.get("/api/loki")
+    def loki_capabilities() -> dict[str, object]:
+        """返回不含凭证的已部署 Loki 能力摘要。"""
+        return {
+            "configured": settings.loki_url is not None,
+            "tools": list(investigations.LOKI_TOOL_NAMES) if settings.loki_url else [],
+            "bounds": {
+                "timeout_seconds": settings.loki_timeout,
+                "max_response_bytes": settings.loki_max_response,
+                "max_entries": settings.loki_max_entries,
+                "max_points": settings.loki_max_points,
+            } if settings.loki_url else None,
+        }
+
     @app.get("/api/investigations/{investigation_id}/evidence")
     def investigation_evidence(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取当前调查的已保存证据索引，不重新查询上游。"""

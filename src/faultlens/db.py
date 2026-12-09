@@ -26,7 +26,7 @@ def create_pool(settings: Settings) -> ConnectionPool[Connection[dict[str, Any]]
         pool.wait(timeout=10)
         with pool.connection() as conn:
             rows = conn.execute("SELECT version FROM faultlens_schema_version").fetchall()
-            if rows != [{"version": 6}]:
+            if rows != [{"version": 7}]:
                 raise ValueError("需要显式执行支持版本的数据库迁移")
     except BaseException:
         pool.close()

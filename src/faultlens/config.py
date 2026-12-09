@@ -72,6 +72,15 @@ class Settings:
     prometheus_timeout: float = 10.0
     prometheus_max_response: int = 1_000_000
     prometheus_max_points: int = 2000
+    loki_url: str | None = field(default=None, repr=False)
+    loki_username: str | None = field(default=None, repr=False)
+    loki_password: str | None = field(default=None, repr=False)
+    loki_bearer_token: str | None = field(default=None, repr=False)
+    loki_timeout: float = 10.0
+    loki_max_response: int = 1_000_000
+    loki_max_entries: int = 1000
+    loki_max_points: int = 2000
+    allow_insecure_monitoring_http: bool = False
 
     @classmethod
     def load(cls) -> Settings:
@@ -183,6 +192,10 @@ class Settings:
             raise ValueError("MAX_INPUT_TOKENS 与 MAX_OUTPUT_TOKENS 之和不能超过 MODEL_CONTEXT_TOKENS")
         token_counter = load_tokenizer(required("TOKENIZER_PATH"))
         prometheus_url = os.environ.get("FAULTLENS_PROMETHEUS_URL", "").strip() or None
+        insecure_monitoring_http = os.environ.get("FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP", "false")
+        if insecure_monitoring_http not in {"true", "false"}:
+            raise ValueError("不支持 FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP")
+        allow_insecure_monitoring_http = insecure_monitoring_http == "true"
         prometheus_username = os.environ.get("FAULTLENS_PROMETHEUS_USERNAME", "").strip() or None
         prometheus_password = os.environ.get("FAULTLENS_PROMETHEUS_PASSWORD", "") or None
         prometheus_bearer_token = os.environ.get("FAULTLENS_PROMETHEUS_BEARER_TOKEN", "") or None
@@ -195,7 +208,10 @@ class Settings:
             if (prometheus_parts.scheme not in {"http", "https"} or not prometheus_parts.hostname
                     or prometheus_parts.username or prometheus_parts.password or prometheus_parts.query
                     or prometheus_parts.fragment or prometheus_parts.path not in {"", "/"}
-                    or (prometheus_parts.scheme == "http" and prometheus_parts.hostname not in {"localhost", "127.0.0.1", "::1"})):
+                    or (prometheus_parts.scheme == "http" and not (
+                        prometheus_parts.hostname in {"localhost", "127.0.0.1", "::1"}
+                        or (allow_insecure_monitoring_http and prometheus_parts.hostname == "prometheus")
+                    ))):
                 raise ValueError("不支持 FAULTLENS_PROMETHEUS_URL")
             if prometheus_port is not None and not 1 <= prometheus_port <= 65535:
                 raise ValueError("不支持 FAULTLENS_PROMETHEUS_URL")
@@ -217,10 +233,51 @@ class Settings:
         prometheus_max_points = limit("PROMETHEUS_MAX_POINTS", 2000)
         if prometheus_max_points < 2:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_MAX_POINTS")
+        loki_url = os.environ.get("FAULTLENS_LOKI_URL", "").strip() or None
+        loki_username = os.environ.get("FAULTLENS_LOKI_USERNAME", "").strip() or None
+        loki_password = os.environ.get("FAULTLENS_LOKI_PASSWORD", "") or None
+        loki_bearer_token = os.environ.get("FAULTLENS_LOKI_BEARER_TOKEN", "") or None
+        if loki_url is not None:
+            try:
+                loki_parts = urlsplit(loki_url)
+                loki_port = loki_parts.port
+            except ValueError:
+                raise ValueError("不支持 FAULTLENS_LOKI_URL") from None
+            if (loki_parts.scheme not in {"http", "https"} or not loki_parts.hostname
+                    or loki_parts.username or loki_parts.password or loki_parts.query
+                    or loki_parts.fragment or loki_parts.path not in {"", "/"}
+                    or (loki_parts.scheme == "http" and not (
+                        loki_parts.hostname in {"localhost", "127.0.0.1", "::1"}
+                        or (allow_insecure_monitoring_http and loki_parts.hostname == "loki")
+                    ))):
+                raise ValueError("不支持 FAULTLENS_LOKI_URL")
+            if loki_port is not None and not 1 <= loki_port <= 65535:
+                raise ValueError("不支持 FAULTLENS_LOKI_URL")
+            if (loki_username is None) != (loki_password is None):
+                raise ValueError("Loki 用户名密码必须同时配置")
+            if loki_bearer_token is not None and not loki_bearer_token.strip():
+                raise ValueError("不支持 FAULTLENS_LOKI_BEARER_TOKEN")
+        elif any(value is not None for value in (loki_username, loki_password, loki_bearer_token)):
+            raise ValueError("Loki 认证不能脱离 URL 配置")
+        try:
+            loki_timeout = float(os.environ.get("FAULTLENS_LOKI_TIMEOUT_SECONDS", "10"))
+        except ValueError:
+            raise ValueError("不支持 FAULTLENS_LOKI_TIMEOUT_SECONDS") from None
+        if not math.isfinite(loki_timeout) or not 0 < loki_timeout <= 60:
+            raise ValueError("不支持 FAULTLENS_LOKI_TIMEOUT_SECONDS")
+        loki_max_response = limit("LOKI_MAX_RESPONSE_BYTES", 1_000_000)
+        if loki_max_response < 256:
+            raise ValueError("FAULTLENS_LOKI_MAX_RESPONSE_BYTES 必须至少为 256")
+        loki_max_entries = limit("LOKI_MAX_ENTRIES", 1000)
+        loki_max_points = limit("LOKI_MAX_POINTS", 2000)
+        if loki_max_points < 2:
+            raise ValueError("不支持 FAULTLENS_LOKI_MAX_POINTS")
         return cls(dsn, required("AUTH_USER"), required("AUTH_PASSWORD"), url,
                    model_name, required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
                    limit("MAX_INPUT_BYTES", 16384), limit("MAX_CONTEXT_BYTES", 65536), limit("MAX_RESPONSE_BYTES", 262144),
                    max_input_tokens, max_output_tokens, model_context_tokens, token_reserve, token_counter,
                    concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"), prometheus_url,
                    prometheus_username, prometheus_password, prometheus_bearer_token, prometheus_timeout,
-                   prometheus_max_response, prometheus_max_points)
+                   prometheus_max_response, prometheus_max_points, loki_url,
+                   loki_username, loki_password, loki_bearer_token, loki_timeout,
+                   loki_max_response, loki_max_entries, loki_max_points, allow_insecure_monitoring_http)
