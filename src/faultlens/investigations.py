@@ -36,6 +36,36 @@ def pending_supplement_messages(pool: ConnectionPool[Any], investigation_id: UUI
         return [{"role": row["role"], "content": row["content"], "seq": row["seq"]} for row in rows]
 
 
+ASK_USER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "ask_user",
+        "description": "当缺失的用户信息会显著影响调查目标或结论时，持久等待用户回答。说明需要什么以及缺失的影响。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "向用户提出的具体问题"},
+                "missing_information_significance": {"type": "string", "description": "说明缺少该信息会如何影响调查"},
+            },
+            "required": ["question", "missing_information_significance"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str, significance: str) -> None:
+    """Persist the complete question before making waiting state externally visible."""
+    if not question.strip() or not significance.strip():
+        raise ValueError("ask_user 参数无效")
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute("SELECT status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
+            if row is None or row["status"] != "running":
+                raise ValueError("调查执行身份已失效")
+            conn.execute("UPDATE investigations SET waiting_question=%s,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb({"question": question, "missing_information_significance": significance}), investigation_id, job_id))
+
+
 CREATE_INVESTIGATION_TOOL = {
     "type": "function",
     "function": {
@@ -830,7 +860,7 @@ def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
         HTTPException: 调查不存在。
     """
     with pool.connection() as conn:
-        row = conn.execute("SELECT i.id,i.conversation_id,i.source_message_id,i.status,i.failure_code,i.failure_message,i.draft,r.id AS report_id,r.content AS report FROM investigations i LEFT JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id=%s", (investigation_id,)).fetchone()
+        row = conn.execute("SELECT i.id,i.conversation_id,i.source_message_id,i.status,i.waiting_question,i.failure_code,i.failure_message,i.draft,r.id AS report_id,r.content AS report FROM investigations i LEFT JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id=%s", (investigation_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "调查不存在")
         result = dict(row)

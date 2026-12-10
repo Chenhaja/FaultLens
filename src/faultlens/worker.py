@@ -210,7 +210,7 @@ async def run() -> None:
         draft: Any = None
         try:
             safe_context, input_count = policy.process(claimed["model_context"])
-            toolset: list[dict[str, Any]] = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.SUBMIT_REPORT_TOOL]
+            toolset: list[dict[str, Any]] = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.ASK_USER_TOOL, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.ASK_USER_TOOL, investigations.SUBMIT_REPORT_TOOL]
             messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS}, *safe_context]
             repair_attempts = 0
             model_round = 1
@@ -241,6 +241,12 @@ async def run() -> None:
                     raise ModelFailure("invalid_investigation_tool_arguments") from exc
                 agent_message = response["choices"][0]["message"]
                 agent_message.setdefault("content", None)
+                if name == "ask_user":
+                    if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
+                        raise ModelFailure("invalid_ask_user_arguments")
+                    investigations.wait_for_user(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"])
+                    logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
+                    return
                 if name in set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES):
                     try:
                         if name in investigations.TEMPO_TOOL_NAMES:

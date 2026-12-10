@@ -1031,6 +1031,39 @@ def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harne
     assert len(app.calls) == 1
 
 
+def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> None:
+    """The investigation API exposes its durable question and the worker stops."""
+    create = {"id": "create-investigation", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "调查服务错误", "scope": "用户报告服务错误，具体集群未知"})}}
+    ask = {"id": "ask-user", "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({"question": "哪个集群出现错误？", "missing_information_significance": "集群范围决定查询目标，不提供会导致证据无法关联。"})}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [ask]}}]},
+    ]
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "调查服务错误").status_code == 202
+    history = app.history(conversation, "handed_off")
+    identifier = history["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        if detail["status"] == "waiting_user":
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "waiting_user", json.dumps(detail) + "\\n" + app.log_text()
+    assert detail["waiting_question"] == {"question": "哪个集群出现错误？", "missing_information_significance": "集群范围决定查询目标，不提供会导致证据无法关联。"}
+    assert len(app.calls) == 2
+    assert app.send(conversation, "不要创建另一个普通 turn").status_code == 202
+    threading.Event().wait(0.2)
+    assert len(app.calls) == 2
+    assert app.client.get(f"/api/investigations/{identifier}").json()["status"] == "waiting_user"
+
+
+
 def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:
     """真实会话经受控工具交接后，Worker 保存同一份不确定正式报告。"""
     create_id = str(uuid4())
