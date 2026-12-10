@@ -1,9 +1,11 @@
-# Issue #23 跨会话 checkpoint
+# Issue #23 历史 checkpoint / implementation audit
+
+**重要：本文件只保留历史票据验收、部署和操作审计。新 ticket 的进度真源是实际 Git history/status 与 GitHub issue state/body/dependencies；不得把本文件当作当前实施票、canonical HEAD、active ticket worktree 身份或继续执行门禁。Ticket worktree 可有独立局部执行记录；主流程在票据集成及验收后，可更新本档案。**
 ## 身份
 - GitHub repository：`Chenhaja/FaultLens`；本地没有配置 Git remote，`gh` 命令始终传 `--repo Chenhaja/FaultLens`。
 - 父规格：#18；#24 Prometheus、#25 Loki 已 CLOSED。当前按 GitHub blocker 正文核实可并行票为 #26 Tempo、#27 补充/等待、#28 取消竞态、#29 崩溃恢复、#31 上下文续接、#32 历史引用。其他依赖链仍按各 issue Blocked by 栏计算。
 - Integration branch：`integration/first-release`。
-- 最近核验 canonical root `D:/Repo/FaultLens`、branch `integration/first-release`、HEAD `12c0532a8db37396d2c939a56105c97521d0c677`。恢复时以真实 Git HEAD 为准；用户未提交研究/部署/原型改动一律保留。
+- 最近核验 canonical root `D:/Repo/FaultLens`、branch `integration/first-release`、HEAD `72bf961baba3809bd7899d39ffe5f5b703bedc26`。恢复时始终读取实际 Git tip/status；已有用户未提交研究/部署/原型改动需保留。
 - 预期 canonical checkout：`D:/Repo/FaultLens`。通过 `git rev-parse --show-toplevel` 核对；不要把任意 `.claude/worktrees/agent-*` 当作 canonical。
 - #19–#23 基线已由用户授权提交；其余 research、deploy、prototype 及工作辅助文件仍保持未提交/未跟踪，不纳入 #24 ticket worktree。不得 reset、clean、批量覆盖或删除。
 ## 并行实施恢复规则（2026-12-10）
@@ -11,11 +13,11 @@
 - 用户提出每个 subagent 可保留局部执行日志，票据实现并行本身允许，只有真实代码冲突才需要协调。现将既有恢复规则澄清：ticket implementer 必须从 canonical 绝对路径读取 tracker/checkpoint、核验 canonical identity，并核对自己的 worktree HEAD 基于当前 integration tip；worktree path/branch 不同、clone checkpoint 陈旧不构成冲突。
 - Worktree 内的临时记录、测试输出用于执行调试；必须标明 branch/base HEAD、命令和结果，清楚区分替身/真实依赖及 ticket-tree/canonical 结果。它们不是第二个进度真源，不要求 agent 修改 canonical checkpoint。
 - 阻塞只在 canonical GitHub issue state/body 与 canonical checkpoint 确实冲突、核心 issue 不可读、或 ticket branch 未基于 integration tip 且无法安全同步时触发。Dependency API 单独 404 不等于无权限；前置 issue CLOSED 即满足正文 blocker。
-- 当前重新调度的 #26/#27/#28/#29/#31/#32 implementer 之前均未修改产品代码，原因是旧规则被过度解释。本轮要求按真实 git base/代码冲突协同继续，不再用 clone 副本或 agent branch 名造成暂停。主流程每个票合并/里程碑后统一更新唯一 canonical checkpoint，随后执行对应本地 commit；外部 push/PR 未授权。
+- 当前 ready frontier #26/#27/#28/#29/#31/#32 已按各 issue 正文 blockers 与前置 CLOSED 状态确认。#30 仍等待 #27/#28/#29；#33 等待 #32；#34 等待 #27/#28；#35 等待 #34；#36 等待后续验收票。每位实现者从 canonical integration tip 派生独立 ticket worktree；其局部执行记录不替代本 checkpoint。
 
 - 历史真实 smoke 首次尝试（已 supersede）：旧模型响应在 `invalid_model_response` 被拒；原响应未留存，不能断言字段根因。离线协议兼容补丁及后续有效 CNB 调查结果见后续验收记录。该次真实请求已计入后续模型调用次数。
 **状态：#24/#25 已完成并关闭；父规格 #18 仍 OPEN。当前 ready frontier（按 GitHub issue blockers 和状态核验）为 #26/#27/#28/#29/#31/#32。#30 等待 #27/#28/#29，#33 等待 #32，#34 等待 #27/#28，#35 等待 #34，#36 等待 #20/#25/#26/#30/#31/#33/#35。**
-- 当前 canonical checkout last verified: root `D:/Repo/FaultLens`, branch `integration/first-release`, HEAD `83091e193ca667a58c2288879a875c98da6a64f2`; subsequent checkpoint-only commits may advance it, always inspect actual Git status.
+- 当前最近验证的 canonical root/branch/HEAD 见“身份”节；不要用本节下方的历史记录推断当前 tip。
 - #19–#23 产品基线为 `ce66442880a1e026e7ebec98e632491495b39386`。#24 代码合并链：`1c3f8c2`、`6bbf2bf`、`7b31ff3`/`6fb23d1`、`d6771ed`；canonical #24 最终验收见下文。
 - #24/#25 已 CLOSED；#26/#27/#28/#29/#31/#32 已满足正文所列 blockers，为当前 ready frontier。#30 等待 #27/#28/#29；#33 等待 #32；#34 等待 #27/#28；#35 等待 #34；#36 等待 #20/#25/#26/#30/#31/#33/#35。#18 仍 OPEN。
 - 对依赖的规则：`blocked_by` 关系说明依赖边；前置 issue 已 CLOSED 即满足该依赖，即使 GitHub 残留 edge/summary 暂未更新也不应将其视为未满足。发现 body/edge 与状态不一致时核验 issue state 和 dependency API，清理 stale edge 并同步 body，不因此阻塞合法前沿票。#24 的历史 stale #23 edge 已按授权删除；#25 当前 dependency endpoint 为空，正文已改为 None。
