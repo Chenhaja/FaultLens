@@ -596,6 +596,10 @@ def handoff(
                 "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s)",
                 (investigation_id, conversation_id, turn["user_message_id"], turn_id, uuid4(), fingerprint, job_id, Jsonb(complete_context)),
             )
+            conn.execute(
+                "INSERT INTO investigation_reference_lineage(investigation_id,referenced_investigation_id,source_message_id) SELECT %s,investigation_id,%s FROM message_investigation_references WHERE message_id=%s",
+                (investigation_id, turn["user_message_id"], turn["user_message_id"]),
+            )
             handed_off = conn.execute(
                 """
                 UPDATE turns SET status='handed_off',investigation_id=%s,sensitive_processed=sensitive_processed OR %s
@@ -830,6 +834,7 @@ def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
         if row is None:
             raise HTTPException(404, "调查不存在")
         result = dict(row)
+        result["related_investigations"] = conn.execute("SELECT referenced_investigation_id,source_message_id FROM investigation_reference_lineage WHERE investigation_id=%s ORDER BY referenced_investigation_id", (investigation_id,)).fetchall()
         result["tool_calls"] = conn.execute("SELECT id,call_id,model_round,tool_name,status,result,created_at,completed_at FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY created_at,id", (investigation_id,)).fetchall()
         result["evidence"] = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
         return result

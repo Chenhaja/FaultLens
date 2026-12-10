@@ -62,11 +62,24 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             # no intermediate assistant/tool response is currently persisted.
             supplement["status"] = "included" if supplement["investigation_status"] in {"completed_conclusive", "completed_inconclusive"} else "pending_supplement"
             del supplement["investigation_status"]
+        references = conn.execute("SELECT r.message_id,r.investigation_id,i.status,rep.id AS report_id,rep.content AS report FROM message_investigation_references r JOIN investigations i ON i.id=r.investigation_id JOIN investigation_reports rep ON rep.investigation_id=i.id WHERE r.conversation_id=%s ORDER BY r.message_id,r.investigation_id", (conversation_id,)).fetchall()
+        reference_map: dict[str, list[dict[str, Any]]] = {}
+        for reference in references:
+            reference_map.setdefault(str(reference["message_id"]), []).append({"investigation_id": str(reference["investigation_id"]), "status": reference["status"], "report_id": str(reference["report_id"]), "report": reference["report"]})
+        for message in messages:
+            message["references"] = reference_map.get(str(message["id"]), [])
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         for turn in turns:
             turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "cursor": cursor(scope)}
+
+
+def eligible_references(pool: ConnectionPool[Any]) -> dict[str, Any]:
+    """列出仅有已交付报告的可引用调查。"""
+    with pool.connection() as conn:
+        rows = conn.execute("SELECT i.id,i.status,r.id AS report_id,r.content AS report FROM investigations i JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.status IN ('completed_conclusive','completed_inconclusive') ORDER BY r.created_at DESC,i.id").fetchall()
+        return {"investigations": rows}
 
 
 def _accepted(turn: Any) -> dict[str, Any]:
@@ -150,7 +163,7 @@ def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id:
         return _accepted({"id": new_id, "user_message_id": original["user_message_id"]})
 
 
-def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False) -> dict[str, Any]:
+def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None) -> dict[str, Any]:
     """用同一连接原子保存用户输入、处理与队列任务。
 
     Args:
@@ -192,6 +205,11 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
             _check_gate(conn, conversation_id)
             conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user',%s,%s)", (message_id, conversation_id, content, row["next_seq"]))
             conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
+            for investigation_id in dict.fromkeys(reference_ids or []):
+                eligible = conn.execute("SELECT i.id FROM investigations i JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id=%s AND i.status IN ('completed_conclusive','completed_inconclusive')", (investigation_id,)).fetchone()
+                if eligible is None:
+                    raise HTTPException(422, "仅可引用已有正式报告的已完成调查")
+                conn.execute("INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) VALUES (%s,%s,%s)", (message_id, conversation_id, investigation_id))
             job_id = task.configure(connection=conn).defer(turn_id=str(turn_id))
             conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status,sensitive_processed,submission_id,submission_fingerprint) VALUES (%s,%s,%s,%s,'queued',%s,%s,%s)", (turn_id, conversation_id, message_id, job_id, sensitive_processed, submission_id, fingerprint))
     return {"id": turn_id, "status": "queued", "user_message_id": message_id}

@@ -12,7 +12,7 @@ import logging
 import time
 import psycopg
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Annotated, AsyncIterator
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request, HTTPException
@@ -45,6 +45,7 @@ class MessageInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     content: str
     submission_id: UUID = Field(strict=False)
+    reference_ids: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=20)
 
 
 class InvestigationInput(BaseModel):
@@ -265,6 +266,11 @@ def create_app() -> FastAPI:
         return investigations.create_independent(request.app.state.pool, investigation_task, body.submission_id,
             hashlib.sha256(body.question.encode("utf-8")).hexdigest(), safe_question)
 
+    @app.get("/api/investigations/references")
+    def reference_candidates(request: Request) -> dict[str, object]:
+        """List only completed investigations with delivered immutable reports."""
+        return conversations.eligible_references(request.app.state.pool)
+
     @app.get("/api/investigations/{investigation_id}")
     def investigation_detail(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取调查状态及唯一正式报告。"""
@@ -415,7 +421,7 @@ def create_app() -> FastAPI:
             content, count = policy.process(body.content)
         except SensitiveFailure:
             raise HTTPException(422, "输入无法按部署规则安全处理") from None
-        return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256(body.content.encode("utf-8")).hexdigest(), count > 0)
+        return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256((body.content + "\\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")).hexdigest(), count > 0, body.reference_ids)
 
     @app.post("/api/conversations/{conversation_id}/cancel", status_code=202)
     def cancel(conversation_id: UUID, request: Request) -> dict[str, object]:

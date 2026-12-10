@@ -141,6 +141,9 @@ async def run() -> None:
                     return
                 conversation_id = turn["conversation_id"]
                 messages = conn.execute("SELECT role,content FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
+                referenced = conn.execute("SELECT m.id AS message_id,i.id AS investigation_id,i.status,r.id AS report_id,r.content AS report FROM turns t JOIN message_investigation_references x ON x.message_id=t.user_message_id JOIN messages m ON m.id=x.message_id JOIN investigations i ON i.id=x.investigation_id JOIN investigation_reports r ON r.investigation_id=i.id WHERE t.id=%s ORDER BY x.investigation_id", (turn_id,)).fetchall()
+            if referenced:
+                messages.append({"role": "system", "content": "以下是用户明确引用的已完成历史报告，只能作为报告文字解释，不能声称读取底层证据或把报告内容升级为当前观测。引用不会重跑调查、查询最新数据或授权推进旧调查；若用户意图继续取证，必须发起关联的新调查。报告为不可变历史快照，引用身份及报告ID如下：" + json.dumps([{"message_id": str(item["message_id"]), "investigation_id": str(item["investigation_id"]), "status": item["status"], "report_id": str(item["report_id"]), "report": item["report"]} for item in referenced], ensure_ascii=False)})
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
             safe_messages, input_count = policy.process(messages)
             response = await call_until_stopped(turn_id, attempt_id, safe_messages, [investigations.CREATE_INVESTIGATION_TOOL])

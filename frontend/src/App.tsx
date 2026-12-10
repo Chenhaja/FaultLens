@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { subscribe, SubscriptionError } from './realtime';
 
 interface ConversationSummary { id: string; created_at: string }
-interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number }
+interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport }[] }
 interface Turn {
   id: string;
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'handed_off';
@@ -20,7 +20,8 @@ interface Conversation { id: string; messages: Message[]; turns: Turn[]; cursor:
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string }
 interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
 interface InvestigationEvidence { id: string; source: string; target: string; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string; warnings: string[]; sensitive_processed: boolean }
-interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
+interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
+interface ReferenceCandidate { id: string; status: string; report_id: string; report: InvestigationReport }
 interface PrometheusCapabilities { configured: boolean; tools: string[]; limits: { timeout_seconds: number; max_response_bytes: number; max_range_seconds: number; max_points: number } | null }
 interface LokiCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_entries: number; max_points: number } | null }
 interface TempoCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_traces: number } | null }
@@ -95,6 +96,8 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(initialSelection);
   const [investigationId, setInvestigationId] = useState<string | null>(initialInvestigation);
   const [investigation, setInvestigation] = useState<Investigation | null>(null);
+  const [referenceCandidates, setReferenceCandidates] = useState<ReferenceCandidate[]>([]);
+  const [referenceIds, setReferenceIds] = useState<string[]>([]);
   const [directInvestigation, setDirectInvestigation] = useState(false);
   const [investigationQuestion, setInvestigationQuestion] = useState('');
   const independentSubmission = useRef<{ question: string; submission_id: string } | null>(null);
@@ -115,6 +118,14 @@ export default function App() {
   const viewGeneration = useRef(0);
   const draft = selected ? drafts[selected] ?? '' : '';
   const active = conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false;
+
+  useEffect(() => {
+    let stopped = false;
+    request<{ investigations: ReferenceCandidate[] }>('/api/investigations/references')
+      .then(result => { if (!stopped) setReferenceCandidates(result.investigations); })
+      .catch(() => { if (!stopped) setReferenceCandidates([]); });
+    return () => { stopped = true; };
+  }, [reload]);
 
   useEffect(() => {
     let stopped = false;
@@ -394,7 +405,7 @@ export default function App() {
     setBusy(true);
     setError('');
     try {
-      const digest = await contentDigest(submitted);
+      const digest = await contentDigest(`${submitted}\\0${referenceIds.slice().sort().join(',')}`);
       const previous = pending.current[id];
       if (previous && previous.digest !== digest) {
         throw new Error('存在结果不明的提交。请重新输入原文确认，摘要匹配后才可沿用原提交身份；当前草稿未发送。');
@@ -404,11 +415,12 @@ export default function App() {
       // 存储失败则不发送，避免断网后失去可重传身份。
       sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       await request(`/api/conversations/${encodeURIComponent(id)}/messages`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id, reference_ids: referenceIds }),
       });
       delete pending.current[id];
       sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       setDrafts(current => current[id] === submitted ? { ...current, [id]: '' } : current);
+      setReferenceIds([]);
       if (generation === viewGeneration.current && refresh.current?.id === id) await refresh.current.read();
     } catch (cause) {
       if (cause instanceof RequestError && [400, 409, 422].includes(cause.status)) {
@@ -497,6 +509,7 @@ export default function App() {
         {investigationId && !investigation && <p className="status" role="status">正在读取调查详情…</p>}
         {investigationId && investigation && <article className="investigation-report" data-testid="investigation-report">
           <p className="status">调查状态：{investigation.status}</p>
+          {investigation.related_investigations?.map(parent => <p key={parent.referenced_investigation_id}>关联的历史调查报告：<button type="button" onClick={() => openInvestigation(parent.referenced_investigation_id)}>{parent.referenced_investigation_id}</button></p>)}
           {investigation.tool_calls.length > 0 && <details open><summary>工具调用与证据链（{investigation.tool_calls.length}）</summary><ul>{investigation.tool_calls.map(call => <li key={call.id}><strong>{call.tool_name}</strong> · {call.status} · {call.result.evidence_ids instanceof Array ? `证据 ${call.result.evidence_ids.map(String).join(', ')}` : '无证据引用'}</li>)}</ul></details>}
           {investigation.evidence.length > 0 && <details><summary>已保存证据快照（{investigation.evidence.length}）</summary><ul>{investigation.evidence.map(item => <li key={item.id}><a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id}</a> · {item.source} · {item.target} · {item.completeness}</li>)}</ul></details>}
           {investigation.status === 'failed' && <p className="turn-error" role="alert">调查失败：{investigation.failure_message ?? '未能交付有效报告。'}<small>{investigation.failure_code}</small></p>}
@@ -517,6 +530,7 @@ export default function App() {
         {conversation?.messages.map(message => <article className={`message ${message.role}`} key={message.id}>
           <span className="speaker">{message.role === 'user' ? '你' : 'FaultLens'}</span>
           <div className="message-content" data-testid={message.role === 'assistant' ? 'assistant-message' : undefined}>{message.content}</div>
+          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><button type="button" onClick={() => openInvestigation(reference.investigation_id)}>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</button></li>)}</ul></section>}
           {conversation.turns.filter(turn => turn.user_message_id === message.id).map(turn => <div key={turn.id}>
             <small>处理尝试 {turn.attempt_number}</small>
             {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}
@@ -549,6 +563,8 @@ export default function App() {
       </form>}
       {!investigationId && !directInvestigation && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
+        {referenceCandidates.length > 0 && <label htmlFor="investigation-references">引用已完成调查报告（可多选，不会重跑或读取底层材料）</label>}
+        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={referenceIds} disabled={busy || active || loading} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {candidate.report.conclusion}</option>)}</select>}
         <textarea id="message" ref={input} value={draft} disabled={!selected || busy} rows={3}
           placeholder={selected ? '描述你的问题，请勿输入密钥或凭证' : '请先新建或选择会话'}
           onChange={event => { if (selected) setDrafts(current => ({ ...current, [selected]: event.target.value })); }} />

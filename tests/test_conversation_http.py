@@ -212,7 +212,7 @@ class Harness:
         assert response.status_code == 201, response.text
         return str(response.json()["id"])
 
-    def send(self, conversation: str, content: str = "请回答", submission_id: str | None = None) -> httpx.Response:
+    def send(self, conversation: str, content: str = "请回答", submission_id: str | None = None, reference_ids: list[str] | None = None) -> httpx.Response:
         """通过产品边界提交消息。
 
         Args:
@@ -223,7 +223,7 @@ class Harness:
         Returns:
             实际 HTTP 响应。
         """
-        return self.client.post(f"/api/conversations/{conversation}/messages", json={"content": content, "submission_id": submission_id or str(uuid4())})
+        return self.client.post(f"/api/conversations/{conversation}/messages", json={"content": content, "submission_id": submission_id or str(uuid4()), "reference_ids": reference_ids or []})
 
     def history(self, conversation: str, status: str | None = None) -> dict[str, Any]:
         """刷新读取历史，必要时等待处理达到指定状态。
@@ -1190,6 +1190,18 @@ def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair
         assert detail["failure_code"] == "report_validation_failed"
 
 
+def test_reference_selector_excludes_incomplete_investigation(app: Harness) -> None:
+    """调查尚未交付正式报告时，不出现在可引用候选中。"""
+    app.start()
+    response = app.client.post("/api/investigations", json={
+        "question": "服务为何变慢？", "submission_id": str(uuid4()),
+    })
+    assert response.status_code == 202
+    candidates = app.client.get("/api/investigations/references")
+    assert candidates.status_code == 200
+    assert candidates.json()["investigations"] == []
+
+
 def test_independent_investigation_is_idempotent_without_fake_chat_message(app: Harness) -> None:
     """独立调查重传复用身份，不创建伪造会话消息并交付同一正式报告。"""
     report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
@@ -1235,6 +1247,26 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
         threading.Event().wait(0.05)
     assert linked["status"] == "completed_inconclusive", json.dumps(linked)
     assert len(app.calls) == 3
+    candidates = app.client.get("/api/investigations/references").json()["investigations"]
+    assert {row["id"] for row in candidates} == {first.json()["id"], identifier}
+    original_report = app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"]
+    invalid_reference = app.send(app.create(), "引用未完成调查", reference_ids=[str(uuid4())])
+    assert invalid_reference.status_code == 422
+    with psycopg.connect(DSN + f" options='-c search_path={app.schema}'") as conn:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute("UPDATE investigation_reports SET content=content WHERE investigation_id=%s", (first.json()["id"],))
+    assert app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"] == original_report
+    followup = app.create()
+    app.replies = [{"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "历史报告解释"}}]}]
+    reference_response = app.send(followup, "请解释这两个历史结果", reference_ids=[first.json()["id"], identifier])
+    assert reference_response.status_code == 202, reference_response.text
+    answered = app.history(followup, "succeeded")
+    assert len(answered["messages"][0]["references"]) == 2
+    reference_prompt = app.calls[-1]["body"]["messages"][-1]["content"]
+    assert first.json()["id"] in reference_prompt and identifier in reference_prompt
+    assert "不能声称读取底层证据" in reference_prompt
+    assert app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"] == original_report
+    assert len(app.calls) == 4
     assert not app.reply_overflow
 
 
