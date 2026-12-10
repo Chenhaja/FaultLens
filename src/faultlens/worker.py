@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
-from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from faultlens import investigations
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config
@@ -310,8 +310,8 @@ async def run() -> None:
             await execute_investigation_attempt(state["investigation_id"], state["job_id"])
             return {"result": "attempt_finished"}
 
-        with PostgresSaver.from_conn_string(settings.dsn) as checkpointer:
-            checkpointer.setup()
+        async with AsyncPostgresSaver.from_conn_string(settings.dsn) as checkpointer:
+            await checkpointer.setup()
             graph = build_investigation_graph(checkpointer, run_node)
             await graph.ainvoke(
                 {"investigation_id": investigation_id, "job_id": job_id},
