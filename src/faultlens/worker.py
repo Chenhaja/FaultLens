@@ -7,13 +7,14 @@ import json
 import logging
 import sys
 import time
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from faultlens import investigations
+from faultlens.context import compact_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.config import Settings
 from faultlens.db import create_pool
@@ -28,6 +29,15 @@ from faultlens.realtime import save_fragment
 from faultlens.supervisor import register_worker
 
 logger = logging.getLogger("faultlens.worker")
+
+
+def _compact_investigation_messages(
+    messages: list[dict[str, Any]], *, anchor_message_id: str | None,
+    recent_limit: int,
+) -> list[dict[str, Any]]:
+    """Compact investigation history after the caller detects an over-budget request."""
+    compacted = compact_messages(messages, anchor_message_id=anchor_message_id, recent_limit=recent_limit)
+    return cast(list[dict[str, Any]], compacted["messages"])
 
 
 async def run() -> None:
@@ -212,16 +222,56 @@ async def run() -> None:
             safe_context, input_count = policy.process(claimed["model_context"])
             toolset: list[dict[str, Any]] = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.ASK_USER_TOOL, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.ASK_USER_TOOL, investigations.SUBMIT_REPORT_TOOL]
             messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS}, *safe_context]
+            anchor_message_id = str(claimed["source_message_id"]) if claimed.get("source_message_id") else None
+            if anchor_message_id is not None:
+                source = next((item for item in messages if item.get("role") == "user"), None)
+                if source is not None:
+                    source["id"] = anchor_message_id
             repair_attempts = 0
             model_round = 1
             observations_allowed = True
             supplement_seq = 0
+
+            def request_tokens(candidate: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+                request: dict[str, Any] = {
+                    "model": settings.model_name, "messages": [{key: value for key, value in item.items() if key != "id"} for item in candidate],
+                    "tools": tools, "stream": True, "thinking": {"type": settings.thinking},
+                    "max_tokens": settings.max_output_tokens,
+                }
+                if tools:
+                    request["tool_choice"] = "auto"
+                return settings.token_counter.estimate(request) + settings.token_reserve
+
+            async def fit_context() -> None:
+                nonlocal messages
+                limit = settings.max_input_tokens
+                if request_tokens(messages, toolset) <= limit:
+                    return
+                original_messages = messages
+                try:
+                    summary_input = [{key: value for key, value in item.items() if key != "id"} for item in original_messages]
+                    summary_input.append({"role": "user", "content": "给出简洁的调查上下文摘要；只陈述历史事实、修正和证据，不提供思维过程。"})
+                    summary_response = await complete(settings, summary_input)
+                    summary_response, _ = policy.process(summary_response)
+                    summary_response = validate_response(summary_response)
+                    summary = summary_response["choices"][0]["message"]["content"]
+                    messages = [*original_messages, {"role": "system", "content": "历史上下文摘要（非报告）：" + summary}]
+                except (ModelFailure, SensitiveFailure):
+                    messages = original_messages
+                messages = _compact_investigation_messages(
+                    messages, anchor_message_id=anchor_message_id, recent_limit=12,
+                )
+                messages = [{key: value for key, value in item.items() if key != "id"} for item in messages]
+                if request_tokens(messages, toolset) > limit:
+                    raise ModelFailure("input_token_limit")
+
             while True:
                 if investigations.is_cancelled(pool, identifier):
                     with pool.connection() as conn:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
                     return
-                response = await complete(settings, messages, tools=toolset)
+                await fit_context()
+                response = await complete(settings, [{key: value for key, value in item.items() if key != "id"} for item in messages], tools=toolset)
                 response, output_count = policy.process(response)
                 response = validate_response(response)
                 if investigations.is_cancelled(pool, identifier):

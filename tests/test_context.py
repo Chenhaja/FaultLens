@@ -5,6 +5,35 @@ from copy import deepcopy
 from faultlens.context import compact_messages
 
 
+def test_investigation_batch_compacts_before_next_model_request(monkeypatch) -> None:
+    """Exercise the worker's post-tool-batch boundary without replacing its DB harness."""
+    from faultlens import worker
+
+    events: list[str] = []
+    original = worker.compact_messages
+
+    def audited(messages, *, anchor_message_id, recent_limit):
+        events.append("compact")
+        assert messages[-1]["role"] == "tool"
+        return original(messages, anchor_message_id=anchor_message_id, recent_limit=recent_limit)
+
+    monkeypatch.setattr(worker, "compact_messages", audited)
+    messages = [
+        {"id": "source", "role": "user", "content": "investigate"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call-1"}]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "latest result"},
+    ]
+
+    prepared = worker._compact_investigation_messages(
+        messages, anchor_message_id="source", recent_limit=1,
+    )
+    events.append("next-model-request")
+
+    assert events.index("compact") < events.index("next-model-request")
+    assert prepared[0]["content"] == "investigate"
+    assert prepared[-1]["content"] == "latest result"
+
+
 def test_anchor_outside_recent_window_is_retained() -> None:
     messages = [
         {"id": "anchor", "role": "user", "content": "investigate this"},

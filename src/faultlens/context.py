@@ -31,6 +31,19 @@ def compact_messages(
     recent_start = max(0, len(copied) - recent_limit)
     keep = set(range(recent_start, len(copied)))
     keep.update(index for index, message in enumerate(copied) if message.get("role") == "tool")
+    # Keep each tool-call envelope with its result so the compacted request remains
+    # a valid chat-completions transcript; old result payloads are still reference-carded.
+    for tool_message in copied:
+        if tool_message.get("role") != "tool":
+            continue
+        call_id = tool_message.get("tool_call_id")
+        call_index = next((
+            index for index in range(len(copied) - 1, -1, -1)
+            if copied[index].get("role") == "assistant"
+            and any(call.get("id") == call_id for call in copied[index].get("tool_calls", []) if isinstance(call, dict))
+        ), None)
+        if call_index is not None:
+            keep.add(call_index)
 
     latest_tool_index = next(
         (index for index in range(len(copied) - 1, -1, -1) if copied[index].get("role") == "tool"),
