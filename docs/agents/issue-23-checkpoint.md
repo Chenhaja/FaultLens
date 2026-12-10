@@ -13,7 +13,7 @@
 - #19–#23 产品基线为 `ce66442880a1e026e7ebec98e632491495b39386`。#24 代码合并链：`1c3f8c2`、`6bbf2bf`、`7b31ff3`/`6fb23d1`、`d6771ed`；canonical #24 最终验收见下文。
 - #24/#25 已 CLOSED；#26/#27/#28/#29/#31/#32 已满足正文所列 blockers，为当前 ready frontier。#30 等待 #27/#28/#29；#33 等待 #32；#34 等待 #27/#28；#35 等待 #34；#36 等待 #20/#25/#26/#30/#31/#33/#35。#18 仍 OPEN。
 - 对依赖的规则：`blocked_by` 关系说明依赖边；前置 issue 已 CLOSED 即满足该依赖，即使 GitHub 残留 edge/summary 暂未更新也不应将其视为未满足。发现 body/edge 与状态不一致时核验 issue state 和 dependency API，清理 stale edge 并同步 body，不因此阻塞合法前沿票。#24 的历史 stale #23 edge 已按授权删除；#25 当前 dependency endpoint 为空，正文已改为 None。
-## 先前已知实现/审查问题
+- Ticket-worktree continuation attempts after #25 closure all stopped before product edits because they treated the assigned isolated worktree root/branch as if it must equal the canonical root/branch or relied on a stale checkpoint snapshot inside their clone. This is an expected worktree arrangement under `/implement-spec`: the canonical identity is checked at absolute `D:/Repo/FaultLens`; the implementer separately verifies its assigned ticket worktree HEAD is based on the actual canonical tip. Do not require agent worktree path/branch names to equal canonical, and do not use checkpoint copies in older ticket worktrees as progress authority. Source fixes/tests were not edited in those attempts. The current canonical integration worktree and its absolute checkpoint are the source of truth; next ticket implementation may proceed in fresh isolated worktrees based on current integration HEAD.
 恢复时逐条检查当前代码，不能默认已经修复：
 1. 调查工具 `call_id` 曾可能被当作全局 `request_id`；它们作用域不同，UUID 工具调用 ID 可在不同轮/会话复用。确认 source/main 的最新处理和跨会话唯一身份测试。
 2. 调查 Worker 在数据库完成事务异常后的失败收敛曾有疑问。确认异常是否有堆栈日志、可见状态，且不会永久 `running`。
