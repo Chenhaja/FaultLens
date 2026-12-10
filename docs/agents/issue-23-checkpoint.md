@@ -3,13 +3,13 @@
 - GitHub repository：`Chenhaja/FaultLens`；本地没有配置 Git remote，`gh` 命令始终传 `--repo Chenhaja/FaultLens`。
 - 父规格：#18；#24 Prometheus、#25 Loki 已 CLOSED。当前按 GitHub blocker 正文核实可并行票为 #26 Tempo、#27 补充/等待、#28 取消竞态、#29 崩溃恢复、#31 上下文续接、#32 历史引用。其他依赖链仍按各 issue Blocked by 栏计算。
 - Integration branch：`integration/first-release`。
-- 最近已核对 canonical HEAD：`1694348866181fa266a159815bddfe875fd1b4aa`；继续实施前以 `git rev-parse HEAD` 实值为准。部署和研究等用户未提交改动必须原样保留，不纳入 ticket commits。
+- 最近已核对 canonical HEAD：`83091e193ca667a58c2288879a875c98da6a64f2`；继续实施前仍以 `git rev-parse HEAD` 实值为准。用户未提交的 research/deploy/prototype 文件必须原样保留，不纳入 ticket commits。
 - 预期 canonical checkout：`D:/Repo/FaultLens`。通过 `git rev-parse --show-toplevel` 核对；不要把任意 `.claude/worktrees/agent-*` 当作 canonical。
 - #19–#23 基线已由用户授权提交；其余 research、deploy、prototype 及工作辅助文件仍保持未提交/未跟踪，不纳入 #24 ticket worktree。不得 reset、clean、批量覆盖或删除。
 ## 当前进度
 - 历史真实 smoke 首次尝试（已 supersede）：旧模型响应在 `invalid_model_response` 被拒；原响应未留存，不能断言字段根因。离线协议兼容补丁及后续有效 CNB 调查结果见后续验收记录。该次真实请求已计入后续模型调用次数。
-**状态：#24 与 #25 已完成并 CLOSED；父规格 #18 仍 OPEN。当前 GitHub blocker 文本显示 #26/#27/#28/#29/#31/#32 ready；#30/#33/#34/#35/#36 仍被阻塞。**
-- 当前 canonical checkout last verified: root `D:/Repo/FaultLens`, branch `integration/first-release`, HEAD `eae2b5ee187d6c87ca6e03978ad43aa768cd66c5`; continue checking the actual tip and preserve unrelated user changes.
+**状态：#24/#25 已完成并关闭；父规格 #18 仍 OPEN。当前 ready frontier（按 GitHub issue blockers 和状态核验）为 #26/#27/#28/#29/#31/#32。#30 等待 #27/#28/#29，#33 等待 #32，#34 等待 #27/#28，#35 等待 #34，#36 等待 #20/#25/#26/#30/#31/#33/#35。**
+- 当前 canonical checkout last verified: root `D:/Repo/FaultLens`, branch `integration/first-release`, HEAD `83091e193ca667a58c2288879a875c98da6a64f2`; subsequent checkpoint-only commits may advance it, always inspect actual Git status.
 - #19–#23 产品基线为 `ce66442880a1e026e7ebec98e632491495b39386`。#24 代码合并链：`1c3f8c2`、`6bbf2bf`、`7b31ff3`/`6fb23d1`、`d6771ed`；canonical #24 最终验收见下文。
 - #24/#25 已 CLOSED；#26/#27/#28/#29/#31/#32 已满足正文所列 blockers，为当前 ready frontier。#30 等待 #27/#28/#29；#33 等待 #32；#34 等待 #27/#28；#35 等待 #34；#36 等待 #20/#25/#26/#30/#31/#33/#35。#18 仍 OPEN。
 - 对依赖的规则：`blocked_by` 关系说明依赖边；前置 issue 已 CLOSED 即满足该依赖，即使 GitHub 残留 edge/summary 暂未更新也不应将其视为未满足。发现 body/edge 与状态不一致时核验 issue state 和 dependency API，清理 stale edge 并同步 body，不因此阻塞合法前沿票。#24 的历史 stale #23 edge 已按授权删除；#25 当前 dependency endpoint 为空，正文已改为 None。
@@ -25,6 +25,11 @@
 - 当前没有接入观测/遥测材料工具（后续 #24 范围）。报告是 Agent 基于用户/会话输入生成的有限 slice，不等于执行了现场取证。
 - 真实 DeepSeek 调查决策、工具协议兼容与诊断质量尚未验证。V4.1 是 tokenizer/serializer 的本地 token 估算，不是供应商 usage 或硬上界。
 ## 下一步
+
+- 继续 ready frontier 各 issue 的独立实现；本轮已启动 #26 Tempo、#27 补充等待、#28 取消竞态、#29 崩溃恢复、#31 上下文续接、#32 历史引用的专属 ticket worktrees。此前这些 agent 因当时 checkpoint 落后而在代码编辑前暂停；本更新已将唯一 checkpoint 的 #25 状态/frontier、canonical HEAD 刷新，故恢复时须再核验实际 HEAD 后继续，不得沿用暂停 agent 的状态推断。
+- 本轮允许在本地 `integration/first-release` commit/merge，外部 push/PR 仍未授权。每票基于真实验收向 GitHub 发布证据评论并关闭（tracker 授权）；checkpoint 先更新后操作。
+- 保留所有现存 worktrees 和 canonical 用户未提交的 docs/research/deploy/prototype 文件；任何实现不得 reset/clean/批量替换。
+
 1. 继续 #25 Loki 工具/证据实现；从已保留草稿 worktree `D:/Repo/FaultLens/.claude/worktrees/agent-adda2850` 选择性继承 Loki adapter/config/migration/tool/UI/test 变更，不整文件覆盖、不清理旧 worktree。
 2. #25 ticket 实现完成后先 merge current integration tip，再于 canonical `D:/Repo/FaultLens` 跑完整 backend、browser、mypy、pip、frontend build 和 wheel/migration 验收；记录真实 PostgreSQL/API/Worker 与 Loki/model substitute 边界。
 3. 全部验收通过后更新本 checkpoint/README，发布已授权 GitHub 评论并关闭 #25；任一缺口保留 OPEN 并明确记录。#26/#27/#28/#29/#30/#31/#32/#33/#34/#35/#36 继续按 GitHub dependency graph 推进，不抢未解除阻塞票。
