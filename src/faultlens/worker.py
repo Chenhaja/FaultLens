@@ -244,7 +244,7 @@ async def run() -> None:
                 if name == "ask_user":
                     if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
                         raise ModelFailure("invalid_ask_user_arguments")
-                    investigations.wait_for_user(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"])
+                    investigations.wait_for_user(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"], agent_message, call["id"])
                     logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
                     return
                 if name in set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES):

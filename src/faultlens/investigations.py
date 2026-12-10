@@ -54,16 +54,41 @@ ASK_USER_TOOL = {
 }
 
 
-def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str, significance: str) -> None:
-    """Persist the complete question before making waiting state externally visible."""
-    if not question.strip() or not significance.strip():
+def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str, significance: str, assistant_message: dict[str, Any], call_id: str) -> str:
+    """Persist a stable question and its open tool call before exposing waiting state."""
+    if not question.strip() or not significance.strip() or not call_id:
         raise ValueError("ask_user 参数无效")
+    question_id = str(uuid4())
     with pool.connection() as conn:
         with conn.transaction():
-            row = conn.execute("SELECT status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
+            row = conn.execute("SELECT status,model_context FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
             if row is None or row["status"] != "running":
                 raise ValueError("调查执行身份已失效")
-            conn.execute("UPDATE investigations SET waiting_question=%s,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb({"question": question, "missing_information_significance": significance}), investigation_id, job_id))
+            waiting_question = {"id": question_id, "question": question, "missing_information_significance": significance, "tool_call_id": call_id}
+            context = list(row["model_context"])
+            context.append(assistant_message)
+            conn.execute("UPDATE investigations SET model_context=%s,waiting_question=%s,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id))
+    return question_id
+
+
+def answer_question(pool: ConnectionPool[Any], task: Task[Any, Any, Any], investigation_id: UUID, question_id: str, answer: str) -> dict[str, Any]:
+    """Atomically close the ask_user call, append the answer, and enqueue one resume."""
+    if not answer.strip() or not question_id:
+        raise ValueError("回答或问题标识无效")
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute("SELECT status,waiting_question,model_context FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "调查不存在")
+            question = row["waiting_question"]
+            if row["status"] != "waiting_user" or not isinstance(question, dict) or question.get("id") != question_id:
+                raise HTTPException(409, "问题已过期或不匹配")
+            context = list(row["model_context"])
+            context.append({"role": "tool", "tool_call_id": question["tool_call_id"], "content": json.dumps({"status": "answered", "question_id": question_id}, ensure_ascii=False)})
+            context.append({"role": "user", "content": answer})
+            job_id = task.configure(connection=conn).defer(investigation_id=str(investigation_id))
+            conn.execute("UPDATE investigations SET model_context=%s,waiting_question=NULL,job_id=%s,status='queued' WHERE id=%s AND status='waiting_user'", (Jsonb(context), job_id, investigation_id))
+            return {"id": investigation_id, "status": "queued", "question_id": question_id}
 
 
 CREATE_INVESTIGATION_TOOL = {

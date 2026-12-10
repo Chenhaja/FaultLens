@@ -1055,12 +1055,30 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
             break
         threading.Event().wait(0.05)
     assert detail["status"] == "waiting_user", json.dumps(detail) + "\\n" + app.log_text()
-    assert detail["waiting_question"] == {"question": "哪个集群出现错误？", "missing_information_significance": "集群范围决定查询目标，不提供会导致证据无法关联。"}
+    assert detail["waiting_question"]["question"] == "哪个集群出现错误？"
+    assert detail["waiting_question"]["missing_information_significance"] == "集群范围决定查询目标，不提供会导致证据无法关联。"
+    question_id = detail["waiting_question"]["id"]
     assert len(app.calls) == 2
-    assert app.send(conversation, "不要创建另一个普通 turn").status_code == 202
-    threading.Event().wait(0.2)
-    assert len(app.calls) == 2
-    assert app.client.get(f"/api/investigations/{identifier}").json()["status"] == "waiting_user"
+    stale = app.client.post(f"/api/investigations/{identifier}/answer", json={"question_id": str(uuid4()), "answer": "cluster-a"})
+    assert stale.status_code == 409
+    report = {"coverage": "用户补充了集群", "certainty": "inconclusive", "conclusion": "集群范围已明确但仍缺少现场证据", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测材料"], "recommendations": ["采集相关指标"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
+    submit = {"id": "resume-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [submit]}}]}]
+    resumed = app.client.post(f"/api/investigations/{identifier}/answer", json={"question_id": question_id, "answer": "cluster-a"})
+    assert resumed.status_code == 202
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
+    assert detail["report"] == report
+    resumed_messages = app.calls[-1]["body"]["messages"]
+    assert resumed_messages[-2]["role"] == "tool" and resumed_messages[-2]["tool_call_id"] == "ask-user"
+    assert json.loads(resumed_messages[-2]["content"])["status"] == "answered"
+    assert resumed_messages[-1] == {"role": "user", "content": "cluster-a"}
+    assert len(app.calls) == 3
 
 
 

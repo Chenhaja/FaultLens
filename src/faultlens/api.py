@@ -56,6 +56,14 @@ class InvestigationInput(BaseModel):
     submission_id: UUID = Field(strict=False)
 
 
+class InvestigationAnswerInput(BaseModel):
+    """接收必须明确关联当前待回答问题的用户回答。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    question_id: str = Field(min_length=1, max_length=64)
+    answer: str
+
+
 class SubmissionInput(BaseModel):
     """接收主动重试的稳定操作身份。
 
@@ -275,6 +283,20 @@ def create_app() -> FastAPI:
     def investigation_detail(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取调查状态及唯一正式报告。"""
         return investigations.detail(request.app.state.pool, investigation_id)
+
+    @app.post("/api/investigations/{investigation_id}/answer", status_code=202)
+    def answer_investigation(investigation_id: UUID, body: InvestigationAnswerInput, request: Request) -> dict[str, object]:
+        """绑定当前稳定问题身份保存回答并原子唤醒调查。"""
+        if not body.answer.strip() or "\x00" in body.answer:
+            raise HTTPException(422, "回答为空或包含不可保存字符")
+        try:
+            encoded = body.answer.encode("utf-8")
+            safe_answer, _ = policy.process(body.answer)
+        except (UnicodeError, SensitiveFailure):
+            raise HTTPException(422, "回答无法按部署规则安全处理") from None
+        if len(encoded) > settings.max_input:
+            raise HTTPException(413, "回答超过限额")
+        return investigations.answer_question(request.app.state.pool, investigation_task, investigation_id, body.question_id, safe_answer)
 
     @app.post("/api/investigations/{investigation_id}/cancel", status_code=202)
     def cancel_investigation(investigation_id: UUID, request: Request) -> dict[str, object]:
