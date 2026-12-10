@@ -9,6 +9,8 @@ click==8.5.1
 colorama==0.4.6
 croniter==7.0.0
 fastapi==0.165.1
+langgraph==1.2.25
+langgraph-checkpoint-postgres==3.2.1
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.29.0

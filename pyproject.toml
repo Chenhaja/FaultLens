@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi==0.165.1", "uvicorn==0.55.0", "httpx==0.29.0",
   "procrastinate==3.12.0", "psycopg[binary]==3.3.9", "psycopg-pool==3.3.3",
+  "langgraph==1.2.25", "langgraph-checkpoint-postgres==3.2.1",
   "tokenizers==0.23.3", "jinja2==3.1.6",
 ]
 

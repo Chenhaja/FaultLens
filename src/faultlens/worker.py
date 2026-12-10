@@ -11,8 +11,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
+from langgraph.checkpoint.postgres import PostgresSaver
 
 from faultlens import investigations
+from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
@@ -197,7 +199,7 @@ async def run() -> None:
             raise
         logger.info("会话处理及完整产物保存完成", extra={"event": "turn_completed", "duration_ms": round((time.monotonic()-started)*1000), "count": 1, "output_bytes": len(content.encode()), **context})
 
-    async def execute_investigation(investigation_id: str, job_id: int) -> None:
+    async def execute_investigation_attempt(investigation_id: str, job_id: int) -> None:
         """领取独立调查并提交 Agent 实际生成的正式报告。"""
         identifier = UUID(investigation_id)
         context = {"investigation_id": investigation_id, "job_id": job_id}
@@ -301,6 +303,20 @@ async def run() -> None:
                 logger.exception("调查异常失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": "investigation_execution_failed", **context})
                 raise
             raise
+
+    async def execute_investigation(investigation_id: str, job_id: int) -> None:
+        """Run one queue attempt through a PostgreSQL-checkpointed graph."""
+        async def run_node(state: InvestigationState) -> dict[str, Any]:
+            await execute_investigation_attempt(state["investigation_id"], state["job_id"])
+            return {"result": "attempt_finished"}
+
+        with PostgresSaver.from_conn_string(settings.dsn) as checkpointer:
+            checkpointer.setup()
+            graph = build_investigation_graph(checkpointer, run_node)
+            await graph.ainvoke(
+                {"investigation_id": investigation_id, "job_id": job_id},
+                execution_config(investigation_id),
+            )
 
     queue, _, investigation_task = create_queue(settings, execute, execute_investigation)
     try:
