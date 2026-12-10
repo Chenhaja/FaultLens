@@ -1095,6 +1095,61 @@ def test_deployment_controls_worker_concurrency(app: Harness) -> None:
     assert app.peak_calls == 2
 
 
+def test_message_without_open_investigation_is_ordinary_turn(app: Harness) -> None:
+    """没有开放调查时，普通提交仍进入会话 Worker。"""
+    app.start(worker=True)
+    conversation = app.create()
+    response = app.send(conversation, "请总结当前情况")
+    assert response.status_code == 202, response.text
+    history = app.history(conversation, "succeeded")
+    assert history["messages"][-1]["content"] == "模型审计回答"
+    assert len(history["turns"]) == 1
+    assert history["turns"][0]["investigation_id"] is None
+    assert history["supplements"] == []
+    assert len(app.calls) == 1
+
+
+def test_message_during_open_investigation_is_pending_supplement(app: Harness) -> None:
+    """开放调查接收可幂等补充输入且不创建普通 turn。"""
+    create = {"id": "create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务变慢？", "scope": "没有现场观测材料"})}}
+    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少观测材料"], "recommendations": ["补充相关时间范围的指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
+    submit = {"id": "report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [submit]}}]},
+    ]
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    initial = app.history(conversation, "handed_off")
+    investigation_id = initial["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
+    with psycopg.connect(DSN + f" options='-c search_path={app.schema}'") as conn:
+        conn.execute("UPDATE investigations SET status='running' WHERE id=%s", (investigation_id,))
+    identity = str(uuid4())
+    response = app.send(conversation, "请注意 14:00 开始出现超时", identity)
+    assert response.status_code == 202, response.text
+    accepted = response.json()
+    assert accepted == {"status": "pending_supplement", "user_message_id": accepted["user_message_id"], "investigation_id": str(investigation_id)}
+    assert app.send(conversation, "请注意 14:00 开始出现超时", identity).json() == accepted
+    conflict = app.send(conversation, "冲突内容", identity)
+    assert conflict.status_code == 409
+    updated = app.history(conversation)
+    assert len(updated["turns"]) == 1
+    assert updated["messages"][-1]["content"] == "请注意 14:00 开始出现超时"
+    assert updated["messages"][-1]["investigation_id"] == str(investigation_id)
+    assert updated["supplements"][0]["status"] == "pending_supplement"
+    assert len(app.calls) == 2
 @pytest.mark.parametrize("repair_valid", [True, False])
 def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair_valid: bool) -> None:
     """无效报告只允许 Agent 修正一次，不新增观测或由程序补报告。"""

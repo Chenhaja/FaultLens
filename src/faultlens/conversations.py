@@ -54,13 +54,16 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     with pool.connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         scope = scope_snapshot(conn, conversation_id)
-        messages = conn.execute("SELECT id,role,content,seq FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
+        messages = conn.execute("SELECT id,role,content,seq,investigation_id FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
         turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
+        supplements = conn.execute("SELECT submission_id,user_message_id,investigation_id,fingerprint FROM investigation_supplements WHERE conversation_id=%s ORDER BY created_at,submission_id", (conversation_id,)).fetchall()
+        for supplement in supplements:
+            supplement["status"] = "pending_supplement"
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         for turn in turns:
             turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
-        return {"id": conversation_id, "messages": messages, "turns": turns, "cursor": cursor(scope)}
+        return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "cursor": cursor(scope)}
 
 
 def _accepted(turn: Any) -> dict[str, Any]:
@@ -172,6 +175,17 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
             previous = _retransmission(conn, conversation_id, submission_id, fingerprint)
             if previous is not None:
                 return previous
+            receipt = conn.execute("SELECT user_message_id,investigation_id,fingerprint FROM investigation_supplements WHERE conversation_id=%s AND submission_id=%s", (conversation_id, submission_id)).fetchone()
+            if receipt is not None:
+                if receipt["fingerprint"] != fingerprint:
+                    raise HTTPException(409, "提交身份已用于不同内容或操作")
+                return {"status": "pending_supplement", "user_message_id": receipt["user_message_id"], "investigation_id": receipt["investigation_id"]}
+            investigation = conn.execute("SELECT id FROM investigations WHERE conversation_id=%s AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE", (conversation_id,)).fetchone()
+            if investigation is not None:
+                conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq,investigation_id) VALUES (%s,%s,'user',%s,%s,%s)", (message_id, conversation_id, content, row["next_seq"], investigation["id"]))
+                conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
+                conn.execute("INSERT INTO investigation_supplements(conversation_id,submission_id,fingerprint,user_message_id,investigation_id) VALUES (%s,%s,%s,%s,%s)", (conversation_id, submission_id, fingerprint, message_id, investigation["id"]))
+                return {"status": "pending_supplement", "user_message_id": message_id, "investigation_id": investigation["id"]}
             _check_gate(conn, conversation_id)
             conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user',%s,%s)", (message_id, conversation_id, content, row["next_seq"]))
             conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
