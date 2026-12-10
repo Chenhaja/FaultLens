@@ -81,6 +81,13 @@ class Settings:
     loki_max_entries: int = 1000
     loki_max_points: int = 2000
     allow_insecure_monitoring_http: bool = False
+    tempo_url: str | None = field(default=None, repr=False)
+    tempo_username: str | None = field(default=None, repr=False)
+    tempo_password: str | None = field(default=None, repr=False)
+    tempo_bearer_token: str | None = field(default=None, repr=False)
+    tempo_timeout: float = 10.0
+    tempo_max_response: int = 1_000_000
+    tempo_max_traces: int = 100
 
     @classmethod
     def load(cls) -> Settings:
@@ -272,6 +279,42 @@ class Settings:
         loki_max_points = limit("LOKI_MAX_POINTS", 2000)
         if loki_max_points < 2:
             raise ValueError("不支持 FAULTLENS_LOKI_MAX_POINTS")
+        tempo_url = os.environ.get("FAULTLENS_TEMPO_URL", "").strip() or None
+        tempo_username = os.environ.get("FAULTLENS_TEMPO_USERNAME", "").strip() or None
+        tempo_password = os.environ.get("FAULTLENS_TEMPO_PASSWORD", "") or None
+        tempo_bearer_token = os.environ.get("FAULTLENS_TEMPO_BEARER_TOKEN", "") or None
+        if tempo_url is not None:
+            try:
+                tempo_parts = urlsplit(tempo_url)
+                tempo_port = tempo_parts.port
+            except ValueError:
+                raise ValueError("不支持 FAULTLENS_TEMPO_URL") from None
+            if (tempo_parts.scheme not in {"http", "https"} or not tempo_parts.hostname
+                    or tempo_parts.username or tempo_parts.password or tempo_parts.query
+                    or tempo_parts.fragment or tempo_parts.path not in {"", "/"}
+                    or (tempo_parts.scheme == "http" and not (
+                        tempo_parts.hostname in {"localhost", "127.0.0.1", "::1"}
+                        or (allow_insecure_monitoring_http and tempo_parts.hostname == "tempo")
+                    ))):
+                raise ValueError("不支持 FAULTLENS_TEMPO_URL")
+            if tempo_port is not None and not 1 <= tempo_port <= 65535:
+                raise ValueError("不支持 FAULTLENS_TEMPO_URL")
+            if (tempo_username is None) != (tempo_password is None):
+                raise ValueError("Tempo 用户名密码必须同时配置")
+            if tempo_bearer_token is not None and not tempo_bearer_token.strip():
+                raise ValueError("不支持 FAULTLENS_TEMPO_BEARER_TOKEN")
+        elif any(value is not None for value in (tempo_username, tempo_password, tempo_bearer_token)):
+            raise ValueError("Tempo 认证不能脱离 URL 配置")
+        try:
+            tempo_timeout = float(os.environ.get("FAULTLENS_TEMPO_TIMEOUT_SECONDS", "10"))
+        except ValueError:
+            raise ValueError("不支持 FAULTLENS_TEMPO_TIMEOUT_SECONDS") from None
+        if not math.isfinite(tempo_timeout) or not 0 < tempo_timeout <= 60:
+            raise ValueError("不支持 FAULTLENS_TEMPO_TIMEOUT_SECONDS")
+        tempo_max_response = limit("TEMPO_MAX_RESPONSE_BYTES", 1_000_000)
+        if tempo_max_response < 256:
+            raise ValueError("FAULTLENS_TEMPO_MAX_RESPONSE_BYTES 必须至少为 256")
+        tempo_max_traces = limit("TEMPO_MAX_TRACES", 100)
         return cls(dsn, required("AUTH_USER"), required("AUTH_PASSWORD"), url,
                    model_name, required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
                    limit("MAX_INPUT_BYTES", 16384), limit("MAX_CONTEXT_BYTES", 65536), limit("MAX_RESPONSE_BYTES", 262144),
@@ -280,4 +323,6 @@ class Settings:
                    prometheus_username, prometheus_password, prometheus_bearer_token, prometheus_timeout,
                    prometheus_max_response, prometheus_max_points, loki_url,
                    loki_username, loki_password, loki_bearer_token, loki_timeout,
-                   loki_max_response, loki_max_entries, loki_max_points, allow_insecure_monitoring_http)
+                   loki_max_response, loki_max_entries, loki_max_points, allow_insecure_monitoring_http,
+                   tempo_url, tempo_username, tempo_password, tempo_bearer_token, tempo_timeout,
+                   tempo_max_response, tempo_max_traces)

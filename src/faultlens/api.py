@@ -302,6 +302,19 @@ def create_app() -> FastAPI:
             } if settings.loki_url else None,
         }
 
+    @app.get("/api/tempo")
+    def tempo_capabilities() -> dict[str, object]:
+        """返回不含凭证的已部署 Tempo 能力摘要。"""
+        return {
+            "configured": settings.tempo_url is not None,
+            "tools": list(investigations.TEMPO_TOOL_NAMES) if settings.tempo_url else [],
+            "bounds": {
+                "timeout_seconds": settings.tempo_timeout,
+                "max_response_bytes": settings.tempo_max_response,
+                "max_traces": settings.tempo_max_traces,
+            } if settings.tempo_url else None,
+        }
+
     @app.get("/api/investigations/{investigation_id}/evidence")
     def investigation_evidence(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取当前调查的已保存证据索引，不重新查询上游。"""

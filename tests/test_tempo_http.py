@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from test_conversation_http import Harness
+from uuid import uuid4
+
+from faultlens.tempo import TempoAdapter, TempoFailure
+
+
+class TempoFixture:
+    def __init__(self) -> None:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                owner.calls.append((parsed.path, parse_qs(parsed.query)))
+                if parsed.path.endswith("/api/search/tags"):
+                    payload: Any = {"tagNames": ["service.name"], "scope": "resource"}
+                elif "/api/search/tag/" in parsed.path:
+                    payload = {"tag": "service.name", "values": ["checkout"]}
+                elif parsed.path.endswith("/api/search"):
+                    payload = {"traces": [{"traceID": "trace-1", "rootServiceName": "checkout", "rootTraceName": "GET /cart", "startTime": 1700000000000000, "durationMs": 12}], "metrics": {"inspectedTraces": 1}}
+                elif parsed.path == "/api/traces/trace-1":
+                    payload = {"batches": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]}, "scopeSpans": [{"spans": [{"traceId": "trace-1", "spanId": "span-root", "name": "GET /cart", "parentSpanId": "", "startTimeUnixNano": "1700000000000000000", "endTimeUnixNano": "1700000000012000000"}, {"traceId": "trace-1", "spanId": "span-child", "name": "GET db", "parentSpanId": "span-root", "startTimeUnixNano": "1700000000001000000", "endTimeUnixNano": "1700000000005000000"}]}]}]}
+                else:
+                    self.send_error(404)
+                    return
+                data = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self.calls: list[tuple[str, dict[str, list[str]]]] = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+def test_tempo_discovers_values_searches_traceql_and_preserves_spans() -> None:
+    fixture = TempoFixture()
+    try:
+        adapter = TempoAdapter(fixture.url)
+        assert adapter.tags()["data"]["tagNames"] == ["service.name"]
+        assert adapter.tag_values("service.name")["data"]["values"] == ["checkout"]
+        result = adapter.search('{ resource.service.name = "checkout" }', datetime(2023, 11, 14, tzinfo=timezone.utc), datetime(2023, 11, 14, 0, 1, tzinfo=timezone.utc))
+        assert result["data"]["traces"][0]["traceID"] == "trace-1"
+        trace = adapter.trace("trace-1")
+        spans = trace["data"]["batches"][0]["scopeSpans"][0]["spans"]
+        assert spans[1]["parentSpanId"] == spans[0]["spanId"]
+        assert trace["source"] == fixture.url
+        assert [path for path, _ in fixture.calls] == ["/api/search/tags", "/api/search/tag/service.name/values", "/api/search", "/api/traces/trace-1"]
+    finally:
+        fixture.close()
+
+
+def test_tempo_capability_is_independently_configured_without_secrets(tmp_path: Any) -> None:
+    app = Harness(tmp_path)
+    try:
+        app.env["FAULTLENS_TEMPO_URL"] = "https://tempo.example.invalid"
+        app.env["FAULTLENS_TEMPO_BEARER_TOKEN"] = "tempo-secret"
+        app.start()
+        response = app.client.get("/api/tempo")
+        assert response.status_code == 200
+        assert response.json()["configured"] is True
+        assert "tempo_search" in response.json()["tools"]
+        assert "tempo-secret" not in response.text
+    finally:
+        app.close()
+
+
+def test_tempo_rejects_unbounded_or_invalid_traceql_and_trace_id() -> None:
+    adapter = TempoAdapter("http://127.0.0.1:4318")
+    start = datetime(2023, 11, 14, tzinfo=timezone.utc)
+    with pytest.raises(TempoFailure, match="invalid_traceql"):
+        adapter.search("  ", start, start + timedelta(minutes=1))
+    with pytest.raises(TempoFailure, match="invalid_range"):
+        adapter.search("{ true }", start + timedelta(minutes=1), start)
+    with pytest.raises(TempoFailure, match="invalid_trace_id"):
+        adapter.trace("../../invalid")
+
+
+
+def test_tempo_refuses_egress_when_not_authorized() -> None:
+    adapter = TempoAdapter("http://127.0.0.1:4318", allow_egress=False)
+    with pytest.raises(TempoFailure, match="egress_denied"):
+        adapter.tags()
+
+
+def test_agent_tempo_trace_evidence_through_product_path(tmp_path: Any) -> None:
+    """通过 API 与真实 Worker 验证 Tempo 调用链成为可读报告证据。"""
+    app = Harness(tmp_path)
+    fixture = TempoFixture()
+    try:
+        app.env["FAULTLENS_TEMPO_URL"] = fixture.url
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+
+        def report_reply(body: dict[str, Any]) -> dict[str, Any]:
+            evidence_ids = [
+                evidence_id
+                for message in body["messages"]
+                if message.get("role") == "tool"
+                for evidence_id in json.loads(message["content"]).get("evidence_ids", [])
+            ]
+            report = {"coverage": "Tempo 调用链", "certainty": "inconclusive", "conclusion": "checkout 请求包含数据库子调用", "evidence": evidence_ids, "alternatives": ["其他调用路径也可能存在"], "gaps": ["仅检查一个 trace"], "recommendations": ["继续观察调用链"], "risks": ["单条 trace 不代表全量请求"], "recovery_status": "未验证"}
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]}
+
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "search", "type": "function", "function": {"name": "tempo_search", "arguments": json.dumps({"query": "{ resource.service.name = \\\"checkout\\\" }", "start": "2023-11-14T22:13:00+00:00", "end": "2023-11-14T22:14:00+00:00", "limit": 10})}}]}}]},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "trace", "type": "function", "function": {"name": "tempo_read_trace", "arguments": json.dumps({"trace_id": "trace-1"})}}]}}]},
+            report_reply,
+        ]
+        app.start(worker=True)
+        assert app.client.get("/api/tempo").json()["configured"] is True
+        response = app.client.post("/api/investigations", json={"question": "检查 checkout 调用链", "submission_id": str(uuid4())})
+        assert response.status_code == 202
+        investigation_id = response.json()["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"completed_inconclusive", "failed"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "completed_inconclusive", json.dumps(detail, ensure_ascii=False) + "\\n" + app.log_text()
+        assert [path for path, _ in fixture.calls] == ["/api/search", "/api/traces/trace-1"]
+        assert len(app.calls) == 3 and not app.reply_overflow
+        assert detail["report"]["conclusion"] == "checkout 请求包含数据库子调用"
+        evidence = app.client.get(f"/api/investigations/{investigation_id}/evidence").json()["evidence"]
+        assert len(evidence) == 2
+        assert {item["source"] for item in evidence} == {"tempo"}
+        assert set(detail["report"]["evidence"]) == {item["id"] for item in evidence}
+        trace_evidence = next(item for item in evidence if item["target"] == "trace:trace-1")
+        detail_response = app.client.get(f"/api/investigations/{investigation_id}/evidence/{trace_evidence['id']}")
+        assert detail_response.status_code == 200
+        assert "span-root" in json.dumps(detail_response.json()["value"], ensure_ascii=False)
+        assert len(fixture.calls) == 2
+    finally:
+        fixture.close()
+        app.close()

@@ -18,6 +18,7 @@ from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
 from faultlens.prometheus import PrometheusFailure
 from faultlens.loki import LokiFailure
+from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
@@ -204,7 +205,7 @@ async def run() -> None:
         draft: Any = None
         try:
             safe_context, input_count = policy.process(claimed["model_context"])
-            toolset: list[dict[str, Any]] = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url else [investigations.SUBMIT_REPORT_TOOL]
+            toolset: list[dict[str, Any]] = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.SUBMIT_REPORT_TOOL]
             messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS}, *safe_context]
             repair_attempts = 0
             model_round = 1
@@ -234,14 +235,16 @@ async def run() -> None:
                     raise ModelFailure("invalid_investigation_tool_arguments") from exc
                 agent_message = response["choices"][0]["message"]
                 agent_message.setdefault("content", None)
-                if name in set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES):
+                if name in set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES):
                     try:
-                        if name in investigations.LOKI_TOOL_NAMES:
+                        if name in investigations.TEMPO_TOOL_NAMES:
+                            tool_result = await asyncio.to_thread(investigations.execute_tempo_tool, pool, identifier, call["id"], name, arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
+                        elif name in investigations.LOKI_TOOL_NAMES:
                             tool_result = await asyncio.to_thread(investigations.execute_loki_tool, pool, identifier, call["id"], name, arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
                         else:
                             tool_result = await asyncio.to_thread(investigations.execute_prometheus_tool, pool, identifier, call["id"], name, arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
-                    except (PrometheusFailure, LokiFailure, SensitiveFailure, ValueError) as exc:
-                        code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure)) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_observation_arguments"
+                    except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
+                        code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_observation_arguments"
                         tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, call["id"], name, arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, model_round=model_round)
                     messages.extend([agent_message, {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}])
                     model_round += 1
@@ -256,7 +259,7 @@ async def run() -> None:
                         raise
                     repair_attempts = 1
                     observations_allowed = False
-                    toolset = [tool for tool in toolset if tool["function"]["name"] not in set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) - {"prometheus_read_evidence", "loki_read_evidence"}]
+                    toolset = [tool for tool in toolset if tool["function"]["name"] not in (set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)) - {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}]
                     investigations.save_draft(pool, identifier, job_id, draft)
                     messages.extend([
                         agent_message,
