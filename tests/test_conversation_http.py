@@ -1255,7 +1255,7 @@ def test_reference_selector_excludes_incomplete_investigation(app: Harness) -> N
 
 def test_independent_investigation_is_idempotent_without_fake_chat_message(app: Harness) -> None:
     """独立调查重传复用身份，不创建伪造会话消息并交付同一正式报告。"""
-    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
+    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证", "recovery_judgment": {"criterion_source": "Agent 根据用户描述提出的恢复判据", "scope": "用户所述服务及其恢复时间范围", "status": "insufficient", "evidence": []}}
     app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
         "id": "independent-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)},
     }]}}]}]
@@ -1279,6 +1279,7 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
             break
         threading.Event().wait(0.05)
     assert detail["status"] == "completed_inconclusive"
+    assert detail["report"]["recovery_judgment"] == report["recovery_judgment"]
     assert app.client.get("/api/conversations").json()["conversations"] == []
     create = {"id": submission_id, "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "没有现场材料"})}}
     report_call = {"id": "report-after-create", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
@@ -1330,3 +1331,18 @@ def test_report_certainty_wrong_type_fails_validation() -> None:
     }
     with pytest.raises(ValueError, match="确定程度"):
         validate_report(report, set())
+
+
+@pytest.mark.parametrize("status", ["met", "not_met", "insufficient"])
+def test_recovery_judgment_requires_authored_basis_and_known_status(status: str) -> None:
+    """恢复判断明确来源和范围，且仅能引用已有调查材料。"""
+    report = {
+        "coverage": "恢复验证", "certainty": "inconclusive", "conclusion": "尚不能确认故障原因",
+        "evidence": [], "alternatives": ["仍有其他解释"], "gaps": ["需要持续观察"],
+        "recommendations": ["继续验证"], "risks": ["不代表结案"], "recovery_status": "待验证",
+        "recovery_judgment": {"criterion_source": "Agent 根据用户处置目标拟定", "scope": "指定服务和用户给定时段", "status": status, "evidence": [] if status == "insufficient" else ["evidence-a"]},
+    }
+    assert validate_report(report, {"evidence-a"})["recovery_judgment"]["status"] == status
+    report["recovery_judgment"]["status"] = "threshold_invented"
+    with pytest.raises(ValueError, match="恢复判定无效"):
+        validate_report(report, {"evidence-a"})

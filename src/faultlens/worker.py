@@ -268,7 +268,7 @@ async def run() -> None:
                         supplement_seq = max(item["seq"] for item in new_supplements)
                     model_round += 1
                     continue
-                if name != "submit_report" or set(arguments) != {"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}:
+                if name != "submit_report" or set(arguments) not in {frozenset({"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}), frozenset({"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status", "recovery_judgment"})}:
                     raise ModelFailure("unsupported_investigation_tool")
                 draft, report_count = policy.process(arguments)
                 try:
