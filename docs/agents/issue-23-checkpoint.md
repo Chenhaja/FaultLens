@@ -3,10 +3,16 @@
 - GitHub repository：`Chenhaja/FaultLens`；本地没有配置 Git remote，`gh` 命令始终传 `--repo Chenhaja/FaultLens`。
 - 父规格：#18；#24 Prometheus、#25 Loki 已 CLOSED。当前按 GitHub blocker 正文核实可并行票为 #26 Tempo、#27 补充/等待、#28 取消竞态、#29 崩溃恢复、#31 上下文续接、#32 历史引用。其他依赖链仍按各 issue Blocked by 栏计算。
 - Integration branch：`integration/first-release`。
-- 最近已核对 canonical HEAD：`7eb50a668dbfed799167fc9031ee473e7a14e0f7`；每次继续前重新检查实际 `git rev-parse HEAD`。用户未提交的 research/deploy/prototype 文件必须原样保留。
+- 最近核验 canonical root `D:/Repo/FaultLens`、branch `integration/first-release`、HEAD `12c0532a8db37396d2c939a56105c97521d0c677`。恢复时以真实 Git HEAD 为准；用户未提交研究/部署/原型改动一律保留。
 - 预期 canonical checkout：`D:/Repo/FaultLens`。通过 `git rev-parse --show-toplevel` 核对；不要把任意 `.claude/worktrees/agent-*` 当作 canonical。
 - #19–#23 基线已由用户授权提交；其余 research、deploy、prototype 及工作辅助文件仍保持未提交/未跟踪，不纳入 #24 ticket worktree。不得 reset、clean、批量覆盖或删除。
-## 当前进度
+## 并行实施恢复规则（2026-12-10）
+
+- 用户提出每个 subagent 可保留局部执行日志，票据实现并行本身允许，只有真实代码冲突才需要协调。现将既有恢复规则澄清：ticket implementer 必须从 canonical 绝对路径读取 tracker/checkpoint、核验 canonical identity，并核对自己的 worktree HEAD 基于当前 integration tip；worktree path/branch 不同、clone checkpoint 陈旧不构成冲突。
+- Worktree 内的临时记录、测试输出用于执行调试；必须标明 branch/base HEAD、命令和结果，清楚区分替身/真实依赖及 ticket-tree/canonical 结果。它们不是第二个进度真源，不要求 agent 修改 canonical checkpoint。
+- 阻塞只在 canonical GitHub issue state/body 与 canonical checkpoint 确实冲突、核心 issue 不可读、或 ticket branch 未基于 integration tip 且无法安全同步时触发。Dependency API 单独 404 不等于无权限；前置 issue CLOSED 即满足正文 blocker。
+- 当前重新调度的 #26/#27/#28/#29/#31/#32 implementer 之前均未修改产品代码，原因是旧规则被过度解释。本轮要求按真实 git base/代码冲突协同继续，不再用 clone 副本或 agent branch 名造成暂停。主流程每个票合并/里程碑后统一更新唯一 canonical checkpoint，随后执行对应本地 commit；外部 push/PR 未授权。
+
 - 历史真实 smoke 首次尝试（已 supersede）：旧模型响应在 `invalid_model_response` 被拒；原响应未留存，不能断言字段根因。离线协议兼容补丁及后续有效 CNB 调查结果见后续验收记录。该次真实请求已计入后续模型调用次数。
 **状态：#24/#25 已完成并关闭；父规格 #18 仍 OPEN。当前 ready frontier（按 GitHub issue blockers 和状态核验）为 #26/#27/#28/#29/#31/#32。#30 等待 #27/#28/#29，#33 等待 #32，#34 等待 #27/#28，#35 等待 #34，#36 等待 #20/#25/#26/#30/#31/#33/#35。**
 - 当前 canonical checkout last verified: root `D:/Repo/FaultLens`, branch `integration/first-release`, HEAD `83091e193ca667a58c2288879a875c98da6a64f2`; subsequent checkpoint-only commits may advance it, always inspect actual Git status.
@@ -26,9 +32,10 @@
 - 真实 DeepSeek 调查决策、工具协议兼容与诊断质量尚未验证。V4.1 是 tokenizer/serializer 的本地 token 估算，不是供应商 usage 或硬上界。
 ## 下一步
 
-- 继续 ready frontier 各 issue 的独立实现；本轮已启动 #26 Tempo、#27 补充等待、#28 取消竞态、#29 崩溃恢复、#31 上下文续接、#32 历史引用的专属 ticket worktrees。此前这些 agent 因当时 checkpoint 落后而在代码编辑前暂停；本更新已将唯一 checkpoint 的 #25 状态/frontier、canonical HEAD 刷新，故恢复时须再核验实际 HEAD 后继续，不得沿用暂停 agent 的状态推断。
-- 本轮允许在本地 `integration/first-release` commit/merge，外部 push/PR 仍未授权。每票基于真实验收向 GitHub 发布证据评论并关闭（tracker 授权）；checkpoint 先更新后操作。
-- 保留所有现存 worktrees 和 canonical 用户未提交的 docs/research/deploy/prototype 文件；任何实现不得 reset/clean/批量替换。
+- 当前 ready frontier #26/#27/#28/#29/#31/#32 已重新通过新 worktree启动；先前因 clone 内 checkpoint 快照陈旧而停止的尝试均未修改产品代码。ticket worktree branch/root不同于canonical是预期；实施者应读canonical绝对 tracker/checkpoint，仅比较base ancestry/合入tip，不因工作树身份路径不同而停。
+- 按票测试与实现→review→本地commit→合并integration；共享 Worker/API/调查模块有竞争，因此一票一票序列化集成并先看所有票实际 diff，解决代码冲突而不丢改动。DB测试不得并发运行，真实模型调用禁用，Tempo/Loki fixture和HTTP模型替身。
+- 每个里程碑后更新本唯一checkpoint，以 canonical commands/interpreter/stub-vs-live依赖记录结果；按用户授权验收完成后评论/关闭 issue。不开PR、不push。
+- 处理所有剩余 ready 票后按用户需求做全量 canonical suite和 code review，再遵从父规格 #18 与 GitHub graph继续。保留全部工作树与用户未提交文件。
 
 1. 继续 #25 Loki 工具/证据实现；从已保留草稿 worktree `D:/Repo/FaultLens/.claude/worktrees/agent-adda2850` 选择性继承 Loki adapter/config/migration/tool/UI/test 变更，不整文件覆盖、不清理旧 worktree。
 2. #25 ticket 实现完成后先 merge current integration tip，再于 canonical `D:/Repo/FaultLens` 跑完整 backend、browser、mypy、pip、frontend build 和 wheel/migration 验收；记录真实 PostgreSQL/API/Worker 与 Loki/model substitute 边界。
