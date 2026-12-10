@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from faultlens import investigations
-from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config
+from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
@@ -258,7 +258,7 @@ async def run() -> None:
                     except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
                         code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_observation_arguments"
                         tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, call["id"], name, arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, model_round=model_round)
-                    messages.extend([agent_message, {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}])
+                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
                     supplements = investigations.pending_supplement_messages(pool, identifier)
                     new_supplements = [item for item in supplements if item["seq"] > supplement_seq]
                     if new_supplements:

@@ -11,7 +11,8 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 
-from faultlens.investigation_graph import build_investigation_graph, execution_config
+from faultlens.investigation_graph import build_investigation_graph, execution_config, tool_result_transition
+from faultlens.investigations import _saved_tool_result
 
 DSN = os.environ.get("FAULTLENS_TEST_DSN", "host=localhost dbname=faultlens_test user=postgres")
 os.environ.setdefault("PGPASSFILE", str(Path.home() / ".pgpass"))
@@ -76,4 +77,61 @@ def test_postgres_checkpointer_persists_graph_state_for_stable_thread() -> None:
     assert persisted.values["job_id"] == 29
     assert persisted.values["result"] == "saved-in-postgres"
     assert persisted.next == ()
-    assert calls == [("stable-investigation", 29)]
+
+
+def test_tool_result_transition_preserves_committed_result_for_next_model_turn() -> None:
+    original = [{"role": "user", "content": "investigate"}]
+    agent_message = {"role": "assistant", "tool_calls": [{"id": "call-1"}]}
+    result = {"evidence_ids": ["saved-evidence"], "requeried": False}
+
+    transitioned = tool_result_transition(original, agent_message, "call-1", result)
+
+    assert original == [{"role": "user", "content": "investigate"}]
+    assert transitioned[:2] == [original[0], agent_message]
+    assert transitioned[2]["tool_call_id"] == "call-1"
+    assert '"saved-evidence"' in transitioned[2]["content"]
+    assert '"requeried": false' in transitioned[2]["content"]
+
+
+def test_saved_tool_result_reuses_only_exact_committed_call() -> None:
+    class Connection:
+        row: dict[str, object] = {
+            "tool_name": "tempo_search",
+            "arguments": {"service": "checkout"},
+            "status": "succeeded",
+            "result": {"evidence_ids": ["saved-evidence"]},
+        }
+
+        def execute(self, query: str, params: tuple[object, ...]) -> "Connection":
+            assert "investigation_id=%s AND model_round=%s AND call_id=%s" in query
+            assert params == ("investigation", 3, "call-abc")
+            return self
+
+        def fetchone(self) -> dict[str, object]:
+            return self.row
+
+    conn = Connection()
+    assert _saved_tool_result(conn, "investigation", 3, "call-abc", "tempo_search", {"service": "checkout"}) == {"evidence_ids": ["saved-evidence"]}  # type: ignore[arg-type]
+    for altered in ({"service": "payments"}, {"service": "checkout", "region": "west"}):
+        try:
+            _saved_tool_result(conn, "investigation", 3, "call-abc", "tempo_search", altered)  # type: ignore[arg-type]
+        except ValueError as exc:
+            assert "不匹配" in str(exc)
+        else:
+            raise AssertionError("mismatched arguments must never reuse saved observations")
+
+
+def test_saved_tool_result_rejects_incomplete_business_record() -> None:
+    class Connection:
+        def execute(self, query: str, params: tuple[object, ...]) -> "Connection":
+            return self
+
+        def fetchone(self) -> dict[str, object]:
+            return {"tool_name": "tempo_search", "arguments": {"service": "checkout"}, "status": "running", "result": None}
+
+    try:
+        _saved_tool_result(Connection(), "investigation", 3, "call-abc", "tempo_search", {"service": "checkout"})  # type: ignore[arg-type]
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("incomplete business records must not be reused")

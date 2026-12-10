@@ -358,6 +358,20 @@ def _bounded_snapshot(value: Any, cursor: int = 0, limit: int = 1200) -> dict[st
     return {"format": "json_fragment", "text": encoded[cursor:end], "cursor": cursor, "next_cursor": end if end < len(encoded) else None, "total_characters": len(encoded), "view_partial": cursor > 0 or end < len(encoded)}
 
 
+def _saved_tool_result(conn: Any, investigation_id: UUID, model_round: int, call_id: str, tool_name: str, arguments: Any) -> dict[str, Any] | None:
+    """Reuse only the exact successful logical call already committed to business storage."""
+    previous = conn.execute(
+        "SELECT tool_name,arguments,status,result FROM investigation_tool_calls "
+        "WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
+        (investigation_id, model_round, call_id),
+    ).fetchone()
+    if previous is None:
+        return None
+    if previous["tool_name"] != tool_name or previous["arguments"] != arguments or previous["status"] != "succeeded" or previous["result"] is None:
+        raise ValueError("已保存的工具调用与恢复请求不匹配")
+    return dict(previous["result"])
+
+
 def execute_prometheus_tool(
     pool: ConnectionPool[Any],
     investigation_id: UUID,
@@ -379,9 +393,9 @@ def execute_prometheus_tool(
         state = conn.execute("SELECT status FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
         if state is None or state["status"] != "running":
             raise PrometheusFailure("investigation_not_running")
-        previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
+        previous = _saved_tool_result(conn, investigation_id, model_round, call_id, tool_name, arguments)
         if previous is not None:
-            return dict(previous["result"])
+            return previous
     if tool_name == "prometheus_read_evidence":
         args = _require_keys(arguments, {"evidence_id"}, {"cursor", "limit"})
         cursor, limit = args.get("cursor", 0), args.get("limit", 100)
@@ -484,9 +498,9 @@ def execute_loki_tool(
         state = conn.execute("SELECT status FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
         if state is None or state["status"] != "running":
             raise LokiFailure("investigation_not_running")
-        previous = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
+        previous = _saved_tool_result(conn, investigation_id, model_round, call_id, tool_name, arguments)
         if previous is not None:
-            return dict(previous["result"])
+            return previous
     if tool_name == "loki_read_evidence":
         args = _require_keys(arguments, {"evidence_id"}, {"cursor", "limit"})
         cursor, limit = args.get("cursor", 0), args.get("limit", 100)
@@ -791,9 +805,9 @@ def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_i
         state = conn.execute("SELECT status FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
         if state is None or state["status"] != "running":
             raise TempoFailure("investigation_not_running")
-        prior = conn.execute("SELECT result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
+        prior = _saved_tool_result(conn, investigation_id, model_round, call_id, tool_name, arguments)
         if prior is not None:
-            return dict(prior["result"])
+            return prior
     if tool_name == "tempo_read_evidence":
         args = _require_keys(arguments, {"evidence_id"}, {"cursor", "limit"})
         try:
