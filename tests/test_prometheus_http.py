@@ -182,6 +182,62 @@ def test_report_correction_cannot_start_new_prometheus_observation(app: Harness)
         fixture.close()
 
 
+
+def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    request_started = threading.Event()
+    release_request = threading.Event()
+    tokenizer = "D:/Repo/FaultLens/.local/deepseek-v41"
+    try:
+        app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = tokenizer
+        app.env["FAULTLENS_TOKENIZER_PATH"] = tokenizer
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "create-supplement", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "Prometheus"})},
+            }]}}]},
+            lambda body: (request_started.set(), release_request.wait(5), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "query-supplement", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+            }]}}]})[-1],
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "report-supplement", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                    "coverage": "Prometheus 即时查询及用户补充", "certainty": "inconclusive", "conclusion": "现有证据不足以确定原因", "evidence": [],
+                    "alternatives": ["仍有其他原因"], "gaps": ["缺少时间范围"], "recommendations": ["补充区间查询"],
+                    "risks": ["快照有限"], "recovery_status": "未验证",
+                })},
+            }]}}]},
+        ]
+        app.start(worker=True)
+        conversation = app.create()
+        assert app.send(conversation, "服务为什么变慢？").status_code == 202
+        handoff = app.history(conversation, "handed_off")
+        investigation_id = handoff["turns"][0]["investigation_id"]
+        assert request_started.wait(10)
+        first_investigation_request = app.calls[1]["body"]
+        assert all(message.get("content") != "请注意 14:00 开始出现超时" for message in first_investigation_request["messages"])
+        supplement = app.send(conversation, "请注意 14:00 开始出现超时")
+        assert supplement.status_code == 202, supplement.text
+        release_request.set()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"completed_inconclusive", "failed"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
+        second_investigation_request = app.calls[2]["body"]
+        assert any(message.get("content") == "请注意 14:00 开始出现超时" for message in second_investigation_request["messages"])
+        assert all(message.get("content") != "请注意 14:00 开始出现超时" for message in first_investigation_request["messages"])
+        assert app.env["FAULTLENS_TEST_TOKENIZER_PATH"] == tokenizer
+    finally:
+        release_request.set()
+        fixture.close()
+
+
 def test_report_can_reference_returned_evidence_id_without_requery(app: Harness) -> None:
     fixture = PrometheusFixture()
     try:

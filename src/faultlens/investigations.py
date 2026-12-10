@@ -19,6 +19,23 @@ from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 
 
+
+def pending_supplement_messages(pool: ConnectionPool[Any], investigation_id: UUID) -> list[dict[str, Any]]:
+    """读取调查尚未处理的原始补充，按会话消息序号稳定排序。
+
+    该 helper 不领取或改写回执；在当前模型响应及其工具动作结束后调用，
+    以避免把新输入插入已发送的模型请求。回执只有在正式产物持久化时才能收敛。
+    """
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT m.role,m.content,m.seq FROM investigation_supplements s "
+            "JOIN messages m ON m.id=s.user_message_id "
+            "WHERE s.investigation_id=%s ORDER BY m.seq",
+            (investigation_id,),
+        ).fetchall()
+        return [{"role": row["role"], "content": row["content"], "seq": row["seq"]} for row in rows]
+
+
 CREATE_INVESTIGATION_TOOL = {
     "type": "function",
     "function": {

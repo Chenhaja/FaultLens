@@ -210,6 +210,7 @@ async def run() -> None:
             repair_attempts = 0
             model_round = 1
             observations_allowed = True
+            supplement_seq = 0
             while True:
                 if investigations.is_cancelled(pool, identifier):
                     with pool.connection() as conn:
@@ -247,6 +248,13 @@ async def run() -> None:
                         code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_observation_arguments"
                         tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, call["id"], name, arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, model_round=model_round)
                     messages.extend([agent_message, {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}])
+                    supplements = investigations.pending_supplement_messages(pool, identifier)
+                    new_supplements = [item for item in supplements if item["seq"] > supplement_seq]
+                    if new_supplements:
+                        safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in new_supplements])
+                        messages.extend(safe_supplements)
+                        input_count += supplement_count
+                        supplement_seq = max(item["seq"] for item in new_supplements)
                     model_round += 1
                     continue
                 if name != "submit_report" or set(arguments) != {"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}:
