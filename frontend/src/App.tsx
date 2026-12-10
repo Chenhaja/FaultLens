@@ -23,6 +23,7 @@ interface InvestigationEvidence { id: string; source: string; target: string; ob
 interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
 interface PrometheusCapabilities { configured: boolean; tools: string[]; limits: { timeout_seconds: number; max_response_bytes: number; max_range_seconds: number; max_points: number } | null }
 interface LokiCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_entries: number; max_points: number } | null }
+interface TempoCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_traces: number } | null }
 interface Fragment { turn_id: string; attempt_id: string; sequence: number; text: string; phase: string; unavailable?: boolean }
 
 /** 保留 HTTP 状态，使明确拒收与结果不明不会混为一谈。 */
@@ -90,6 +91,7 @@ export default function App() {
   const [sessions, setSessions] = useState<ConversationSummary[]>([]);
   const [prometheus, setPrometheus] = useState<PrometheusCapabilities | null>(null);
   const [loki, setLoki] = useState<LokiCapabilities | null>(null);
+  const [tempo, setTempo] = useState<TempoCapabilities | null>(null);
   const [selected, setSelected] = useState<string | null>(initialSelection);
   const [investigationId, setInvestigationId] = useState<string | null>(initialInvestigation);
   const [investigation, setInvestigation] = useState<Investigation | null>(null);
@@ -127,6 +129,14 @@ export default function App() {
     request<LokiCapabilities>('/api/loki')
       .then(result => { if (!stopped) setLoki(result); })
       .catch(() => { if (!stopped) setLoki(null); });
+    return () => { stopped = true; };
+  }, [reload]);
+
+  useEffect(() => {
+    let stopped = false;
+    request<TempoCapabilities>('/api/tempo')
+      .then(result => { if (!stopped) setTempo(result); })
+      .catch(() => { if (!stopped) setTempo(null); });
     return () => { stopped = true; };
   }, [reload]);
 
@@ -460,6 +470,11 @@ export default function App() {
         <p>{loki === null ? 'Loki 能力信息暂不可用，请重新读取。' : loki.configured ? '已配置 Loki；实际查询结果决定连接是否可用。' : '未配置 Loki，调查将说明观测能力缺口。'}</p>
         {loki?.configured && <><ul>{loki.tools.map(tool => <li key={tool}>{tool}</li>)}</ul>
           {loki.bounds && <p>单次超时 {loki.bounds.timeout_seconds} 秒；响应上限 {loki.bounds.max_response_bytes} 字节；最多 {loki.bounds.max_entries} 条日志和 {loki.bounds.max_points} 个统计点。</p>}</>}
+      </details>
+      <details><summary>Tempo 连接与能力</summary>
+        <p>{tempo === null ? 'Tempo 能力信息暂不可用，请重新读取。' : tempo.configured ? '已配置 Tempo；实际查询结果决定连接是否可用。' : '未配置 Tempo，调查将说明观测能力缺口。'}</p>
+        {tempo?.configured && <><ul>{tempo.tools.map(tool => <li key={tool}>{tool}</li>)}</ul>
+          {tempo.bounds && <p>单次超时 {tempo.bounds.timeout_seconds} 秒；响应上限 {tempo.bounds.max_response_bytes} 字节；最多 {tempo.bounds.max_traces} 条调用链。</p>}</>}
       </details>
       <p className="sidebar-note">共享运维工作区<br />普通会话 · 首期切片</p>
     </aside>

@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import httpx
 
 from test_conversation_http import Harness
 from uuid import uuid4
@@ -163,3 +164,25 @@ def test_agent_tempo_trace_evidence_through_product_path(tmp_path: Any) -> None:
     finally:
         fixture.close()
         app.close()
+
+
+def test_tempo_search_reports_no_match_and_truncation() -> None:
+    start = datetime(2023, 11, 14, tzinfo=timezone.utc)
+    end = start + timedelta(minutes=1)
+    empty = TempoAdapter("http://tempo.test", transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"traces": []})))
+    assert empty.search("{ true }", start, end)["completeness"] == "no_match"
+
+    payload = {"traces": [{"traceID": f"{index:032x}"} for index in range(3)]}
+    bounded = TempoAdapter("http://tempo.test", max_traces=2, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)))
+    result = bounded.search("{ true }", start, end, limit=2)
+    assert len(result["data"]["traces"]) == 2
+    assert result["completeness"] == "truncated"
+
+
+def test_tempo_auth_and_unavailable_errors_are_explicit() -> None:
+    denied = TempoAdapter("http://tempo.test", transport=httpx.MockTransport(lambda request: httpx.Response(403)))
+    with pytest.raises(TempoFailure, match="tempo_unauthorized"):
+        denied.tags()
+    unavailable = TempoAdapter("http://tempo.test", transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    with pytest.raises(TempoFailure, match="tempo_unavailable"):
+        unavailable.tags()

@@ -62,6 +62,36 @@ test.describe('Loki connection capabilities', () => {
 });
 
 
+test.describe('Tempo connection capabilities', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.route('**/api/conversations', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ conversations: [] }) }));
+    await page.route('**/api/prometheus', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], limits: null }) }));
+    await page.route('**/api/loki', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], bounds: null }) }));
+  });
+
+  test('shows Tempo tools and bounds without credentials', async ({ page }) => {
+    await page.route('**/api/tempo', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+      configured: true, tools: ['tempo_discover', 'tempo_search', 'tempo_read_trace'],
+      bounds: { timeout_seconds: 10, max_response_bytes: 1000000, max_traces: 100 }, bearer_token: 'must-not-be-rendered',
+    }) }));
+    await page.goto('/');
+    const capability = page.getByText('Tempo 连接与能力').locator('..');
+    await expect(capability).toContainText('已配置 Tempo');
+    await expect(capability).toContainText('tempo_search');
+    await expect(capability).toContainText('100 条调用链');
+    await expect(page.locator('body')).not.toContainText('must-not-be-rendered');
+  });
+
+  test('shows missing and unavailable Tempo capability distinctly', async ({ page }) => {
+    await page.route('**/api/tempo', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], bounds: null }) }));
+    await page.goto('/');
+    await expect(page.getByText('Tempo 连接与能力').locator('..')).toContainText('未配置 Tempo');
+    await page.route('**/api/tempo', route => route.abort());
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await expect(page.getByText('Tempo 连接与能力').locator('..')).toContainText('能力信息暂不可用');
+  });
+});
+
 test('自然语言问题可交接调查并阅读正式报告后返回会话', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();
