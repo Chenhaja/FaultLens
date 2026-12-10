@@ -137,6 +137,8 @@ def test_cancel_during_investigation_model_call_blocks_new_observation(app: Harn
                 break
             time.sleep(0.05)
         assert detail["status"] == "cancelled", detail
+        assert len(app.calls) == 2
+        assert app.reply_overflow is False
         assert fixture.calls == []
     finally:
         release_model.set()
