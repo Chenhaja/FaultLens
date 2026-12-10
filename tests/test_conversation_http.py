@@ -19,7 +19,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 import pytest
-from faultlens.investigations import CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, validate_report
+from faultlens.investigations import ASK_USER_TOOL, CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, validate_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("FAULTLENS_TEST_DSN", "host=localhost dbname=faultlens_test user=postgres")
@@ -1115,7 +1115,7 @@ def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> N
     assert len(history["messages"]) == 1
     assert len(app.calls) == 2
     assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
-    assert app.calls[1]["body"]["tools"] == [SUBMIT_REPORT_TOOL]
+    assert app.calls[1]["body"]["tools"] == [ASK_USER_TOOL, SUBMIT_REPORT_TOOL]
 
 
 
