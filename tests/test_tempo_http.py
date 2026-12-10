@@ -179,6 +179,39 @@ def test_tempo_search_reports_no_match_and_truncation() -> None:
     assert result["completeness"] == "truncated"
 
 
+def test_tempo_timeout_and_authentication_are_explicit() -> None:
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("fixture timeout", request=request)
+
+    timed_out = TempoAdapter("http://tempo.test", transport=httpx.MockTransport(timeout))
+    with pytest.raises(TempoFailure, match="tempo_timeout"):
+        timed_out.tags()
+
+    observed: list[httpx.Request] = []
+
+    def authorized(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        return httpx.Response(200, json={"tagNames": []})
+
+    adapter = TempoAdapter("http://tempo.test", username="fixture-user", password="fixture-password",
+                           bearer_token=None, transport=httpx.MockTransport(authorized))
+    assert adapter.tags()["status"] == "success"
+    assert observed[0].headers["Authorization"] == "Basic Zml4dHVyZS11c2VyOmZpeHR1cmUtcGFzc3dvcmQ="
+
+
+def test_tempo_partial_http_response_is_not_reported_complete() -> None:
+    adapter = TempoAdapter(
+        "http://tempo.test",
+        transport=httpx.MockTransport(lambda request: httpx.Response(206, json={"traces": []})),
+    )
+    result = adapter.search(
+        "{ true }", datetime(2023, 11, 14, tzinfo=timezone.utc),
+        datetime(2023, 11, 14, 0, 1, tzinfo=timezone.utc),
+    )
+    assert result["completeness"] == "partial"
+    assert result["warnings"] == ["tempo_partial_response"]
+
+
 def test_tempo_auth_and_unavailable_errors_are_explicit() -> None:
     denied = TempoAdapter("http://tempo.test", transport=httpx.MockTransport(lambda request: httpx.Response(403)))
     with pytest.raises(TempoFailure, match="tempo_unauthorized"):

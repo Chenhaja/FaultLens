@@ -64,6 +64,7 @@ class TempoAdapter:
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds, transport=self.transport) as client:
                 with client.stream("GET", self.base_url + endpoint, params=params, headers=self.headers, auth=self.auth) as response:
+                    partial_response = response.status_code == 206
                     if response.status_code in {401, 403}:
                         raise TempoFailure("tempo_unauthorized")
                     response.raise_for_status()
@@ -94,7 +95,8 @@ class TempoAdapter:
         if not isinstance(payload, dict):
             raise TempoFailure("invalid_response")
         result = {"status": "success", "data": payload, "source": self.base_url,
-                  "warnings": [], "completeness": "complete",
+                  "warnings": ["tempo_partial_response"] if partial_response else [],
+                  "completeness": "partial" if partial_response else "complete",
                   "duration_ms": round((time.monotonic() - started) * 1000, 3)}
         return result
 
@@ -133,7 +135,7 @@ class TempoAdapter:
         if len(traces) > limit:
             result["data"]["traces"] = traces[:limit]
             result["completeness"] = "truncated"
-        elif not traces:
+        elif not traces and result["completeness"] == "complete":
             result["completeness"] = "no_match"
         return result
 
