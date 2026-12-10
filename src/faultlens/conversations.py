@@ -75,6 +75,14 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "cursor": cursor(scope)}
 
 
+def eligible_reference_ids(conn: Any, reference_ids: list[UUID]) -> set[UUID]:
+    """Return requested references that satisfy the selector's report/status policy."""
+    if not reference_ids:
+        return set()
+    rows = conn.execute("SELECT i.id FROM investigations i JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id = ANY(%s) AND i.status IN ('completed_conclusive','completed_inconclusive')", (reference_ids,)).fetchall()
+    return {row["id"] for row in rows}
+
+
 def eligible_references(pool: ConnectionPool[Any]) -> dict[str, Any]:
     """列出仅有已交付报告的可引用调查。"""
     with pool.connection() as conn:

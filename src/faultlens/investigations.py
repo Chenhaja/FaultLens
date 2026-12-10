@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
+from faultlens import conversations
 from faultlens.config import Settings
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
 from faultlens.loki import LokiAdapter, LokiFailure
@@ -714,6 +715,7 @@ def create_independent(
     request_id: UUID,
     fingerprint: str,
     question: str,
+    reference_ids: list[UUID] | None = None,
 ) -> dict[str, Any]:
     """原子创建并入队一项不伪造会话消息的独立调查。
 
@@ -742,12 +744,21 @@ def create_independent(
                 if previous["request_fingerprint"] != fingerprint:
                     raise HTTPException(409, "调查提交身份已用于不同问题")
                 return {"id": previous["id"], "status": previous["status"]}
+            refs = list(dict.fromkeys(reference_ids or []))
+            eligible = conversations.eligible_reference_ids(conn, refs)
+            if eligible != set(refs):
+                raise HTTPException(422, "仅可引用已有正式报告的已完成调查")
             investigation_id = uuid4()
             job_id = task.configure(connection=conn).defer(investigation_id=str(investigation_id))
             conn.execute(
                 "INSERT INTO investigations(id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,'queued',%s)",
                 (investigation_id, request_id, fingerprint, job_id, Jsonb([{"role": "user", "content": question}])),
             )
+            for referenced_id in refs:
+                conn.execute(
+                    "INSERT INTO investigation_reference_lineage(investigation_id,referenced_investigation_id,source_message_id) VALUES (%s,%s,NULL)",
+                    (investigation_id, referenced_id),
+                )
             return {"id": investigation_id, "status": "queued"}
 def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
     """接受调查取消；Worker 在下一模型或工具边界停止推进。"""

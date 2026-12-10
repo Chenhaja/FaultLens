@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterator
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
@@ -1251,6 +1251,8 @@ def test_reference_selector_excludes_incomplete_investigation(app: Harness) -> N
     candidates = app.client.get("/api/investigations/references")
     assert candidates.status_code == 200
     assert candidates.json()["investigations"] == []
+    rejected = app.client.post("/api/investigations", json={"question": "关联未完成调查", "submission_id": str(uuid4()), "reference_ids": [response.json()["id"]]})
+    assert rejected.status_code == 422
 
 
 def test_independent_investigation_is_idempotent_without_fake_chat_message(app: Harness) -> None:
@@ -1302,6 +1304,24 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
     candidates = app.client.get("/api/investigations/references").json()["investigations"]
     assert {row["id"] for row in candidates} == {first.json()["id"], identifier}
     original_report = app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"]
+    original_status = app.client.get(f"/api/investigations/{first.json()['id']}").json()["status"]
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+        "id": "independent-followup-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)},
+    }]}}]}]
+    independent = app.client.post("/api/investigations", json={"question": "基于历史报告继续调查", "submission_id": str(uuid4()), "reference_ids": [first.json()["id"]]})
+    assert independent.status_code == 202, independent.text
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        independent_detail = app.client.get(f"/api/investigations/{independent.json()['id']}").json()
+        if independent_detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert independent_detail["status"] == "completed_inconclusive", json.dumps(independent_detail)
+    with psycopg.connect(DSN + f" options='-c search_path={app.schema}'") as conn:
+        lineage = conn.execute("SELECT referenced_investigation_id,source_message_id FROM investigation_reference_lineage WHERE investigation_id=%s", (independent.json()["id"],)).fetchall()
+    assert lineage == [(UUID(first.json()["id"]), None)]
+    assert app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"] == original_report
+    assert app.client.get(f"/api/investigations/{first.json()['id']}").json()["status"] == original_status
     invalid_reference = app.send(app.create(), "引用未完成调查", reference_ids=[str(uuid4())])
     assert invalid_reference.status_code == 422
     with psycopg.connect(DSN + f" options='-c search_path={app.schema}'") as conn:
@@ -1318,7 +1338,7 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
     assert first.json()["id"] in reference_prompt and identifier in reference_prompt
     assert "不能声称读取底层证据" in reference_prompt
     assert app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"] == original_report
-    assert len(app.calls) == 4
+    assert len(app.calls) == 5
     assert not app.reply_overflow
 
 

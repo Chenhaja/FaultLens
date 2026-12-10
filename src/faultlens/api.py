@@ -54,6 +54,7 @@ class InvestigationInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     question: str
     submission_id: UUID = Field(strict=False)
+    reference_ids: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=20)
 
 
 class InvestigationAnswerInput(BaseModel):
@@ -271,8 +272,9 @@ def create_app() -> FastAPI:
             raise HTTPException(422, "调查问题无法按部署规则安全处理") from None
         if len(encoded) > settings.max_input:
             raise HTTPException(413, "调查问题超过限额")
+        fingerprint = hashlib.sha256((body.question + "\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")).hexdigest()
         return investigations.create_independent(request.app.state.pool, investigation_task, body.submission_id,
-            hashlib.sha256(body.question.encode("utf-8")).hexdigest(), safe_question)
+            fingerprint, safe_question, body.reference_ids)
 
     @app.get("/api/investigations/references")
     def reference_candidates(request: Request) -> dict[str, object]:
