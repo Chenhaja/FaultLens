@@ -223,6 +223,7 @@ def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: 
         assert all(message.get("content") != "请注意 14:00 开始出现超时" for message in first_investigation_request["messages"])
         supplement = app.send(conversation, "请注意 14:00 开始出现超时")
         assert supplement.status_code == 202, supplement.text
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
         release_request.set()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -233,6 +234,8 @@ def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: 
         assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
         second_investigation_request = app.calls[2]["body"]
         assert any(message.get("content") == "请注意 14:00 开始出现超时" for message in second_investigation_request["messages"])
+        pending_history = app.history(conversation)
+        assert pending_history["supplements"][0]["status"] == "included"
         assert all(message.get("content") != "请注意 14:00 开始出现超时" for message in first_investigation_request["messages"])
         assert app.env["FAULTLENS_TEST_TOKENIZER_PATH"] == tokenizer
     finally:

@@ -56,9 +56,12 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         scope = scope_snapshot(conn, conversation_id)
         messages = conn.execute("SELECT id,role,content,seq,investigation_id FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
         turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
-        supplements = conn.execute("SELECT submission_id,user_message_id,investigation_id,fingerprint FROM investigation_supplements WHERE conversation_id=%s ORDER BY created_at,submission_id", (conversation_id,)).fetchall()
+        supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,i.status AS investigation_status FROM investigation_supplements s JOIN investigations i ON i.id=s.investigation_id WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
         for supplement in supplements:
-            supplement["status"] = "pending_supplement"
+            # This product slice accepts a supplement only with a durable report;
+            # no intermediate assistant/tool response is currently persisted.
+            supplement["status"] = "included" if supplement["investigation_status"] in {"completed_conclusive", "completed_inconclusive"} else "pending_supplement"
+            del supplement["investigation_status"]
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         for turn in turns:
