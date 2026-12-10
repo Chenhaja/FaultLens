@@ -7,6 +7,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
+import pytest
+
 from test_conversation_http import Harness
 
 
@@ -53,7 +55,8 @@ class LokiFixture:
         self.thread.join(timeout=2)
 
 
-def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any) -> None:
+@pytest.mark.parametrize("mixed_content", [False, True])
+def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any, mixed_content: bool) -> None:
     app = Harness(tmp_path)
     fixture = LokiFixture()
     try:
@@ -77,6 +80,8 @@ def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any
             {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "stats", "type": "function", "function": {"name": "loki_query_stats", "arguments": json.dumps({"query": "{app=\\\"api\\\"}", "start": "2023-11-14T22:12:00+00:00", "end": "2023-11-14T22:13:00+00:00"})}}]}}]},
             report_reply,
         ]
+        explanation = "先查询有界日志；这不是正式报告。" if mixed_content else None
+        app.replies[0]["choices"][0]["message"]["content"] = explanation
         app.start(worker=True)
         capabilities = app.client.get("/api/loki")
         assert capabilities.status_code == 200
@@ -94,6 +99,14 @@ def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any
             time.sleep(0.05)
         assert detail["status"] == "completed_inconclusive", json.dumps(detail, ensure_ascii=False) + "\\n" + app.log_text()
         assert len(fixture.calls) == 2
+        assert len(app.calls) == 3
+        assert not app.reply_overflow
+        replayed = next(message for message in app.calls[1]["body"]["messages"] if message.get("tool_calls"))
+        assert replayed["content"] == explanation
+        assert replayed["tool_calls"][0]["id"] == "logs"
+        assert replayed["tool_calls"][0]["function"]["name"] == "loki_query_logs"
+        assert detail["report"]["conclusion"] == "日志快照支持超时现象"
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["report"] == detail["report"]
         evidence = app.client.get(f"/api/investigations/{investigation_id}/evidence").json()["evidence"]
         assert len(evidence) == 2
         assert set(detail["report"]["evidence"]) == {item["id"] for item in evidence}
@@ -102,3 +115,4 @@ def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any
         assert len(fixture.calls) == 2
     finally:
         fixture.close()
+        app.close()

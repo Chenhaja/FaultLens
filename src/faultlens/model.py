@@ -31,7 +31,7 @@ class ModelFailure(Exception):
 
 
 def validate_response(result: Any) -> dict[str, Any]:
-    """拒绝不完整、非正式或含工具请求的模型产物。
+    """验证完整助手正文或结构化工具请求，保留工具调用附带的说明文本。
 
     Args:
         result: 外部服务 JSON 响应。
@@ -59,7 +59,7 @@ def validate_response(result: Any) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip() or calls:
             raise ModelFailure("invalid_model_response")
     elif choice.get("finish_reason") == "tool_calls":
-        if content not in (None, "") or not isinstance(calls, list) or not calls:
+        if (content is not None and not isinstance(content, str)) or not isinstance(calls, list) or not calls:
             raise ModelFailure("invalid_model_response")
         identifiers: set[str] = set()
         for call in calls:

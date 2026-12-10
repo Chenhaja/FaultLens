@@ -259,6 +259,86 @@ def test_historical_tool_call_does_not_reenable_tool_schema() -> None:
     assert request["tools"] == [SUBMIT_REPORT_TOOL]
 
 
+@pytest.mark.parametrize("variant", [
+    "mixed", "null", "empty", "nonstring", "role", "missing_id", "duplicate_id",
+    "bad_json", "array_json", "missing_calls", "refusal", "length", "stop_tools", "truncated", "nul",
+])
+def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.MonkeyPatch, variant: str) -> None:
+    """完整 HTTP/SSE 工具响应保留说明文本和分段调用，不将文本当作报告。"""
+    import json
+
+    request = tool_request()
+    settings = Settings(dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
+        thinking="enabled", allow_egress=True, origin="http://localhost", model_timeout=10,
+        max_input=16384, max_context=65536, max_response=65536, max_input_tokens=4096,
+        max_output_tokens=128, model_context_tokens=8192, token_reserve=32, token_counter=load_tokenizer(DATA),
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=())
+    expected_message = {"role": "assistant", "content": "I will check logs.", "reasoning_content": "Need status.",
+        "tool_calls": [{"id": "logs-1", "type": "function", "function": {"name": "lookup", "arguments": '{"service":"api"}'}}]}
+    chunks = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "I will ", "reasoning_content": "Need status."}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"content": "check logs.", "tool_calls": [{"index": 0, "id": "logs-1", "type": "function", "function": {"name": "look", "arguments": '{"service":'}}]}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"name": "up", "arguments": '"api"}'}}]}, "finish_reason": "tool_calls"}]},
+    ]
+    from faultlens.model import validate_response
+    from test_conversation_http import stream_reply
+
+    response = {"choices": [{"finish_reason": "tool_calls", "message": expected_message}]}
+    call = expected_message["tool_calls"][0]
+    if variant in {"null", "empty", "nonstring", "nul"}:
+        expected_message["content"] = {"null": None, "empty": "", "nonstring": ["text"], "nul": "bad\x00text"}[variant]
+    elif variant == "role":
+        expected_message["role"] = "user"
+    elif variant == "missing_id":
+        del call["id"]
+    elif variant == "duplicate_id":
+        expected_message["tool_calls"].append(deepcopy(call))
+    elif variant in {"bad_json", "array_json"}:
+        call["function"]["arguments"] = "{" if variant == "bad_json" else "[]"
+    elif variant == "missing_calls":
+        del expected_message["tool_calls"]
+    elif variant == "refusal":
+        expected_message["refusal"] = "refused"
+    elif variant in {"length", "stop_tools"}:
+        response["choices"][0]["finish_reason"] = "length" if variant == "length" else "stop"
+    valid = variant in {"mixed", "null", "empty"}
+    # Validate the complete nonstream object too; complete() intentionally accepts only SSE HTTP.
+    if valid or variant == "truncated":
+        assert validate_response(deepcopy(response)) == response
+    else:
+        with pytest.raises(ModelFailure, match="invalid_model_response"):
+            validate_response(deepcopy(response))
+    wire = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+    if variant != "mixed":
+        # Unlike the shared product fixture, retain invalid content types on the wire.
+        delta = deepcopy(expected_message)
+        if "tool_calls" in delta:
+            delta["tool_calls"] = [{"index": index, **item} for index, item in enumerate(delta["tool_calls"])]
+        chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": response["choices"][0]["finish_reason"]}]}
+        wire = ("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode()
+    if variant == "truncated":
+        wire = stream_reply(response).removesuffix(b"data: [DONE]\n\n")
+    received = []
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        received.append(json.loads(http_request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(wire))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs))
+    if valid:
+        result = asyncio.run(complete(settings, request["messages"], tools=request["tools"]))
+        # SSE null content is represented by an absent field; no text is discarded.
+        if variant == "null":
+            del expected_message["content"]
+        assert result["choices"] == [{"finish_reason": "tool_calls", "message": expected_message}]
+    else:
+        with pytest.raises(ModelFailure, match="invalid_model_response"):
+            asyncio.run(complete(settings, request["messages"], tools=request["tools"]))
+    assert received == [request]
+
+
 def test_stream_parser_preserves_agent_tool_call() -> None:
     """SSE 工具调用增量需拼装为完整、可验证的助手调用。"""
     import json
