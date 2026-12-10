@@ -14,7 +14,7 @@ GitHub 负责远端 issue 状态和依赖；checkpoint 负责本地 checkout/bra
 1. 从仓库根目录开始，读取根 `CLAUDE.md` 和本 tracker。
 2. 读取唯一 checkpoint，检查当前 `git rev-parse --show-toplevel`、`git branch --show-current`、`git rev-parse HEAD` 和 `git status --short`。checkpoint 中绝对路径只是 locator，必须核对实际 checkout；agent worktree 不是 integration 分支。
 3. 用 `gh issue view 18 --repo Chenhaja/FaultLens ...` 及当前 open/ready 前沿票据显式只读核验标题、状态、正文 blockers 和 dependency API；GitHub 请求失败时停止并报告，不能把 checkpoint 中旧状态当现状。
-4. 如果 issue 与 checkpoint 冲突、HEAD/branch/root 不匹配或有无法说明的本地改动，先在 checkpoint 记核验差异并暂停，不猜测当前票据、不启动 implementer。
+4. 如果 canonical issue 状态与唯一 checkpoint 冲突，或 GitHub 不可读，先更新 checkpoint 记录差异并暂停。实现票必须在各自 assigned worktree 执行；ticket worktree 的 root/branch 与 canonical 本来不同，不算身份冲突，但必须核验其 base HEAD 对齐或基于 canonical 当前 tip，并以 canonical 绝对路径中的 tracker/checkpoint 为进度真源；禁止使用 ticket clone 内过时 checkpoint 推断进度。没有核实 base 身份时不实施。
 5. 只有核验后，才从 checkpoint 的“下一步”继续。完成真实命令后更新 checkpoint 中的命令、解释器、工作树、依赖类型、结果与失败；不得把替身测试说成供应商兼容测试。
 
 ## 外部同步规则
