@@ -1317,6 +1317,13 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
             break
         threading.Event().wait(0.05)
     assert independent_detail["status"] == "completed_inconclusive", json.dumps(independent_detail)
+    independent_request = app.calls[-1]["body"]
+    independent_prompt = json.dumps(independent_request["messages"], ensure_ascii=False)
+    assert first.json()["id"] in independent_prompt
+    assert report["conclusion"] in independent_prompt
+    assert "历史报告" in independent_prompt and "本次没有读取其底层证据" in independent_prompt
+    assert len(app.calls) == 4
+    assert not app.reply_overflow
     with psycopg.connect(DSN + f" options='-c search_path={app.schema}'") as conn:
         lineage = conn.execute("SELECT referenced_investigation_id,source_message_id FROM investigation_reference_lineage WHERE investigation_id=%s", (independent.json()["id"],)).fetchall()
     assert lineage == [(UUID(first.json()["id"]), None)]
