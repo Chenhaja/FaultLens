@@ -3,7 +3,7 @@
 - GitHub repository：`Chenhaja/FaultLens`；本地没有配置 Git remote，`gh` 命令始终传 `--repo Chenhaja/FaultLens`。
 - 父规格：#18；#24 Prometheus、#25 Loki 已 CLOSED。当前按 GitHub blocker 正文核实可并行票为 #26 Tempo、#27 补充/等待、#28 取消竞态、#29 崩溃恢复、#31 上下文续接、#32 历史引用。其他依赖链仍按各 issue Blocked by 栏计算。
 - Integration branch：`integration/first-release`。
-- 最近已核对 canonical HEAD：`62200f4e838c7168f54f49e2501211c248e62d03`；继续实施前仍以 `git rev-parse HEAD` 实值为准。用户未提交的 research/deploy/prototype 文件必须原样保留，不纳入 ticket commits。
+- 最近已核对 canonical HEAD：`7eb50a668dbfed799167fc9031ee473e7a14e0f7`；每次继续前重新检查实际 `git rev-parse HEAD`。用户未提交的 research/deploy/prototype 文件必须原样保留。
 - 预期 canonical checkout：`D:/Repo/FaultLens`。通过 `git rev-parse --show-toplevel` 核对；不要把任意 `.claude/worktrees/agent-*` 当作 canonical。
 - #19–#23 基线已由用户授权提交；其余 research、deploy、prototype 及工作辅助文件仍保持未提交/未跟踪，不纳入 #24 ticket worktree。不得 reset、clean、批量覆盖或删除。
 ## 当前进度
