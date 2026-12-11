@@ -14,7 +14,61 @@ test('用户可直接创建独立调查并刷新读取报告而不创建会话',
   await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因');
   await expect(page.locator('article.user')).toHaveCount(0);
 });
+test('报告展示恢复判据来源、范围和三态验证结论', async ({ page }) => {
+  const id = 'investigation-recovery-judgment';
+  const report = { coverage: '外部健康检查', certainty: 'inconclusive', conclusion: '尚不能确认恢复', evidence: ['evidence-healthcheck'], alternatives: [], gaps: ['缺少持续时间观测'], recommendations: [], risks: ['单次成功不代表持续恢复'], recovery_status: '证据不足', recovery_judgment: { criterion_source: '用户提供的SLO', scope: 'checkout服务的成功率', status: 'insufficient', evidence: ['evidence-healthcheck'] } };
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ status: 200, json: { id, status: 'completed_inconclusive', report_id: 'report-recovery', report, tool_calls: [], evidence: [] } }));
+  await page.goto(`/?investigation=${id}`);
+  const view = page.getByLabel('恢复判据与验证');
+  await expect(view).toContainText('用户提供的SLO');
+  await expect(view).toContainText('checkout服务的成功率');
+  await expect(view).toContainText('证据不足');
+  await expect(view).toContainText('evidence-healthcheck');
+});
 
+
+test('会话可多选历史报告，只读展示归属并明确未读取底层证据', async ({ page }) => {
+  const conversationId = 'conversation-history-reference';
+  const firstId = 'investigation-first';
+  const secondId = 'investigation-second';
+  const firstReport = { coverage: '指标快照', certainty: 'conclusive', conclusion: '第一份历史结论', evidence: ['evidence-first'], alternatives: ['其他解释'], gaps: ['时间范围有限'], recommendations: ['继续观察'], risks: ['不能代表当前状态'], recovery_status: '未验证' };
+  const secondReport = { ...firstReport, conclusion: '第二份历史结论', evidence: ['evidence-second'] };
+  let submitted: Record<string, unknown> | undefined;
+  const history = { id: conversationId, messages: [] as unknown[], turns: [], supplements: [], cursor: `v1.conversation.${conversationId}.1.1` };
+  await page.route('**/api/investigations/references', route => route.fulfill({ status: 200, json: { investigations: [
+    { id: firstId, status: 'completed_conclusive', report_id: 'report-first', report: firstReport },
+    { id: secondId, status: 'completed_inconclusive', report_id: 'report-second', report: secondReport },
+  ] } }));
+  await page.route('**/api/conversations', route => route.fulfill({ status: 200, json: { conversations: [{ id: conversationId, created_at: '2026-12-11T00:00:00Z' }] } }));
+  await page.route(`**/api/conversations/${conversationId}`, route => route.fulfill({ status: 200, json: history }));
+  await page.route(`**/api/conversations/${conversationId}/messages`, async route => {
+    submitted = route.request().postDataJSON();
+    history.messages = [{ id: 'message-reference', role: 'user', content: '请解释这两份历史结果', seq: 1, references: [
+      { investigation_id: firstId, status: 'completed_conclusive', report_id: 'report-first', report: firstReport },
+      { investigation_id: secondId, status: 'completed_inconclusive', report_id: 'report-second', report: secondReport },
+    ] }];
+    history.cursor = `v1.conversation.${conversationId}.1.2`;
+    await route.fulfill({ status: 202, json: { id: 'turn-reference', status: 'queued', user_message_id: 'message-reference' } });
+  });
+  await page.goto(`/?conversation=${conversationId}`);
+  const selector = page.getByLabel('引用已完成调查报告（可多选，不会重跑或读取底层材料）');
+  await expect(selector.locator('option')).toHaveCount(2);
+  await selector.selectOption([firstId, secondId]);
+  await page.getByRole('textbox', { name: '消息' }).fill('请解释这两份历史结果');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect.poll(() => submitted).toMatchObject({ reference_ids: [firstId, secondId] });
+  await page.getByRole('button', { name: '重新读取' }).click();
+  const references = page.getByLabel('引用的历史调查报告');
+  await expect(references).toContainText('未读取底层证据');
+  const reports = references.locator('summary');
+  await expect(reports).toHaveCount(2);
+  await reports.nth(0).click();
+  await reports.nth(1).click();
+  await expect(references).toContainText('report-f');
+  await expect(references).toContainText('report-s');
+  await expect(references).toContainText('第一份历史结论');
+  await expect(references).toContainText('第二份历史结论');
+});
 
 test('Prometheus证据报告提供可点击历史快照', async ({ page }) => {
   await page.goto('/');

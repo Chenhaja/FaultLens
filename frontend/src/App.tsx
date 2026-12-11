@@ -17,7 +17,7 @@ interface Turn {
   investigation_id: string | null;
 }
 interface Conversation { id: string; messages: Message[]; turns: Turn[]; cursor: string }
-interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string }
+interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string; recovery_judgment?: { criterion_source: string; scope: string; status: 'met' | 'not_met' | 'insufficient'; evidence: string[] } }
 interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
 interface InvestigationEvidence { id: string; source: string; target: string; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string; warnings: string[]; sensitive_processed: boolean }
 interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
@@ -523,6 +523,7 @@ export default function App() {
             <h3>建议</h3><ul>{investigation.report.recommendations.map((item, index) => <li key={index}>{item}</li>)}</ul>
             <h3>风险</h3><ul>{investigation.report.risks.map((item, index) => <li key={index}>{item}</li>)}</ul>
             <p>恢复状态：{investigation.report.recovery_status}</p>
+            {investigation.report.recovery_judgment && <section aria-label="恢复判据与验证"><h3>恢复验证</h3><p>判据来源：{investigation.report.recovery_judgment.criterion_source}</p><p>适用范围：{investigation.report.recovery_judgment.scope}</p><p>判定：{{ met: '满足', not_met: '未满足', insufficient: '证据不足' }[investigation.report.recovery_judgment.status]}</p><p>验证证据引用：{investigation.report.recovery_judgment.evidence.join('、') || '未取得足够证据'}</p></section>}
           </>}
         </article>}
         {selected && !loading && conversation?.messages.length === 0 && <section className="welcome"><h2>有什么可以帮助你？</h2><p>会话内容会发送至部署者批准的模型。请勿输入凭证或未经批准的敏感信息。</p></section>}
@@ -530,7 +531,7 @@ export default function App() {
         {conversation?.messages.map(message => <article className={`message ${message.role}`} key={message.id}>
           <span className="speaker">{message.role === 'user' ? '你' : 'FaultLens'}</span>
           <div className="message-content" data-testid={message.role === 'assistant' ? 'assistant-message' : undefined}>{message.content}</div>
-          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><button type="button" onClick={() => openInvestigation(reference.investigation_id)}>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</button></li>)}</ul></section>}
+          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><details><summary>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</summary><h3>{reference.report.conclusion}</h3><p>范围：{reference.report.coverage}</p><p>确定程度：{reference.report.certainty}</p><p>依据引用：{reference.report.evidence.join('、') || '无'}</p><p>其他解释：{reference.report.alternatives.join('；')}</p><p>信息缺口：{reference.report.gaps.join('；')}</p><p>建议：{reference.report.recommendations.join('；')}</p><p>风险：{reference.report.risks.join('；')}</p><p>恢复状态：{reference.report.recovery_status}</p>{reference.report.recovery_judgment && <p>恢复验证：{reference.report.recovery_judgment.status === 'met' ? '满足' : reference.report.recovery_judgment.status === 'not_met' ? '未满足' : '证据不足'} · 判据来源：{reference.report.recovery_judgment.criterion_source} · 范围：{reference.report.recovery_judgment.scope}</p>}</details></li>)}</ul></section>}
           {conversation.turns.filter(turn => turn.user_message_id === message.id).map(turn => <div key={turn.id}>
             <small>处理尝试 {turn.attempt_number}</small>
             {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}
