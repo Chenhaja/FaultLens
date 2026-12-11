@@ -68,7 +68,7 @@ def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int
             waiting_question = {"id": question_id, "question": question, "missing_information_significance": significance, "tool_call_id": call_id}
             context = list(row["model_context"])
             context.append(assistant_message)
-            conn.execute("UPDATE investigations SET model_context=%s,waiting_question=%s,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id))
+            conn.execute("UPDATE investigations SET model_context=%s,waiting_question=%s,pending_tool_call=NULL,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id))
     return question_id
 
 
@@ -805,11 +805,47 @@ def is_cancelled(pool: ConnectionPool[Any], investigation_id: UUID) -> bool:
         return row is None or row["status"] in {"cancelling", "cancelled"}
 
 
-def claim(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int) -> dict[str, Any] | None:
-    """使用原生 job 身份领取唯一排队调查。"""
+def claim(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, worker_run_id: UUID) -> dict[str, Any] | None:
+    """领取当前业务状态、队列唤醒身份及执行者身份均匹配的调查。"""
     with pool.connection() as conn:
-        row = conn.execute("UPDATE investigations SET status='running' WHERE id=%s AND job_id=%s AND status='queued' RETURNING id,conversation_id,source_message_id,model_context,draft", (investigation_id, job_id)).fetchone()
+        row = conn.execute(
+            "UPDATE investigations SET status='running',worker_run_id=%s "
+            "WHERE id=%s AND job_id=%s AND status IN ('queued','recovering') "
+            "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL AND reconciled_at IS NULL) "
+            "RETURNING id,conversation_id,source_message_id,model_context,draft,pending_tool_call,model_round",
+            (worker_run_id, investigation_id, job_id, worker_run_id),
+        ).fetchone()
         return dict(row) if row is not None else None
+
+
+def save_pending_tool_call(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, call: dict[str, Any], model_round: int) -> None:
+    """Commit the exact complete model tool response before any external action."""
+    if model_round < 1 or not isinstance(call.get("tool_calls"), list) or len(call["tool_calls"]) != 1:
+        raise ValueError("调查工具调用无法可靠检查点化")
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                "UPDATE investigations SET pending_tool_call=%s,model_round=%s "
+                "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL "
+                "RETURNING id",
+                (Jsonb(call), model_round, investigation_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("调查工具检查点身份已失效")
+
+
+def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], call_id: str) -> None:
+    """Commit the tool result context only after its business record is durable."""
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,model_round=model_round+1 "
+                "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call->'tool_calls'->0->>'id'=%s "
+                "RETURNING id",
+                (Jsonb(messages), investigation_id, job_id, call_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("调查工具结果检查点身份不匹配")
 
 
 def save_draft(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, draft: Any) -> None:

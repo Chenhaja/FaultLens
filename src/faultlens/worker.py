@@ -213,7 +213,7 @@ async def run() -> None:
         """领取独立调查并提交 Agent 实际生成的正式报告。"""
         identifier = UUID(investigation_id)
         context = {"investigation_id": investigation_id, "job_id": job_id}
-        claimed = investigations.claim(pool, identifier, job_id)
+        claimed = investigations.claim(pool, identifier, job_id, worker_run_id)
         if claimed is None:
             return
         started = time.monotonic()
@@ -228,7 +228,8 @@ async def run() -> None:
                 if source is not None:
                     source["id"] = anchor_message_id
             repair_attempts = 0
-            model_round = 1
+            model_round = claimed["model_round"]
+            pending_tool_call = claimed["pending_tool_call"]
             observations_allowed = True
             supplement_seq = 0
 
@@ -271,9 +272,13 @@ async def run() -> None:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
                     return
                 await fit_context()
-                response = await complete(settings, [{key: value for key, value in item.items() if key != "id"} for item in messages], tools=toolset)
-                response, output_count = policy.process(response)
-                response = validate_response(response)
+                if pending_tool_call is None:
+                    response = await complete(settings, [{key: value for key, value in item.items() if key != "id"} for item in messages], tools=toolset)
+                    response, output_count = policy.process(response)
+                    response = validate_response(response)
+                else:
+                    response = {"choices": [{"finish_reason": "tool_calls", "message": pending_tool_call}]}
+                    output_count = 0
                 if investigations.is_cancelled(pool, identifier):
                     with pool.connection() as conn:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
@@ -283,14 +288,17 @@ async def run() -> None:
                 calls = response["choices"][0]["message"]["tool_calls"]
                 if len(calls) != 1:
                     raise ModelFailure("unsupported_investigation_tool")
+                agent_message = response["choices"][0]["message"]
+                agent_message.setdefault("content", None)
+                if pending_tool_call is None:
+                    investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round)
+                pending_tool_call = agent_message
                 call = calls[0]
                 name = call["function"]["name"]
                 try:
                     arguments = json.loads(call["function"]["arguments"])
                 except ValueError as exc:
                     raise ModelFailure("invalid_investigation_tool_arguments") from exc
-                agent_message = response["choices"][0]["message"]
-                agent_message.setdefault("content", None)
                 if name == "ask_user":
                     if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
                         raise ModelFailure("invalid_ask_user_arguments")
@@ -316,6 +324,8 @@ async def run() -> None:
                         messages.extend(safe_supplements)
                         input_count += supplement_count
                         supplement_seq = max(item["seq"] for item in new_supplements)
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"])
+                    pending_tool_call = None
                     model_round += 1
                     continue
                 if name != "submit_report" or set(arguments) not in {frozenset({"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}), frozenset({"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status", "recovery_judgment"})}:
@@ -334,6 +344,8 @@ async def run() -> None:
                         agent_message,
                         {"role": "tool", "tool_call_id": call["id"], "content": "报告结构或引用校验失败。请只修正报告字段和已有 evidence_id；不允许新增观测或材料。"},
                     ])
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"])
+                    pending_tool_call = None
                     model_round += 1
                     continue
                 report_id = investigations.complete(pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier))

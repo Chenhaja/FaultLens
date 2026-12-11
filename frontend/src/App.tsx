@@ -171,7 +171,7 @@ export default function App() {
         if (stopped) return;
         if (result.id !== id) throw new SubscriptionError('调查详情身份不匹配。');
         setInvestigation(result);
-        if (result.status === 'queued' || result.status === 'running') timer = setTimeout(() => void readInvestigation(), 500);
+        if (result.status === 'queued' || result.status === 'running' || result.status === 'recovering') timer = setTimeout(() => void readInvestigation(), 500);
       } catch (cause) {
         if (!stopped) setError(cause instanceof Error ? cause.message : '调查详情读取失败。');
       }
@@ -493,7 +493,7 @@ export default function App() {
     <main>
       <header><div><span className="eyebrow">{investigationId ? 'INVESTIGATION' : 'CONVERSATION'}</span><h1>{investigationId ? '调查详情' : directInvestigation ? '新建独立调查' : selected ? '普通会话' : '开始一次交流'}</h1></div>
         {investigationId && investigation?.conversation_id && <button className="subtle" onClick={() => select(investigation.conversation_id!)}>返回发起会话</button>}
-        {investigationId && investigation && ['queued', 'running'].includes(investigation.status) && <button className="subtle" disabled={busy} onClick={() => void cancelInvestigation()}>取消调查</button>}
+        {investigationId && investigation && ['queued', 'running', 'recovering'].includes(investigation.status) && <button className="subtle" disabled={busy} onClick={() => void cancelInvestigation()}>取消调查</button>}
         <button className="subtle" disabled={busy} onClick={() => { setError(''); setReload(current => current + 1); }}>重新读取</button>
       </header>
       {error && <div className="error" role="alert">{error}</div>}
@@ -508,7 +508,7 @@ export default function App() {
         {!investigationId && !selected && <section className="welcome"><h2>从一个问题开始</h2><p>新建会话后直接描述问题。助手可回答、澄清或发起调查。</p></section>}
         {investigationId && !investigation && <p className="status" role="status">正在读取调查详情…</p>}
         {investigationId && investigation && <article className="investigation-report" data-testid="investigation-report">
-          <p className="status">调查状态：{investigation.status}</p>
+          <p className="status">调查状态：{investigation.status === 'recovering' ? '正在可靠恢复' : investigation.status}</p>
           {investigation.related_investigations?.map(parent => <p key={parent.referenced_investigation_id}>关联的历史调查报告：<button type="button" onClick={() => openInvestigation(parent.referenced_investigation_id)}>{parent.referenced_investigation_id}</button></p>)}
           {investigation.tool_calls.length > 0 && <details open><summary>工具调用与证据链（{investigation.tool_calls.length}）</summary><ul>{investigation.tool_calls.map(call => <li key={call.id}><strong>{call.tool_name}</strong> · {call.status} · {call.result.evidence_ids instanceof Array ? `证据 ${call.result.evidence_ids.map(String).join(', ')}` : '无证据引用'}</li>)}</ul></details>}
           {investigation.evidence.length > 0 && <details><summary>已保存证据快照（{investigation.evidence.length}）</summary><ul>{investigation.evidence.map(item => <li key={item.id}><a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id}</a> · {item.source} · {item.target} · {item.completeness}</li>)}</ul></details>}
