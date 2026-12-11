@@ -96,11 +96,43 @@ async def reconcile(settings: Settings, pool: ConnectionPool[Any], run_id: UUID)
                 else:
                     state = Status.SUCCEEDED if turn is None or turn["status"] == "succeeded" else Status.FAILED
                     await queue.job_manager.finish_job(job, state, delete_job=False)
+            investigation_jobs = list(await queue.job_manager.list_jobs_async(queue="investigations", status="doing"))
+            for job in investigation_jobs:
+                with pool.connection() as conn:
+                    investigation = conn.execute(
+                        "SELECT id,status,worker_run_id,recovery_count FROM investigations WHERE job_id=%s FOR UPDATE",
+                        (job.id,),
+                    ).fetchone()
+                    if investigation is not None and investigation["worker_run_id"] not in (None, run_id):
+                        raise ValueError("调查任务不属于已退出执行者")
+                    recover = investigation is not None and investigation["status"] in {"queued", "running"} and investigation["recovery_count"] == 0
+                    if recover:
+                        if investigation["status"] == "running":
+                            conn.execute(
+                                "UPDATE investigations SET status='recovering',recovery_count=1,recovered_run_id=%s "
+                                "WHERE id=%s AND job_id=%s AND status='running'",
+                                (run_id, investigation["id"], job.id),
+                            )
+                            # Keep the product-visible recovery state until the replacement claims this same job.
+                        else:
+                            conn.execute(
+                                "UPDATE investigations SET recovery_count=1,recovered_run_id=%s "
+                                "WHERE id=%s AND job_id=%s AND status='queued'",
+                                (run_id, investigation["id"], job.id),
+                            )
+                    elif investigation is not None and investigation["status"] == "cancelling":
+                        conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status='cancelling'", (investigation["id"],))
+                if recover:
+                    await queue.job_manager.retry_job(job)
+                else:
+                    await queue.job_manager.finish_job(job, Status.FAILED, delete_job=False)
             # 原生 Worker 可能在业务提交前已将 job 标为 failed/todo；同样不能留下 running。
             with pool.connection() as conn:
                 conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.worker_run_id=%s AND t.status IN ('running','cancelling') ORDER BY c.id FOR UPDATE OF c", (run_id,)).fetchall()
                 conn.execute("UPDATE turns SET status='cancelled' WHERE worker_run_id=%s AND status='cancelling'", (run_id,))
                 conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',error_message='执行进程已确认退出，缺少可靠续接位置' WHERE worker_run_id=%s AND status='running'", (run_id,))
+                conn.execute("UPDATE investigations SET status='failed',failure_code='execution_interrupted',failure_message='执行进程已确认退出，恢复次数已耗尽' WHERE worker_run_id=%s AND status='running' AND recovery_count>=1", (run_id,))
+                conn.execute("UPDATE investigations SET status='cancelled' WHERE worker_run_id=%s AND status='cancelling'", (run_id,))
                 conn.execute("UPDATE worker_runs SET reconciled_at=clock_timestamp() WHERE id=%s AND exited_at IS NOT NULL", (run_id,))
     except Exception:
         logger.exception("退出执行清理失败，禁止启动替代执行者", extra={"event": "worker_recovery_failed", "worker_run_id": str(run_id)})

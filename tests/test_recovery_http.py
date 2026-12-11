@@ -83,6 +83,69 @@ def wait_marker(marker: Path) -> None:
     assert marker.exists(), "未到达故障屏障"
 
 
+def test_confirmed_worker_exit_resumes_investigation_and_reuses_committed_tool_result(app: Harness) -> None:
+    """真实 PG/原生队列确认 Worker 退出后，接回调查并复用已提交工具材料。"""
+    from test_prometheus_http import PrometheusFixture
+
+    fixture = PrometheusFixture()
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "recover-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+        }]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "recovered-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                "coverage": "已保存的 Prometheus 即时查询", "certainty": "inconclusive", "conclusion": "无法仅凭单次快照确定原因", "evidence": [],
+                "alternatives": ["其他原因未知"], "gaps": ["缺少趋势证据"], "recommendations": ["补充时间范围查询"],
+                "risks": ["单次快照不证明根因"], "recovery_status": "未验证",
+            })},
+        }]}}]},
+    ]
+    try:
+        app.start()
+        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
+        assert response.status_code == 202
+        investigation_id = response.json()["id"]
+        crash = '''
+import os
+from faultlens import worker
+original = worker.investigations.execute_prometheus_tool
+def save_then_crash(*args, **kwargs):
+    result = original(*args, **kwargs)
+    if args[3] == "prometheus_query":
+        os._exit(91)
+    return result
+worker.investigations.execute_prometheus_tool = save_then_crash
+worker.main()
+'''
+        process = supervised(app, crash)
+        assert process.wait(timeout=30) == 91, app.log_text()
+        recovering = app.client.get(f"/api/investigations/{investigation_id}").json()
+        assert recovering["status"] == "recovering"
+        assert len(recovering["evidence"]) == 1
+        assert len(fixture.calls) == 1
+        replacement = supervised(app, ONCE + "\nworker.main()\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"completed_inconclusive", "failed"}:
+                break
+            threading.Event().wait(0.05)
+        assert replacement.wait(timeout=20) == 0, app.log_text()
+        assert detail["status"] == "completed_inconclusive", json.dumps(detail)
+        assert len(detail["evidence"]) == 1
+        assert len([call for call in detail["tool_calls"] if call["tool_name"] == "prometheus_query"]) == 1
+        assert len(fixture.calls) == 1, "recovery must reuse the committed observation, not query again"
+        assert len(app.calls) == 2, "the pending tool call resumes without regenerating the tool decision"
+    finally:
+        fixture.close()
+
+
 def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:
     """模型在途进程退出后保留原消息、失败原因并解锁，不重新生成。
 
