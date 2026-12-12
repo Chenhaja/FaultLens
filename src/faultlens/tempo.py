@@ -111,13 +111,14 @@ class TempoAdapter:
         return self._request("/api/search/tag/" + quote(tag, safe="") + "/values", params)
 
     @staticmethod
-    def _timestamp(value: datetime) -> str:
+    def _timestamp(value: datetime, *, round_up: bool = False) -> str:
         if value.tzinfo is None or value.utcoffset() is None:
             raise TempoFailure("timezone_required")
         timestamp = value.timestamp()
         if not math.isfinite(timestamp):
             raise TempoFailure("invalid_range")
-        return format(timestamp, ".6f")
+        # Tempo accepts integer seconds; round outward to preserve edge traces.
+        return str(math.ceil(timestamp) if round_up else math.floor(timestamp))
 
     def search(self, traceql: str, start: datetime, end: datetime, *, limit: int = 20) -> dict[str, Any]:
         if not isinstance(traceql, str) or not traceql.strip() or len(traceql.encode("utf-8")) > 4096 or "\x00" in traceql:
@@ -126,15 +127,20 @@ class TempoAdapter:
             raise TempoFailure("trace_limit")
         if start.tzinfo is None or end.tzinfo is None or end <= start:
             raise TempoFailure("invalid_range")
-        result = self._request("/api/search", {"query": traceql.strip(), "start": self._timestamp(start),
-                                                "end": self._timestamp(end), "limit": str(limit)})
+        search_start, search_end = self._timestamp(start), self._timestamp(end, round_up=True)
+        result = self._request("/api/search", {"query": traceql.strip(), "start": search_start,
+                                                "end": search_end, "limit": str(limit)})
+        result["search_range"] = {"start": search_start, "end": search_end, "rounding": "floor_start_ceil_end"}
+        if start.microsecond or end.microsecond:
+            result["warnings"].append("tempo_search_range_rounded_outward_to_seconds")
         data = result["data"]
         traces = data.get("traces") if isinstance(data, dict) else None
         if not isinstance(traces, list):
             raise TempoFailure("invalid_response")
-        if len(traces) > limit:
+        if len(traces) >= limit:
             result["data"]["traces"] = traces[:limit]
             result["completeness"] = "truncated"
+            result["warnings"].append("tempo_search_limit_reached_completeness_not_guaranteed")
         elif not traces and result["completeness"] == "complete":
             result["completeness"] = "no_match"
         return result
