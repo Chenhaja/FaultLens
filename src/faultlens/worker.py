@@ -601,7 +601,7 @@ async def run() -> None:
                     pending_tool_call = None
                     model_round += 1
                     continue
-                if name != "submit_report" or set(arguments) not in {frozenset({"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}), frozenset({"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status", "recovery_judgment"})}:
+                if name != "submit_report":
                     raise ModelFailure("unsupported_investigation_tool")
                 draft, report_count = policy.process(arguments)
                 try:

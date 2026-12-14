@@ -1467,13 +1467,16 @@ def test_message_during_open_investigation_is_pending_supplement(app: Harness) -
     assert updated["supplements"][0]["status"] == "pending_supplement"
     assert len(app.calls) == 2
 @pytest.mark.parametrize("repair_valid", [True, False])
-def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair_valid: bool) -> None:
+@pytest.mark.parametrize("omit_recovery_status", [False, True])
+def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair_valid: bool, omit_recovery_status: bool) -> None:
     """无效报告只允许 Agent 修正一次，不新增观测或由程序补报告。"""
     create = {"id": "create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务慢", "scope": "无观测"})}}
     bad = {"coverage": "无观测", "certainty": "maybe", "conclusion": "未知", "evidence": [], "alternatives": [], "gaps": [], "recommendations": [], "risks": [], "recovery_status": "未验证"}
     good = {"coverage": "无现场材料", "certainty": "inconclusive", "conclusion": "信息不足", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["无指标"], "recommendations": ["补充指标"], "risks": ["不构成根因"], "recovery_status": "未验证"}
-    first = {"id": "report-1", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(bad)}}
-    second = {"id": "report-2", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(good if repair_valid else bad)}}
+    incomplete = {key: value for key, value in good.items() if key != "recovery_status"}
+    invalid = incomplete if omit_recovery_status else bad
+    first = {"id": "report-1", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(invalid)}}
+    second = {"id": "report-2", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(good if repair_valid else invalid)}}
     app.replies = [
         {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
         {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [first]}}]},
@@ -1499,10 +1502,11 @@ def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair
     if repair_valid:
         assert detail["status"] == "completed_inconclusive"
         assert detail["report"]["conclusion"] == good["conclusion"]
+        assert detail["report"]["recovery_status"] == good["recovery_status"]
     else:
         assert detail["status"] == "failed"
         assert detail["report_id"] is None
-        assert detail["draft"] == bad
+        assert detail["draft"] == invalid
         assert detail["failure_code"] == "report_validation_failed"
 
 
