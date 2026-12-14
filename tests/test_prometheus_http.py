@@ -889,6 +889,10 @@ def test_conversation_create_vs_cancel_ordering_uses_one_handoff_gate(app: Harne
 
 @pytest.mark.parametrize("winner", ["cancel", "complete"])
 def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: Harness, winner: str) -> None:
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
     report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "信息不足", "evidence": [], "alternatives": ["其他原因"], "gaps": ["缺少现场观测"], "recommendations": ["继续观察"], "risks": ["证据有限"], "recovery_status": "未验证"}
     model_started, release_model = threading.Event(), threading.Event()
     app.replies = [lambda body: (model_started.set(), release_model.wait(10), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "complete-vs-cancel", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]})[-1]]

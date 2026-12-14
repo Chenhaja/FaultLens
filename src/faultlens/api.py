@@ -159,7 +159,7 @@ class SiteSecurity(BaseHTTPMiddleware):
             pass
         if not valid:
             response: Response = JSONResponse({"detail": "需要认证"}, status_code=401, headers={"WWW-Authenticate": "Basic"})
-        elif (request.headers.get("origin") is not None or request.method not in {"GET", "HEAD"}) and request.headers.get("origin") != self.settings.origin:
+        elif (request.headers.get("origin") is not None or request.method not in {"GET", "HEAD"}) and request.headers.get("origin") not in self.settings.origins:
             response = JSONResponse({"detail": "来源不允许"}, status_code=403)
         else:
             response = await self._bounded_request(request, call_next)

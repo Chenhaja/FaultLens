@@ -146,10 +146,12 @@ def test_complete_tools_exact_budget_http_gate(monkeypatch: pytest.MonkeyPatch, 
     original = deepcopy(request)
     settings = Settings(dsn="postgresql://localhost/test", auth_user="test", auth_password="test",
         model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
-        thinking="enabled", allow_egress=True, origin="http://localhost", model_timeout=10,
+        thinking="enabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
         max_input=16384, max_context=65536, max_response=65536, max_input_tokens=369 + 32 - int(over),
         max_output_tokens=128, model_context_tokens=2048, token_reserve=32, token_counter=load_tokenizer(DATA),
-        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=())
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728)
     received = []
 
     def handler(http_request: httpx.Request) -> httpx.Response:
@@ -270,10 +272,12 @@ def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.Mon
     request = tool_request()
     settings = Settings(dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
         model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
-        thinking="enabled", allow_egress=True, origin="http://localhost", model_timeout=10,
+        thinking="enabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
         max_input=16384, max_context=65536, max_response=65536, max_input_tokens=4096,
         max_output_tokens=128, model_context_tokens=8192, token_reserve=32, token_counter=load_tokenizer(DATA),
-        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=())
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728)
     expected_message = {"role": "assistant", "content": "I will check logs.", "reasoning_content": "Need status.",
         "tool_calls": [{"id": "logs-1", "type": "function", "function": {"name": "lookup", "arguments": '{"service":"api"}'}}]}
     chunks = [

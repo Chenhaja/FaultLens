@@ -29,7 +29,7 @@ services:
       FAULTLENS_MODEL_API_KEY: "${FAULTLENS_MODEL_API_KEY:?Inject existing model credential as a secret}"
       FAULTLENS_MODEL_THINKING: "${FAULTLENS_MODEL_THINKING:?Set model thinking mode}"
       FAULTLENS_MODEL_ALLOW_EGRESS: "${FAULTLENS_MODEL_ALLOW_EGRESS:?Set model egress permission}"
-      FAULTLENS_PUBLIC_ORIGIN: "${FAULTLENS_PUBLIC_ORIGIN:?Set the exact HTTPS preview origin}"
+      FAULTLENS_PUBLIC_ORIGINS: '${FAULTLENS_PUBLIC_ORIGINS:?Set exact origins as a JSON array, e.g. ["https://<preview-host>","http://<preview-host>"]}'
       FAULTLENS_MAX_INPUT_TOKENS: "${FAULTLENS_MAX_INPUT_TOKENS:?Set model input budget}"
       FAULTLENS_MAX_OUTPUT_TOKENS: "${FAULTLENS_MAX_OUTPUT_TOKENS:?Set model output budget}"
       FAULTLENS_MODEL_CONTEXT_TOKENS: "${FAULTLENS_MODEL_CONTEXT_TOKENS:?Set model context budget}"

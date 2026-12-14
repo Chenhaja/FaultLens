@@ -54,7 +54,7 @@ fi
 for name in QUICKPIZZA_DB_PASSWORD GRAFANA_ADMIN_PASSWORD \
   FAULTLENS_DB_PASSWORD FAULTLENS_AUTH_USER FAULTLENS_AUTH_PASSWORD \
   FAULTLENS_MODEL_URL FAULTLENS_MODEL_NAME FAULTLENS_MODEL_API_KEY \
-  FAULTLENS_MODEL_THINKING FAULTLENS_MODEL_ALLOW_EGRESS FAULTLENS_PUBLIC_ORIGIN \
+  FAULTLENS_MODEL_THINKING FAULTLENS_MODEL_ALLOW_EGRESS FAULTLENS_PUBLIC_ORIGINS \
   FAULTLENS_MAX_INPUT_TOKENS FAULTLENS_MAX_OUTPUT_TOKENS \
   FAULTLENS_MODEL_CONTEXT_TOKENS FAULTLENS_TOKEN_RESERVE; do
   if [[ -z "${!name:-}" ]]; then
@@ -62,6 +62,10 @@ for name in QUICKPIZZA_DB_PASSWORD GRAFANA_ADMIN_PASSWORD \
     exit 1
   fi
 done
+if ! python3 -c 'import json, os, sys; value = json.loads(os.environ["FAULTLENS_PUBLIC_ORIGINS"]); sys.exit(0 if isinstance(value, list) and value and all(isinstance(item, str) and item for item in value) else 1)' 2>/dev/null; then
+  printf '%s\n' 'FAULTLENS_PUBLIC_ORIGINS must be a non-empty JSON array of non-empty strings.' >&2
+  exit 1
+fi
 if [[ ! "$QUICKPIZZA_DB_PASSWORD" =~ ^[0-9a-fA-F]{32,}$ ]] ||
    [[ ! "$FAULTLENS_DB_PASSWORD" =~ ^[0-9a-fA-F]{32,}$ ]]; then
   printf '%s\n' 'Database passwords must each be at least 32 random hexadecimal characters.' >&2

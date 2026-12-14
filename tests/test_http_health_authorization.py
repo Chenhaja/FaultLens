@@ -12,6 +12,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_conversation_http import Harness, app
 
 
+def test_origin_allowlist_is_exact_and_preserves_safe_method_behavior(app: Harness) -> None:
+    origin = app.origin
+    secure_origin = origin.replace("http://", "https://", 1)
+    app.env["FAULTLENS_PUBLIC_ORIGINS"] = json.dumps([origin, secure_origin])
+    app.start()
+    accepted = app.client.get("/", headers={"Origin": origin})
+    assert accepted.status_code != 403
+    secure = app.client.get("/", headers={"Origin": secure_origin})
+    assert secure.status_code != 403
+    rejected = app.client.get("/", headers={"Origin": origin + ".attacker.example"})
+    assert rejected.status_code == 403
+    wrong_scheme = app.client.get("/", headers={"Origin": origin.replace("http://", "ftp://", 1)})
+    assert wrong_scheme.status_code == 403
+    with httpx.Client(base_url=app.origin, auth=("test-user", "test-password-secret")) as no_origin:
+        safe_without_origin = no_origin.get("/")
+        assert safe_without_origin.status_code != 403
+        unsafe_without_origin = no_origin.post("/api/conversations")
+        assert unsafe_without_origin.status_code == 403
+    unauthenticated = httpx.get(app.origin + "/", headers={"Origin": "https://unlisted.example"})
+    assert unauthenticated.status_code == 401
+
+
 def test_http_health_approval_is_durable_immutable_and_investigation_scoped(app: Harness) -> None:
     app.start()
     created = app.client.post("/api/investigations", json={"question": "HTTP health approval", "submission_id": str(uuid4())})

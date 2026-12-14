@@ -66,7 +66,7 @@ PostgreSQL 四组局部探针入口为 `prototype/postgres_feasibility_probe.py`
 
 - `FAULTLENS_DB_PASSWORD`（独立随机十六进制密码）、`FAULTLENS_AUTH_USER`、`FAULTLENS_AUTH_PASSWORD`。
 - `FAULTLENS_MODEL_URL`（必须是 HTTPS 的现有 OpenAI-compatible Chat Completions URL）、`FAULTLENS_MODEL_NAME=deepseek-flash`、`FAULTLENS_MODEL_API_KEY`、`FAULTLENS_MODEL_THINKING`、`FAULTLENS_MODEL_ALLOW_EGRESS`。
-- `FAULTLENS_PUBLIC_ORIGIN`（CNB 预览的精确 HTTPS origin）、`FAULTLENS_MAX_INPUT_TOKENS`、`FAULTLENS_MAX_OUTPUT_TOKENS`、`FAULTLENS_MODEL_CONTEXT_TOKENS`、`FAULTLENS_TOKEN_RESERVE`。
+- `FAULTLENS_PUBLIC_ORIGINS`（JSON 数组格式的精确允许来源，例如 `FAULTLENS_PUBLIC_ORIGINS='["https://<preview-host>","http://<preview-host>"]'`）、`FAULTLENS_MAX_INPUT_TOKENS`、`FAULTLENS_MAX_OUTPUT_TOKENS`、`FAULTLENS_MODEL_CONTEXT_TOKENS`、`FAULTLENS_TOKEN_RESERVE`。
 - 可选 `FAULTLENS_PREVIEW_PORT`（默认 8001）。
 
 之后执行：
@@ -137,7 +137,7 @@ npm --prefix frontend run build
 | --- | --- |
 | `FAULTLENS_DATABASE_DSN` | PostgreSQL conninfo，推荐不含密码，配合 `PGPASSFILE` 指向本机密码文件 |
 | `FAULTLENS_AUTH_USER` / `FAULTLENS_AUTH_PASSWORD` | 共享运维入口的用户名和高强度独立密码 |
-| `FAULTLENS_PUBLIC_ORIGIN` | 浏览器唯一允许的完整 origin，不带路径，如本地 `http://127.0.0.1:8000` |
+| `FAULTLENS_PUBLIC_ORIGINS` | 非空 JSON 字符串数组；浏览器精确允许来源集合，不带路径，如 `["https://<preview-host>","http://<preview-host>"]`。仅白名单中的明文 HTTP 来源可用于预览；模型 URL 仍要求 HTTPS（回环开发除外）。 |
 | `FAULTLENS_MODEL_URL` | 完整 OpenAI-compatible Chat Completions 端点，由部署者固定，不由用户消息指定 |
 | `FAULTLENS_MODEL_NAME` / `FAULTLENS_MODEL_API_KEY` | 当前 token profile 仅支持 `deepseek-flash`，凭证仍只在服务端；其他模型名明确拒绝，不套用不匹配的 tokenizer |
 | `FAULTLENS_TOKENIZER_PATH` | 固定官方 V4.1 tokenizer JSON 所在的本地目录；必须按 SHA256 显式准备，缺失或摘要不符启动失败 |

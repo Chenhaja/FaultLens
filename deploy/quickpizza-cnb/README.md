@@ -17,7 +17,7 @@ FaultLens source and runtime:
 - `FAULTLENS_AUTH_USER` and `FAULTLENS_AUTH_PASSWORD`: restricted UI/API Basic Auth credentials.
 - `FAULTLENS_MODEL_URL`, `FAULTLENS_MODEL_API_KEY`, `FAULTLENS_MODEL_NAME=deepseek-flash`, `FAULTLENS_MODEL_THINKING`, `FAULTLENS_MODEL_ALLOW_EGRESS`.
 - `FAULTLENS_TEMPO_URL` (defaults to the private Compose service `http://tempo:3200`); optionally set `FAULTLENS_TEMPO_USERNAME` with `FAULTLENS_TEMPO_PASSWORD`, or `FAULTLENS_TEMPO_BEARER_TOKEN` when the Tempo endpoint requires authentication.
-- `FAULTLENS_PUBLIC_ORIGIN`: exact HTTPS origin shown by the restricted CNB preview.
+- `FAULTLENS_PUBLIC_ORIGINS`: JSON array of exact allowed origins, e.g. `FAULTLENS_PUBLIC_ORIGINS='["https://<preview-host>","http://<preview-host>"]'`.
 - `FAULTLENS_MAX_INPUT_TOKENS`, `FAULTLENS_MAX_OUTPUT_TOKENS`, `FAULTLENS_MODEL_CONTEXT_TOKENS`, and `FAULTLENS_TOKEN_RESERVE`.
 - Optionally `FAULTLENS_PREVIEW_PORT` (defaults to `8001`).
 

@@ -27,7 +27,7 @@ class Settings:
         model_key: 外部模型凭证。
         thinking: 显式思考模式。
         allow_egress: 部署方的外发许可。
-        origin: 唯一允许的页面来源。
+        origins: 不可变的精确页面来源白名单。
         model_timeout: 单次模型总 deadline 秒数。
         max_input: 单条用户正文的 UTF-8 字节上限。
         max_context: 完整模型请求的 UTF-8 字节上限。
@@ -51,7 +51,7 @@ class Settings:
     model_key: str = field(repr=False)
     thinking: str
     allow_egress: bool
-    origin: str
+    origins: tuple[str, ...]
     model_timeout: float
     max_input: int
     max_context: int
@@ -116,8 +116,17 @@ class Settings:
         permission = required("MODEL_ALLOW_EGRESS")
         if permission not in {"true", "false"}:
             raise ValueError("不支持 FAULTLENS_MODEL_ALLOW_EGRESS")
-        url, origin = required("MODEL_URL"), required("PUBLIC_ORIGIN")
-        for name, value in (("MODEL_URL", url), ("PUBLIC_ORIGIN", origin)):
+        url = required("MODEL_URL")
+        try:
+            origins_value = json.loads(required("PUBLIC_ORIGINS"))
+        except ValueError:
+            raise ValueError("不支持 FAULTLENS_PUBLIC_ORIGINS") from None
+        if (not isinstance(origins_value, list) or not origins_value
+                or not all(isinstance(item, str) and item for item in origins_value)
+                or len(set(origins_value)) != len(origins_value)):
+            raise ValueError("不支持 FAULTLENS_PUBLIC_ORIGINS")
+        origins = tuple(origins_value)
+        for name, value in (("MODEL_URL", url),):
             try:
                 parts = urlsplit(value)
                 port = parts.port
@@ -129,8 +138,19 @@ class Settings:
                 raise ValueError("不支持 FAULTLENS_" + name)
             if parts.scheme == "http" and parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
                 raise ValueError("非回环服务必须使用 HTTPS")
-            if name == "PUBLIC_ORIGIN" and parts.path:
-                raise ValueError("PUBLIC_ORIGIN 不能包含路径")
+        for origin in origins:
+            try:
+                parts = urlsplit(origin)
+                port = parts.port
+            except ValueError:
+                raise ValueError("不支持 FAULTLENS_PUBLIC_ORIGINS") from None
+            if (origin != origin.strip() or any(char.isspace() or ord(char) < 0x21 for char in origin)
+                    or "\\" in origin or "?" in origin or "#" in origin
+                    or parts.scheme not in {"http", "https"} or not parts.hostname
+                    or parts.username is not None or parts.password is not None
+                    or parts.path or parts.query or parts.fragment or parts.netloc.endswith(":")
+                    or (port is not None and not 1 <= port <= 65535)):
+                raise ValueError("不支持 FAULTLENS_PUBLIC_ORIGINS")
         try:
             timeout = float(os.environ.get("FAULTLENS_MODEL_TIMEOUT_SECONDS", "60"))
         except ValueError:
@@ -334,7 +354,7 @@ class Settings:
         report_retention_seconds = retention_limit("REPORT_RETENTION_SECONDS", 31_536_000, 315_360_000)
         report_retention_max_bytes = retention_limit("REPORT_RETENTION_MAX_BYTES", 134_217_728, 1_099_511_627_776)
         return cls(dsn, required("AUTH_USER"), required("AUTH_PASSWORD"), url,
-                   model_name, required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
+                   model_name, required("MODEL_API_KEY"), thinking, permission == "true", origins, timeout,
                    limit("MAX_INPUT_BYTES", 16384), limit("MAX_CONTEXT_BYTES", 65536), limit("MAX_RESPONSE_BYTES", 262144),
                    max_input_tokens, max_output_tokens, model_context_tokens, token_reserve, token_counter,
                    concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"),
