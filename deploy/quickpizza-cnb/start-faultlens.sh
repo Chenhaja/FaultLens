@@ -4,17 +4,6 @@ set -euo pipefail
 umask 077
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ENV_FILE="${FAULTLENS_ENV_FILE:-${ROOT}/.env.real-model}"
-if [[ -f "$ENV_FILE" ]]; then
-  if [[ "$(stat -c '%a' "$ENV_FILE")" != 600 ]]; then
-    printf '%s\\n' 'FaultLens env file must have mode 600; run chmod 600 .env.real-model.' >&2
-    exit 1
-  fi
-  set -a
-  # This is a trusted shell env file; keep it private and never enable xtrace.
-  . "$ENV_FILE"
-  set +a
-fi
 RUNTIME="${FAULTLENS_RUNTIME_DIR:-${ROOT}/.runtime/faultlens}"
 QUICKPIZZA="${QUICKPIZZA_RUNTIME_DIR:-${ROOT}/.runtime/quickpizza}"
 REPOSITORY="https://cnb.cool/dlmycc/faultlens-demo-env.git"

@@ -42,8 +42,16 @@ def supervised(app: Harness, child_code: str) -> subprocess.Popen[bytes]:
     return app.processes[-1]
 
 
-def queue_jobs(app: Harness) -> list[dict[str, Any]]:
-    """经 Procrastinate 官方公开列表接口检查队列真实收敛。
+def investigation_job_id(app: Harness, investigation_id: str) -> int:
+    """读取业务记录保存的原生 job identity。"""
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        row = conn.execute("SELECT job_id FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def queue_jobs(app: Harness, queue_name: str = "conversations", job_id: int | None = None) -> list[dict[str, Any]]:
+    """经 Procrastinate 官方公开列表接口检查原生任务身份及状态。
 
     Args:
         app: 隔离部署及其本地模型替身配置。
@@ -58,12 +66,13 @@ from faultlens.queue import create_queue
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 async def inspect_queue():
-    """读取官方任务列表，不读取业务结果。"""
+    """读取指定原生任务，不读取业务结果。"""
     queue, _, _ = create_queue(Settings.load())
     async with queue.open_async():
-        print(json.dumps([{"id": job.id, "status": job.status} for job in await queue.job_manager.list_jobs_async(queue="conversations")]))
+        filters = {"id": int(sys.argv[2])} if sys.argv[2] != "" else {"queue": sys.argv[1]}
+        print(json.dumps([{"id": job.id, "status": job.status} for job in await queue.job_manager.list_jobs_async(**filters)]))
 asyncio.run(inspect_queue())
-'''], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+''', queue_name, str(job_id) if job_id is not None else ""], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     return json.loads(result.stdout)
 
@@ -81,6 +90,85 @@ def wait_marker(marker: Path) -> None:
     while not marker.exists() and time.monotonic() < deadline:
         threading.Event().wait(0.02)
     assert marker.exists(), "未到达故障屏障"
+
+
+def test_cancelled_queued_investigation_survives_supervisor_exit_without_model_call(app: Harness) -> None:
+    """取消仍可运行的 todo 调查后，监督恢复不得重新准入或调用模型。"""
+    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.start()
+    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
+    assert accepted.status_code == 202, accepted.text
+    investigation_id = accepted.json()["id"]
+    crash = '''
+import os
+from procrastinate.manager import JobManager
+from faultlens import worker
+async def crash_before_fetch(self, *args, **kwargs):
+    """在受监督 Worker 首次取任务前故障退出。"""
+    os._exit(82)
+JobManager.fetch_job = crash_before_fetch
+worker.main()
+'''
+    assert supervised(app, crash).wait(timeout=20) == 82, app.log_text()
+    before = app.client.get(f"/api/investigations/{investigation_id}").json()
+    assert before["status"] == "queued", before
+    job_id = investigation_job_id(app, investigation_id)
+    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+    cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
+    assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelled", cancelled.text
+    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    assert replacement.wait(timeout=20) == 0, app.log_text()
+    final = app.client.get(f"/api/investigations/{investigation_id}").json()
+    jobs = queue_jobs(app, job_id=job_id)
+    assert final["status"] == "cancelled", final
+    assert len(app.calls) == 0, app.calls
+    assert len(jobs) == 1 and jobs[0]["status"] == "succeeded"
+
+
+def test_cancel_queued_investigation_while_supervised_child_waits_before_fetch(app: Harness) -> None:
+    """API 取消发生在 Worker 首次 fetch 前，退出证明后不复活调查。"""
+    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.start()
+    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
+    assert accepted.status_code == 202, accepted.text
+    investigation_id = accepted.json()["id"]
+    ready, release = app.tmp / "cancel-fetch-ready", app.tmp / "cancel-fetch-release"
+    child = '''
+import os, time
+from pathlib import Path
+from faultlens import worker
+from procrastinate.manager import JobManager
+async def barrier(self, *args, **kwargs):
+    """在首次原生任务领取前保持 Worker 存活。"""
+    Path(READY).touch()
+    while not Path(RELEASE).exists():
+        time.sleep(0.02)
+    os._exit(83)
+JobManager.fetch_job = barrier
+worker.main()
+'''.replace("READY", repr(str(ready))).replace("RELEASE", repr(str(release)))
+    job_id = investigation_job_id(app, investigation_id)
+    process = supervised(app, child)
+    try:
+        wait_marker(ready)
+        assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+        cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelled", cancelled.text
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "cancelled"
+    finally:
+        release.touch()
+    assert process.wait(timeout=20) == 83, app.log_text()
+    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    assert replacement.wait(timeout=20) == 0, app.log_text()
+    final = app.client.get(f"/api/investigations/{investigation_id}").json()
+    jobs = queue_jobs(app, job_id=job_id)
+    assert final["status"] == "cancelled", final
+    assert len(app.calls) == 0, app.calls
+    assert len(jobs) == 1 and jobs[0]["status"] == "succeeded", jobs
 
 
 def test_confirmed_worker_exit_resumes_investigation_and_reuses_committed_tool_result(app: Harness) -> None:
@@ -144,6 +232,57 @@ worker.main()
         assert len(app.calls) == 2, "the pending tool call resumes without regenerating the tool decision"
     finally:
         fixture.close()
+
+
+def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement(app: Harness) -> None:
+    """真实进程退出两次后，未保存响应的补充不能永久待纳入或伪造纳入。"""
+    first_request = threading.Event()
+    second_request = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+    def model_response(started: threading.Event, release: threading.Event) -> dict[str, Any]:
+        started.set()
+        release.wait(20)
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "未可靠保存的响应"}}]}
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768", FAULTLENS_MODEL_TIMEOUT_SECONDS="25")
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-crash-receipt", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务慢？", "scope": "用户背景"})}}]}}]},
+        lambda body: model_response(first_request, release_first),
+        lambda body: model_response(second_request, release_second),
+    ]
+    def crashable(marker: Path) -> subprocess.Popen[bytes]:
+        return supervised(app, "import os, threading, time\nfrom pathlib import Path\nfrom faultlens import worker\ndef fault():\n    while not Path(" + repr(str(marker)) + ").exists():\n        time.sleep(0.02)\n    os._exit(92)\nthreading.Thread(target=fault, daemon=True).start()\nworker.main()\n")
+    try:
+        app.start()
+        conversation = app.create()
+        assert app.send(conversation, "为何服务慢？").status_code == 202
+        marker_one = app.tmp / "exit-first"
+        first = crashable(marker_one)
+        investigation_id = app.history(conversation, "handed_off")["turns"][0]["investigation_id"]
+        assert first_request.wait(10)
+        assert app.send(conversation, "尚未纳入的用户背景").status_code == 202
+        marker_one.touch()
+        assert first.wait(timeout=15) == 92, app.log_text()
+        release_first.set()
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "recovering"
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
+        marker_two = app.tmp / "exit-second"
+        second = crashable(marker_two)
+        assert second_request.wait(15), app.log_text()
+        assert any(item.get("content") == "尚未纳入的用户背景" for item in app.calls[-1]["body"]["messages"])
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
+        marker_two.touch()
+        assert second.wait(timeout=15) == 92, app.log_text()
+        release_second.set()
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "failed"
+        receipt = app.history(conversation)["supplements"][0]
+        assert receipt["status"] == "not_included"
+        assert receipt["status_reason"] == "execution_interrupted"
+        assert receipt["inclusion_model_round"] is None
+        assert len(app.calls) == 3 and not app.reply_overflow
+    finally:
+        release_first.set()
+        release_second.set()
 
 
 def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:

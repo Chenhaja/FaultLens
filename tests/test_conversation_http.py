@@ -19,7 +19,9 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 import pytest
-from faultlens.investigations import ASK_USER_TOOL, CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, validate_report
+from faultlens.context import READ_CONTEXT_TOOL
+from faultlens.http_health import HTTP_HEALTH_TOOL
+from faultlens.investigations import ASK_USER_TOOL, CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, TCP_TLS_TOOL, validate_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("FAULTLENS_TEST_DSN", "host=localhost dbname=faultlens_test user=postgres")
@@ -605,6 +607,85 @@ def test_authenticated_queued_without_worker(app: Harness) -> None:
     assert app.calls == []
 
 
+def test_long_ordinary_conversation_summarizes_with_source_ids_and_keeps_history(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="1800", FAULTLENS_MODEL_CONTEXT_TOKENS="2400",
+                   FAULTLENS_MAX_CONTEXT_BYTES="100000", FAULTLENS_MAX_RESPONSE_BYTES="20000")
+    summaries: list[dict[str, Any]] = []
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        if not request.get("tools"):
+            summaries.append(request)
+            content = "User statements: Release 1.2 was corrected to 1.3; these are not observed evidence."
+        else:
+            content = "Acknowledged. " + "ordinary background detail " * 40
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+
+    app.reply = reply
+    app.start(worker=True)
+    conversation = app.create()
+    originals = []
+    for index in range(12):
+        text = "Release 1.2 deployed." if index == 0 else "Correction: release 1.3, not 1.2." if index == 1 else f"Continue ordinary discussion {index}."
+        accepted = app.send(conversation, text)
+        assert accepted.status_code == 202
+        originals.append((accepted.json()["user_message_id"], text))
+        history = app.history(conversation, "succeeded")
+
+    assert summaries
+    summary_request = json.dumps(summaries[0], ensure_ascii=False)
+    assert originals[0][0] in summary_request and originals[1][0] in summary_request
+    assert "Release 1.2 deployed." in summary_request and "Correction:" in summary_request
+    latest_request = app.calls[-1]["body"]
+    assert "Release 1.2 was corrected to 1.3" in json.dumps(latest_request)
+    assert all(message.get("id") is None for message in latest_request["messages"])
+    assert not any(message.get("content") == originals[0][1] for message in latest_request["messages"])
+    assert [(message["id"], message["content"]) for message in history["messages"] if message["role"] == "user"] == originals
+    calls = len(app.calls)
+    assert app.history(conversation) == history
+    assert len(app.calls) == calls
+
+
+def test_summary_failure_preserves_history_and_fails_when_it_no_longer_fits(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="1800", FAULTLENS_MODEL_CONTEXT_TOKENS="2400",
+                   FAULTLENS_MAX_CONTEXT_BYTES="100000", FAULTLENS_MAX_RESPONSE_BYTES="20000")
+    summary_requests: list[dict[str, Any]] = []
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        if not request.get("tools"):
+            summary_requests.append(request)
+            return {}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ordinary detail " * 40}}]}
+
+    app.reply = reply
+    app.start(worker=True)
+    conversation = app.create()
+    accepted_ids = []
+    for index in range(20):
+        before = len(summary_requests)
+        accepted = app.send(conversation, f"Original user statement {index}. " + "context detail " * 100)
+        assert accepted.status_code == 202
+        accepted_ids.append(accepted.json()["user_message_id"])
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            history = app.history(conversation)
+            if history["turns"] and history["turns"][-1]["status"] in {"succeeded", "failed"}:
+                break
+            threading.Event().wait(0.05)
+        assert history["turns"][-1]["status"] in {"succeeded", "failed"}, app.log_text()
+        if history["turns"][-1]["status"] == "failed":
+            assert history["turns"][-1]["error_code"] == "context_compaction_failed"
+            assert len(summary_requests) - before <= 2
+            break
+        if len(summary_requests) > before:
+            outbound = app.calls[-1]["body"]["messages"]
+            assert outbound[0]["content"].startswith("Original user statement 0.")
+            assert not any("Historical context summary" in (message.get("content") or "") for message in outbound)
+    else:
+        pytest.fail("Conversation should fail explicitly when original context and bounded summaries cannot fit")
+    assert [message["id"] for message in history["messages"] if message["role"] == "user"] == accepted_ids
+    assert app.history(conversation) == history
+
+
 def test_worker_answer_context_and_refresh(app: Harness) -> None:
     """原生 Worker 实际调用模型，刷新只读，后续调用携带正式历史。"""
     app.start(worker=True)
@@ -624,7 +705,6 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     app.reply["choices"][0]["message"]["content"] = "第二次模型回答"
     assert app.send(conversation, "第二问").status_code == 202
     updated = app.history(conversation, "succeeded")
-    # 等待的是第二个已接收处理，不能把上一个成功误认作新成功。
     assert len(updated["messages"]) == 4
     assert app.calls[1]["body"]["messages"] == [{"role": "user", "content": "第一问"}, {"role": "assistant", "content": "模型审计回答"}, {"role": "user", "content": "第二问"}]
     assert updated["messages"][-1]["content"] == "第二次模型回答"
@@ -1079,7 +1159,44 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
     assert json.loads(resumed_messages[-2]["content"])["status"] == "answered"
     assert resumed_messages[-1] == {"role": "user", "content": "cluster-a"}
     assert len(app.calls) == 3
+def test_investigation_context_compacts_between_completed_batches_not_while_waiting(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="4000", FAULTLENS_MODEL_CONTEXT_TOKENS="4200",
+                   FAULTLENS_MAX_CONTEXT_BYTES="100000", FAULTLENS_MAX_RESPONSE_BYTES="20000")
+    summaries: list[dict[str, Any]] = []
+    counter = 0
 
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        nonlocal counter
+        if not request.get("tools"):
+            summaries.append(request)
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "User statements and corrections retained; no observed evidence."}}]}
+        counter += 1
+        ask = {"id": f"ask-context-{counter}", "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({"question": "Please clarify scope. " + "Known background remains uncertain. " * 30, "missing_information_significance": "Scope determines what can be investigated."})}}
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [ask]}}]}
+
+    app.reply = reply
+    app.start(worker=True)
+    response = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "Investigate this exact independent anchor."})
+    assert response.status_code == 202, response.text
+    identifier = response.json()["id"]
+    for index in range(10):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{identifier}").json()
+            if detail["status"] in {"waiting_user", "failed"}:
+                break
+            threading.Event().wait(0.05)
+        assert detail["status"] == "waiting_user", str(detail) + "\\n" + app.log_text()
+        before = len(app.calls)
+        assert app.client.get(f"/api/investigations/{identifier}").json() == detail
+        assert len(app.calls) == before, "Waiting and reading must not generate summaries"
+        if index == 9:
+            break
+        answer = app.client.post(f"/api/investigations/{identifier}/answer", json={"question_id": detail["waiting_question"]["id"], "answer": f"User correction {index}: " + "scope detail provided by user " * 35})
+        assert answer.status_code == 202
+    assert summaries
+    assert all(not request["tools"] for request in summaries)
+    assert "Investigate this exact independent anchor." in json.dumps(app.calls[-1]["body"])
 
 
 def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:
@@ -1115,7 +1232,7 @@ def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> N
     assert len(history["messages"]) == 1
     assert len(app.calls) == 2
     assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
-    assert app.calls[1]["body"]["tools"] == [ASK_USER_TOOL, SUBMIT_REPORT_TOOL]
+    assert app.calls[1]["body"]["tools"] == [TCP_TLS_TOOL, HTTP_HEALTH_TOOL, ASK_USER_TOOL, SUBMIT_REPORT_TOOL, READ_CONTEXT_TOOL]
 
 
 
@@ -1129,6 +1246,77 @@ def test_unsupported_response_media_type_fails(app: Harness) -> None:
     assert data["turns"][0]["error_code"] == "invalid_model_response"
     assert len(data["messages"]) == 1
     assert len(app.calls) == 1
+
+
+def test_context_read_tool_schema_is_accepted_by_the_configured_token_profile() -> None:
+    from faultlens.context import READ_CONTEXT_TOOL
+    from faultlens.investigations import ASK_USER_TOOL, PROMETHEUS_TOOLS, LOKI_TOOLS, TEMPO_TOOLS, SUBMIT_REPORT_TOOL
+    from faultlens.tokens import load_tokenizer
+
+    tools = [*PROMETHEUS_TOOLS, *LOKI_TOOLS, *TEMPO_TOOLS, ASK_USER_TOOL, SUBMIT_REPORT_TOOL, READ_CONTEXT_TOOL]
+    request = {
+        "model": "deepseek-flash",
+        "messages": [
+            {"role": "system", "content": "Investigation."},
+            {"role": "user", "content": "Investigate using original sources."},
+        ],
+        "tools": tools,
+        "tool_choice": "auto",
+        "stream": True,
+        "thinking": {"type": "disabled"},
+        "max_tokens": 128,
+    }
+
+    counter = load_tokenizer("D:/Repo/FaultLens/.local/deepseek-v41")
+    assert counter.estimate(request) > 0
+
+
+def test_investigation_can_explicitly_read_a_scoped_original_message(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    original_id: str | None = None
+    read_issued = False
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        nonlocal read_issued
+        names = {tool["function"]["name"] for tool in request.get("tools", [])}
+        if names == {CREATE_INVESTIGATION_TOOL["function"]["name"]}:
+            latest_user = next(message["content"] for message in reversed(request["messages"]) if message.get("role") == "user")
+            if latest_user.startswith("Investigate"):
+                call = {"id": "create-source-read", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "Investigate original context", "scope": "conversation source"})}}
+                return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [call]}}]}
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Acknowledged."}}]}
+        if "read_context_message" in names and not read_issued:
+            read_issued = True
+            call = {"id": "read-original", "type": "function", "function": {"name": "read_context_message", "arguments": json.dumps({"message_id": original_id, "offset": 0})}}
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [call]}}]}
+        report = {"coverage": "One original user statement", "certainty": "inconclusive", "conclusion": "Original user statement was explicitly read; no observed evidence", "evidence": [], "alternatives": ["unknown"], "gaps": ["no observation"], "recommendations": ["collect observations"], "risks": ["user statement is not field evidence"], "recovery_status": "not verified"}
+        call = {"id": "submit-source-read", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [call]}}]}
+
+    app.reply = reply
+    app.start(worker=True)
+    conversation = app.create()
+    first = app.send(conversation, "Original source says release 1.3 was deployed.")
+    assert first.status_code == 202
+    original_id = first.json()["user_message_id"]
+    app.history(conversation, "succeeded")
+    assert app.send(conversation, "Investigate using the original source only.").status_code == 202
+    handed = app.history(conversation, "handed_off")
+    investigation_id = handed["turns"][-1]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    failures = [json.loads(line) for line in app.log_text().splitlines() if '"event": "investigation_failed"' in line]
+    assert detail["status"] == "completed_inconclusive", (detail.get("failure_code"), [(event.get("error_code"), event.get("exception_type"), [(frame.get("file"), frame.get("line"), frame.get("function")) for frame in event.get("stack", [])[:8]]) for event in failures])
+    read_result = json.loads(app.calls[-1]["body"]["messages"][-1]["content"])
+    assert read_result["message_id"] == original_id
+    assert read_result["source"] == "user"
+    assert read_result["content"] == "Original source says release 1.3 was deployed."
+    assert read_result["complete"] is True
 
 
 def test_deployment_controls_worker_concurrency(app: Harness) -> None:
@@ -1158,6 +1346,81 @@ def test_message_without_open_investigation_is_ordinary_turn(app: Harness) -> No
     assert history["turns"][0]["investigation_id"] is None
     assert history["supplements"] == []
     assert len(app.calls) == 1
+
+
+@pytest.mark.parametrize("stale_question", [False, True])
+@pytest.mark.parametrize("rollback_answer", [False, True])
+def test_waiting_question_can_be_answered_through_conversation_and_resume_original_investigation(app: Harness, stale_question: bool, rollback_answer: bool) -> None:
+    """普通输入回答持久问题，并由真实队列继续同一调查。"""
+    def tool(name: str, identity: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": identity, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}}]}
+
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    app.replies = [
+        tool("create_investigation", "create-wait", {"question": "发布后为何变慢？", "scope": "用户背景"}),
+        tool("ask_user", "ask-release", {"question": "发布发生在几点？", "missing_information_significance": "用于限定观测时间范围"}),
+        tool("submit_report", "report-answer", {"coverage": "用户提供的发布背景", "certainty": "inconclusive", "conclusion": "发布在14点，尚缺现场观测", "evidence": [], "alternatives": ["其他原因"], "gaps": ["缺少观测"], "recommendations": ["查询指标"], "risks": ["用户陈述不构成证据"], "recovery_status": "未验证"}),
+    ]
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "发布后服务慢").status_code == 202
+    investigation_id = app.history(conversation, "handed_off")["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] == "waiting_user":
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "waiting_user", detail
+    assert detail["waiting_question"]["question"] == "发布发生在几点？"
+    assert detail["waiting_question"]["missing_information_significance"] == "用于限定观测时间范围"
+    assert app.history(conversation)["active_investigation"]["waiting_question"] == detail["waiting_question"]
+    if stale_question:
+        assert app.replies is not None
+        app.replies.insert(0, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "另一会话仍能使用执行名额"}}]})
+        other = app.create()
+        assert app.send(other, "另一个普通问题").status_code == 202
+        assert app.history(other, "succeeded")["messages"][-1]["content"] == "另一会话仍能使用执行名额"
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "waiting_user"
+    calls_before_answer = len(app.calls)
+    threading.Event().wait(0.2)
+    assert len(app.calls) == calls_before_answer, "等待期间不得调用模型或压缩"
+    original_question_id = str(uuid4()) if stale_question else detail["waiting_question"]["id"]
+    answer_body = {"content": "发布在14点", "submission_id": str(uuid4()), "question_id": original_question_id, "investigation_id": investigation_id}
+    if rollback_answer:
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("CREATE FUNCTION reject_answer_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.status='waiting_user' AND NEW.status='queued' THEN RAISE EXCEPTION 'fixture rollback'; END IF; RETURN NEW; END $$")
+            conn.execute("CREATE CONSTRAINT TRIGGER reject_answer_commit AFTER UPDATE ON investigations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_answer_commit()")
+        rejected = app.client.post(f"/api/conversations/{conversation}/messages", json=answer_body)
+        assert rejected.status_code == 503, rejected.text
+        rolled_back = app.history(conversation)
+        assert rolled_back["active_investigation"]["status"] == "waiting_user"
+        assert rolled_back["supplements"] == []
+        assert all(message["content"] != "发布在14点" for message in rolled_back["messages"])
+        # A rolled-back real defer must not wake the Worker or consume another response.
+        threading.Event().wait(0.2)
+        assert len(app.calls) == calls_before_answer
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("DROP TRIGGER reject_answer_commit ON investigations")
+            conn.execute("DROP FUNCTION reject_answer_commit()")
+    received = app.client.post(f"/api/conversations/{conversation}/messages", json=answer_body)
+    assert received.status_code == 202, received.text
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive", detail
+    history = app.history(conversation)
+    assert len(history["turns"]) == 1
+    assert history["messages"][-1]["content"] == "发布在14点"
+    assert history["messages"][-1]["investigation_id"] == investigation_id
+    assert history["supplements"][0]["status"] == "included"
+    answer_result = next(json.loads(item["content"]) for item in app.calls[-1]["body"]["messages"] if item.get("tool_call_id") == "ask-release")
+    assert answer_result["status"] == ("supplement_received" if stale_question else "answered")
+    assert answer_result["submitted_question_id"] == original_question_id
+    assert not app.reply_overflow
 
 
 def test_message_during_open_investigation_is_pending_supplement(app: Harness) -> None:
@@ -1193,10 +1456,12 @@ def test_message_during_open_investigation_is_pending_supplement(app: Harness) -
     accepted = response.json()
     assert accepted == {"status": "pending_supplement", "user_message_id": accepted["user_message_id"], "investigation_id": str(investigation_id)}
     assert app.send(conversation, "请注意 14:00 开始出现超时", identity).json() == accepted
+    assert app.send(conversation, "再补充一个新情况", str(uuid4())).status_code == 409
     conflict = app.send(conversation, "冲突内容", identity)
     assert conflict.status_code == 409
     updated = app.history(conversation)
     assert len(updated["turns"]) == 1
+    assert len(updated["messages"]) == 2
     assert updated["messages"][-1]["content"] == "请注意 14:00 开始出现超时"
     assert updated["messages"][-1]["investigation_id"] == str(investigation_id)
     assert updated["supplements"][0]["status"] == "pending_supplement"

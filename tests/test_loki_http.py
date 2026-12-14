@@ -111,7 +111,9 @@ def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any
         assert len(evidence) == 2
         assert set(detail["report"]["evidence"]) == {item["id"] for item in evidence}
         assert {item["source"] for item in evidence} == {"loki"}
-        assert app.client.get(f"/api/investigations/{investigation_id}/evidence/{evidence[0]['id']}").status_code == 200
+        snapshots = {item["target"]: app.client.get(f"/api/investigations/{investigation_id}/evidence/{item['id']}").json() for item in evidence}
+        assert snapshots["logs"]["value"]["data"]["result"] == [{"stream": {"app": "api"}, "values": [["1700000000000000000", "timeout"]]}]
+        assert snapshots["stats"]["value"]["data"] == {"streams": 1, "entries": 1, "bytes": 7}
         assert len(fixture.calls) == 2
     finally:
         fixture.close()

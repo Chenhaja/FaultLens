@@ -4,8 +4,13 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from uuid import uuid4
+
+import httpx
+import psycopg
+import pytest
 
 from test_conversation_http import Harness, app
 
@@ -19,6 +24,12 @@ class PrometheusFixture:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 owner.calls.append(self.path)
+                if owner.on_request is not None:
+                    owner.on_request(self.path)
+                if owner.request_started is not None:
+                    owner.request_started.set()
+                if owner.release_request is not None:
+                    owner.release_request.wait(10)
                 if self.path.startswith("/api/v1/query"):
                     payload: Any = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"job": "api"}, "value": [1700000000, "1"]}]}, "warnings": [], "infos": []}
                 else:
@@ -33,6 +44,9 @@ class PrometheusFixture:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+        self.on_request: Any = None
+        self.request_started: threading.Event | None = None
+        self.release_request: threading.Event | None = None
         self.calls: list[str] = []
         self.payload: dict[str, Any] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -49,10 +63,93 @@ class PrometheusFixture:
         self.thread.join(timeout=2)
 
 
-def test_agent_prometheus_query_persists_evidence_and_history_read_does_not_requery(app: Harness) -> None:
+@pytest.mark.parametrize("cancel_first", [True, False], ids=["cancel-before-dispatch", "inflight-before-cancel"])
+def test_observation_dispatch_and_cancel_share_admission_gate(
+    app: Harness, cancel_first: bool,
+) -> None:
+    """Cancellation and observation dispatch are ordered at the public HTTP boundary."""
+    fixture = PrometheusFixture()
+    model_started, release_model = threading.Event(), threading.Event()
+    fixture.request_started, fixture.release_request = threading.Event(), threading.Event()
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    reply = {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+        "id": "gated-observation", "type": "function", "function": {"name": "prometheus_discover", "arguments": json.dumps({"operation": "label_names"})},
+    }]}}]}
+    app.replies = [lambda body: (model_started.set(), release_model.wait(10), reply)[-1]]
+    blocker = None
+    try:
+        app.start(worker=True)
+        created = app.client.post("/api/investigations", json={"question": "取消取证竞争", "submission_id": str(uuid4())})
+        assert created.status_code == 202, created.text
+        identifier = created.json()["id"]
+        assert model_started.wait(10)
+        if cancel_first:
+            blocker = psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"])
+            blocker.execute("LOCK TABLE investigation_tool_calls IN ACCESS EXCLUSIVE MODE")
+            blocker_pid = blocker.info.backend_pid
+            release_model.set()
+            deadline = time.monotonic() + 5
+            blocked = False
+            while time.monotonic() < deadline:
+                with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                    blocked = conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)) "
+                        "AND query LIKE 'SELECT tool_name,arguments,status,result FROM investigation_tool_calls%%')",
+                        (blocker_pid,),
+                    ).fetchone()[0]
+                if blocked:
+                    break
+                time.sleep(0.02)
+            assert blocked, "Worker did not reach the post-status, pre-dispatch database barrier"
+            assert fixture.calls == []
+        else:
+            release_model.set()
+            assert fixture.request_started.wait(10)
+            assert len(fixture.calls) == 1
+        cancelled = app.client.post(f"/api/investigations/{identifier}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling", cancelled.text
+        if blocker is not None:
+            blocker.rollback()
+            blocker.close()
+            blocker = None
+        fixture.release_request.set()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{identifier}").json()
+            if detail["status"] == "cancelled":
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "cancelled", detail
+        assert detail["report"] is None
+        assert len(app.calls) == 1 and not app.reply_overflow
+        assert len(fixture.calls) == (0 if cancel_first else 1), fixture.calls
+        assert len(detail["evidence"]) == (0 if cancel_first else 1)
+        if not cancel_first:
+            result = detail["tool_calls"][0]["result"]
+            assert result["returned_after_cancel"] is True and result["used_for_analysis"] is False
+            evidence_id = detail["evidence"][0]["id"]
+            assert app.client.get(f"/api/investigations/{identifier}/evidence/{evidence_id}").status_code == 200
+    finally:
+        release_model.set()
+        fixture.release_request.set()
+        if blocker is not None:
+            blocker.rollback()
+            blocker.close()
+        fixture.close()
+
+
+@pytest.mark.parametrize("retirement", ["expired", "capacity"])
+def test_agent_prometheus_query_persists_evidence_and_history_read_does_not_requery(app: Harness, retirement: str) -> None:
     fixture = PrometheusFixture()
     try:
+        fixture.payload = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"job": "api", "representative_label": "x" * 1024}, "value": [1700000000, "1"]}]}, "warnings": [], "infos": []}
         app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_EVIDENCE_RETENTION_SECONDS"] = "1" if retirement == "expired" else "3600"
+        app.env["FAULTLENS_EVIDENCE_RETENTION_MAX_BYTES"] = "2048" if retirement == "capacity" else str(536_870_912)
         app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
         app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
         app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
@@ -64,9 +161,9 @@ def test_agent_prometheus_query_persists_evidence_and_history_read_does_not_requ
             {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "query-prom", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up{job=\"api\"}", "mode": "instant"})},
             }]}}]},
-            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "report-prom", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-                    "coverage": "Prometheus 即时查询", "certainty": "inconclusive", "conclusion": "当前快照不足以确定原因", "evidence": [],
+                    "coverage": "Prometheus 即时查询", "certainty": "inconclusive", "conclusion": "当前快照不足以确定原因", "evidence": json.loads(body["messages"][-1]["content"])["evidence_ids"],
                     "alternatives": ["仍存在其他原因"], "gaps": ["缺少更长时间范围与目标映射"], "recommendations": ["补充区间查询"],
                     "risks": ["单点快照不能证明根因"], "recovery_status": "未验证",
                 })},
@@ -84,10 +181,11 @@ def test_agent_prometheus_query_persists_evidence_and_history_read_does_not_requ
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
-            if detail["status"] in {"completed_inconclusive", "failed"}:
+            assert "status" in detail, detail
+            if detail.get("status") in {"completed_inconclusive", "failed"}:
                 break
             time.sleep(0.05)
-        assert detail["status"] == "completed_inconclusive", detail
+        assert detail.get("status") == "completed_inconclusive", detail
         assert any(call["function"]["name"] == "prometheus_query" for call in app.calls[1]["body"]["tools"])
         assert len(fixture.calls) == 1
         evidence = app.client.get(f"/api/investigations/{investigation_id}/evidence")
@@ -97,10 +195,202 @@ def test_agent_prometheus_query_persists_evidence_and_history_read_does_not_requ
         snapshot = app.client.get(f"/api/investigations/{investigation_id}/evidence/{evidence_id}")
         assert snapshot.status_code == 200
         assert snapshot.json()["query"] == 'up{job="api"}'
+        assert snapshot.json()["value"]["data"]["result"] == [{"metric": {"job": "api", "representative_label": "x" * 1024}, "value": [1700000000, "1"]}]
+        assert app.client.get(f"/api/investigations/{uuid4()}/evidence/{evidence_id}").status_code == 404
+        if retirement == "expired":
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("UPDATE investigation_evidence SET executed_at=now()-interval '2 seconds' WHERE id=%s", (evidence_id,))
+        else:
+            filler_call_id = uuid4()
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute(
+                    "INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,'capacity-filler','prometheus_query','{}','succeeded','{}')",
+                    (filler_call_id, investigation_id),
+                )
+                conn.execute(
+                    "INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,executed_at,completeness,value,warnings,sensitive_processed) "
+                    "VALUES (%s,%s,%s,'prometheus','capacity-filler',now(),'complete',%s,'[]',true)",
+                    (uuid4(), investigation_id, filler_call_id, json.dumps({"padding": [str(uuid4()) for _ in range(100)]})),
+                )
+        deadline = time.monotonic() + 4
+        expired = None
+        while time.monotonic() < deadline:
+            expired = app.client.get(f"/api/investigations/{investigation_id}/evidence/{evidence_id}")
+            if expired.status_code == 410:
+                break
+            time.sleep(0.05)
+        assert expired is not None and expired.status_code == 410, expired.text if expired is not None else "not polled"
+        reason = "超过配置保留期限" if retirement == "expired" else "超过配置保留容量"
+        assert expired.json()["detail"] == "证据已清理：" + reason
+        evidence_after_cleanup = app.client.get(f"/api/investigations/{investigation_id}/evidence").json()["evidence"]
+        stale = next(item for item in evidence_after_cleanup if item["id"] == evidence_id)
+        assert stale["available"] is False
+        assert stale["unavailable_reason"] == retirement
+        old_report = app.client.get(f"/api/investigations/{investigation_id}").json()["report"]
+        assert old_report is not None
+        assert old_report["evidence"] == [evidence_id]
+        assert app.client.get(f"/api/investigations/{uuid4()}/evidence/{evidence_id}").status_code == 404
         assert app.client.get(f"/api/investigations/{investigation_id}/evidence/{uuid4()}").status_code == 404
+        assert len(fixture.calls) == 1
+        app.replies = [{"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "历史报告仅供参考"}}]}]
+        reference_conversation = app.create()
+        referenced = app.send(reference_conversation, "请解释历史调查", reference_ids=[investigation_id])
+        assert referenced.status_code == 202, referenced.text
+        reference_history = app.history(reference_conversation, "succeeded")
+        reference = next(message for message in reference_history["messages"] if message["role"] == "user")["references"][0]
+        assert reference["investigation_id"] == investigation_id
+        assert reference["report"]["evidence"] == [evidence_id]
+        assert {item["id"]: item for item in reference["evidence"]}[evidence_id] == {"id": evidence_id, "available": False, "unavailable_reason": retirement}
+        assert reference["report"]["conclusion"] == "当前快照不足以确定原因"
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["report"]["evidence"] == [evidence_id]
         assert len(fixture.calls) == 1
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize("retirement", ["expired", "capacity"])
+def test_report_retention_expires_independently_and_preserves_its_identity(app: Harness, retirement: str) -> None:
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.env["FAULTLENS_REPORT_RETENTION_SECONDS"] = "5" if retirement == "expired" else "3600"
+    app.env["FAULTLENS_REPORT_RETENTION_MAX_BYTES"] = "1" if retirement == "capacity" else str(134_217_728)
+    app.env["FAULTLENS_EVIDENCE_RETENTION_SECONDS"] = "3600"
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "create-report-retention", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "没有观测材料"})},
+        }]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "report-retention", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
+                "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
+                "risks": ["不构成根因确认"], "recovery_status": "未验证",
+            })},
+        }]}}]},
+    ]
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    handoff = app.history(conversation, "handed_off")
+    investigation_id = handoff["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail.get("status") in {"completed_inconclusive", "failed"}:
+            break
+        time.sleep(0.05)
+    assert detail["status"] == "completed_inconclusive", detail
+    assert detail["report_available"] is True
+    report_id = detail["report_id"]
+    app.replies = [{"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "引用报告的只读说明"}}]}]
+    reference_conversation = app.create()
+    referenced = app.send(reference_conversation, "解释被引用的报告", reference_ids=[investigation_id])
+    assert referenced.status_code == 202, referenced.text
+    reference_history = app.history(reference_conversation, "succeeded")
+    reference = next(message for message in reference_history["messages"] if message["role"] == "user")["references"][0]
+    assert reference["report_id"] == report_id
+    assert reference["report"]["conclusion"] == "现有信息不足以确定原因"
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["report_available"] is False:
+            break
+        time.sleep(0.05)
+    assert detail["report_id"] == report_id
+    assert detail["report"] is None
+    assert detail["report_unavailable_reason"] == retirement
+    reference_history = app.history(reference_conversation)
+    reference = next(message for message in reference_history["messages"] if message["role"] == "user")["references"][0]
+    assert reference["report_id"] == report_id
+    assert reference["report"] is None
+    assert reference["report_unavailable_reason"] == retirement
+
+
+
+def test_evidence_persistence_failure_is_visible_as_investigation_failure(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    try:
+        app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "create-save-failure", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "Prometheus"})},
+            }]}}]},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "query-save-failure", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+            }]}}]},
+        ]
+        app.start(worker=True)
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("CREATE FUNCTION reject_evidence_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test evidence persistence failure'; END $$")
+            conn.execute("CREATE TRIGGER reject_evidence_snapshot BEFORE INSERT ON investigation_evidence FOR EACH ROW EXECUTE FUNCTION reject_evidence_snapshot()")
+        conversation = app.create()
+        assert app.send(conversation, "服务为什么变慢？").status_code == 202
+        handoff = app.history(conversation, "handed_off")
+        investigation_id = handoff["turns"][0]["investigation_id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail.get("status") in {"failed", "completed_conclusive", "completed_inconclusive"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "failed", detail
+        assert detail["failure_code"] == "investigation_execution_failed"
+        assert detail["report"] is None
+        assert detail["evidence"] == []
+        assert len(fixture.calls) == 1
+    finally:
+        try:
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("DROP TRIGGER IF EXISTS reject_evidence_snapshot ON investigation_evidence")
+                conn.execute("DROP FUNCTION IF EXISTS reject_evidence_snapshot()")
+        except Exception:
+            pass
+        fixture.close()
+
+
+
+def test_evidence_read_auth_is_separate_from_model_egress_permission(app: Harness) -> None:
+    app.start()
+    created = app.client.post("/api/investigations", json={"question": "只读取已保存证据", "submission_id": str(uuid4())})
+    assert created.status_code == 202
+    investigation_id = created.json()["id"]
+    evidence_id = uuid4()
+    tool_call_id = uuid4()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(
+            "INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,'auth-seed','prometheus_query','{}','succeeded','{}')",
+            (tool_call_id, investigation_id),
+        )
+        conn.execute(
+            "INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_at,executed_at,query,completeness,value,warnings,sensitive_processed) "
+            "VALUES (%s,%s,%s,'prometheus','api',now(),now(),'up','complete',%s,'[]',true)",
+            (evidence_id, investigation_id, tool_call_id, json.dumps({"data": {"result": [{"value": [1700000000, "1"]}]}})),
+        )
+    app.env["FAULTLENS_MODEL_ALLOW_EGRESS"] = "false"
+    app.processes[0].terminate()
+    app.processes[0].wait(timeout=10)
+    app.spawn("api-egress-disabled", ["-m", "uvicorn", "faultlens.api:create_app", "--factory", "--host", "127.0.0.1", "--port", str(app.port), "--no-access-log"])
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            if app.client.get("/api/conversations").status_code == 200:
+                break
+        except httpx.TransportError:
+            pass
+        time.sleep(0.05)
+    else:
+        pytest.fail("egress-disabled API restart timed out " + app.log_text())
+    assert app.client.post("/api/investigations", json={"question": "不应发起模型调用", "submission_id": str(uuid4())}).status_code == 403
+    path = f"/api/investigations/{investigation_id}/evidence/{evidence_id}"
+    assert app.client.get(path).status_code == 200
+    assert app.client.get(path).json()["value"]["data"]["result"] == [{"value": [1700000000, "1"]}]
+    assert httpx.get(app.origin + path).status_code == 401
+    assert app.calls == []
 
 
 def test_cancel_during_investigation_model_call_blocks_new_observation(app: Harness) -> None:
@@ -185,6 +475,81 @@ def test_report_correction_cannot_start_new_prometheus_observation(app: Harness)
 
 
 
+@pytest.mark.parametrize("rollback_response", [False, True])
+def test_supplement_waits_for_entire_multi_tool_batch_and_saved_next_response(app: Harness, rollback_response: bool) -> None:
+    fixture = PrometheusFixture()
+    second_tool = threading.Event()
+    release_tools = threading.Event()
+    next_request = threading.Event()
+    release_response = threading.Event()
+    included_tool = threading.Event()
+    release_included_tool = threading.Event()
+    def observation(path: str) -> None:
+        if len(fixture.calls) == 3:
+            included_tool.set()
+            release_included_tool.wait(8)
+        if len(fixture.calls) == 2:
+            second_tool.set()
+            release_tools.wait(8)
+    def call(identity: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return {"id": identity, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+    def response(calls: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": calls}}]}
+    report = {"coverage": "两项查询及用户背景", "certainty": "inconclusive", "conclusion": "信息不足", "evidence": [], "alternatives": ["其他原因"], "gaps": ["缺少日志"], "recommendations": ["继续取证"], "risks": ["不证明根因"], "recovery_status": "未验证"}
+    try:
+        fixture.on_request = observation
+        app.env.update(FAULTLENS_PROMETHEUS_URL=fixture.url, FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768", FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS="10", FAULTLENS_MODEL_TIMEOUT_SECONDS="10")
+        app.replies = [
+            response([call("create-batch", "create_investigation", {"question": "服务慢", "scope": "指标"})]),
+            response([call("batch-one", "prometheus_query", {"query": "up", "mode": "instant"}), call("batch-two", "prometheus_query", {"query": "up + 1", "mode": "instant"})]),
+            lambda body: (next_request.set(), release_response.wait(8), response([call("batch-including-response", "prometheus_query", {"query": "up + 2", "mode": "instant"})]))[-1],
+            response([call("batch-report", "submit_report", report)]),
+        ]
+        app.start(worker=True)
+        conversation = app.create()
+        assert app.send(conversation, "服务慢").status_code == 202
+        investigation_id = app.history(conversation, "handed_off")["turns"][0]["investigation_id"]
+        assert second_tool.wait(8), app.log_text()
+        assert app.send(conversation, "第二个工具运行时补充").status_code == 202
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
+        assert len(app.calls) == 2
+        release_tools.set()
+        assert next_request.wait(8), app.log_text()
+        request_messages = app.calls[2]["body"]["messages"]
+        assert [item["tool_call_id"] for item in request_messages if item["role"] == "tool"] == ["create-batch", "batch-one", "batch-two"]
+        assert request_messages[-1]["content"] == "第二个工具运行时补充"
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
+        assert app.send(conversation, "请求冻结后再次补充").status_code == 409
+        if rollback_response:
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("CREATE FUNCTION reject_response_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.pending_tool_call->'tool_calls'->0->>'id'='batch-including-response' THEN RAISE EXCEPTION 'fixture response rollback'; END IF; RETURN NEW; END $$")
+                conn.execute("CREATE CONSTRAINT TRIGGER reject_response_commit AFTER UPDATE ON investigations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_response_commit()")
+        release_response.set()
+        if not rollback_response:
+            assert included_tool.wait(8), app.log_text()
+            assert app.history(conversation)["supplements"][0]["status"] == "included"
+            assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "running"
+            release_included_tool.set()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"completed_inconclusive", "failed"}:
+                break
+            threading.Event().wait(0.05)
+        assert detail["status"] == ("failed" if rollback_response else "completed_inconclusive"), detail
+        receipt = app.history(conversation)["supplements"][0]
+        assert receipt["status"] == ("not_included" if rollback_response else "included")
+        if rollback_response:
+            assert receipt["status_reason"] == "investigation_execution_failed"
+            assert receipt["inclusion_model_round"] is None
+        assert len(fixture.calls) == (2 if rollback_response else 3) and not app.reply_overflow
+    finally:
+        release_tools.set()
+        release_response.set()
+        release_included_tool.set()
+        fixture.close()
+
+
 def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: Harness) -> None:
     fixture = PrometheusFixture()
     request_started = threading.Event()
@@ -214,6 +579,9 @@ def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: 
             }]}}]},
         ]
         app.start(worker=True)
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("CREATE FUNCTION delay_report_delivery() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$")
+            conn.execute("CREATE TRIGGER delay_report_delivery BEFORE INSERT ON investigation_reports FOR EACH ROW EXECUTE FUNCTION delay_report_delivery()")
         conversation = app.create()
         assert app.send(conversation, "服务为什么变慢？").status_code == 202
         handoff = app.history(conversation, "handed_off")
@@ -225,6 +593,16 @@ def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: 
         assert supplement.status_code == 202, supplement.text
         assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
         release_request.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            receipt = app.history(conversation)["supplements"][0]
+            if detail["status"] == "running" and receipt["status"] == "included":
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "running", detail
+        assert receipt["status"] == "included"
+        assert receipt["inclusion_model_round"] == 2
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -236,11 +614,157 @@ def test_supplement_sent_during_model_request_is_included_after_tool_batch(app: 
         assert any(message.get("content") == "请注意 14:00 开始出现超时" for message in second_investigation_request["messages"])
         pending_history = app.history(conversation)
         assert pending_history["supplements"][0]["status"] == "included"
+        assert pending_history["supplements"][0]["inclusion_model_round"] == 2
+        assert pending_history["supplements"][0]["status_reason"] is None
         assert all(message.get("content") != "请注意 14:00 开始出现超时" for message in first_investigation_request["messages"])
         assert app.env["FAULTLENS_TEST_TOKENIZER_PATH"] == tokenizer
     finally:
         release_request.set()
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS delay_report_delivery ON investigation_reports")
+            conn.execute("DROP FUNCTION IF EXISTS delay_report_delivery()")
         fixture.close()
+
+
+def test_supplement_arriving_during_report_response_is_processed_before_completion(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    report_started = threading.Event()
+    release_report = threading.Event()
+    tokenizer = "D:/Repo/FaultLens/.local/deepseek-v41"
+    first_report = {"coverage": "Prometheus 查询及当前补充", "certainty": "inconclusive", "conclusion": "未纳入的草稿结论", "evidence": [], "alternatives": ["其他原因"], "gaps": ["缺少时间范围"], "recommendations": ["继续观察"], "risks": ["当前信息不足"], "recovery_status": "未验证"}
+    final_report = {**first_report, "conclusion": "依据补充后的结论"}
+    try:
+        app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+        app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = tokenizer
+        app.env["FAULTLENS_TOKENIZER_PATH"] = tokenizer
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-race", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "Prometheus"})}}]}}]},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "query-race", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})}}]}}]},
+            lambda body: (report_started.set(), release_report.wait(5), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "report-before-late-supplement", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(first_report)}}]}}]})[-1],
+            lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "report-after-late-supplement", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(final_report)}}]}}]},
+        ]
+        app.start(worker=True)
+        conversation = app.create()
+        assert app.send(conversation, "服务为什么变慢？").status_code == 202
+        handoff = app.history(conversation, "handed_off")
+        investigation_id = handoff["turns"][0]["investigation_id"]
+        assert report_started.wait(10)
+        supplement = app.send(conversation, "请注意 14:00 开始出现超时")
+        assert supplement.status_code == 202, supplement.text
+        release_report.set()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"completed_inconclusive", "failed"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
+        assert detail["report"]["conclusion"] == final_report["conclusion"]
+        followup_request = app.calls[-1]["body"]
+        assert any(message.get("content") == "请注意 14:00 开始出现超时" for message in followup_request["messages"])
+        assert len(fixture.calls) == 1
+        receipt = app.history(conversation)["supplements"][0]
+        assert receipt["status"] == "included"
+        assert receipt["inclusion_model_round"] == 3
+        app.replies = [{"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "这条输入属于普通会话处理"}}]}]
+        late_message = app.send(conversation, "报告完成后继续讨论另一问题")
+        assert late_message.status_code == 202
+        completed_history = app.history(conversation, "succeeded")
+        assert len(completed_history["supplements"]) == 1
+        assert completed_history["messages"][-2]["content"] == "报告完成后继续讨论另一问题"
+        assert completed_history["messages"][-2]["investigation_id"] is None
+    finally:
+        release_report.set()
+        fixture.close()
+
+
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_supplement_without_saved_model_response_is_marked_not_included(app: Harness, cancel_pending: bool) -> None:
+    request_started = threading.Event()
+    release_request = threading.Event()
+    tokenizer = "D:/Repo/FaultLens/.local/deepseek-v41"
+    try:
+        app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = tokenizer
+        app.env["FAULTLENS_TOKENIZER_PATH"] = tokenizer
+        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-failing-supplement", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "无观测材料"})}}]}}]},
+            lambda body: (request_started.set(), release_request.wait(5), {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "不完整的回答不能构成纳入回执"}}]})[-1],
+        ]
+        app.start(worker=True)
+        conversation = app.create()
+        assert app.send(conversation, "服务为什么变慢？").status_code == 202
+        handoff = app.history(conversation, "handed_off")
+        investigation_id = handoff["turns"][0]["investigation_id"]
+        assert request_started.wait(10)
+        assert app.send(conversation, "补充仍在运行，但模型响应将不完整").status_code == 202
+        if cancel_pending:
+            assert app.client.post(f"/api/investigations/{investigation_id}/cancel").status_code == 202
+        release_request.set()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"failed", "cancelled", "completed_inconclusive", "completed_conclusive"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == ("cancelled" if cancel_pending else "failed"), detail
+        receipt = app.history(conversation)["supplements"][0]
+        assert receipt["status"] == "not_included"
+        assert receipt["status_reason"] == ("investigation_cancelled" if cancel_pending else "missing_agent_report")
+        assert receipt["inclusion_model_round"] is None
+    finally:
+        release_request.set()
+
+
+def test_completion_commits_before_late_message_and_keeps_it_in_ordinary_conversation(app: Harness) -> None:
+    report = {"coverage": "无现场观测", "certainty": "inconclusive", "conclusion": "现有信息不足", "evidence": [], "alternatives": ["其他原因"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标"], "risks": ["不能确认根因"], "recovery_status": "未验证"}
+    report_call = {"id": "complete-first-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    ordinary_call = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "已在调查结束后作为普通消息处理"}}]}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-complete-first", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "没有观测材料"})}}]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [report_call]}}]},
+        ordinary_call,
+    ]
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.start(worker=True)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("CREATE FUNCTION delay_report_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$")
+        conn.execute("CREATE TRIGGER delay_report_commit BEFORE INSERT ON investigation_reports FOR EACH ROW EXECUTE FUNCTION delay_report_commit()")
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    handoff = app.history(conversation, "handed_off")
+    investigation_id = handoff["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 8
+    locked = False
+    while time.monotonic() < deadline:
+        try:
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("SELECT id FROM investigations WHERE id=%s FOR UPDATE NOWAIT", (investigation_id,))
+        except psycopg.errors.LockNotAvailable:
+            locked = True
+            break
+        time.sleep(0.01)
+    assert locked, "completion must hold the investigation row lock while inserting the report"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        late_submission = executor.submit(app.send, conversation, "调查结束后仍要讨论一个新问题")
+        response = late_submission.result(timeout=10)
+    assert response.status_code == 202, response.text
+    completed = app.history(conversation, "succeeded")
+    assert completed["turns"][-1]["status"] == "succeeded"
+    assert completed["supplements"] == []
+    late_message = next(message for message in completed["messages"] if message["content"] == "调查结束后仍要讨论一个新问题")
+    assert late_message["investigation_id"] is None
+    assert len(app.calls) == 3 and not app.reply_overflow
 
 
 def test_report_can_reference_returned_evidence_id_without_requery(app: Harness) -> None:
@@ -281,3 +805,98 @@ def test_report_can_reference_returned_evidence_id_without_requery(app: Harness)
         assert len(fixture.calls) == 1
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize("winner", ["cancel", "create"])
+def test_conversation_create_vs_cancel_ordering_uses_one_handoff_gate(app: Harness, winner: str) -> None:
+    model_started, release_model = threading.Event(), threading.Event()
+    app.replies = [lambda body: (model_started.set(), release_model.wait(10), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-vs-cancel", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "Prometheus"})}}]}}]})[-1]]
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    assert model_started.wait(10)
+    if winner == "cancel":
+        cancelled = app.client.post(f"/api/conversations/{conversation}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling"
+        release_model.set()
+        assert app.history(conversation, "cancelled")["turns"][-1]["investigation_id"] is None
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute("SELECT count(*) FROM investigations WHERE conversation_id=%s", (conversation,)).fetchone()[0] == 0
+        return
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], autocommit=True) as gate:
+        gate.execute("SELECT pg_advisory_lock(28001)")
+        gate.execute("CREATE FUNCTION pause_handoff_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(28001); RETURN NEW; END $$")
+        gate.execute("CREATE TRIGGER pause_handoff_insert AFTER INSERT ON investigations FOR EACH ROW WHEN (NEW.conversation_id IS NOT NULL) EXECUTE FUNCTION pause_handoff_insert()")
+        release_model.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            waiting = gate.execute("SELECT count(*) FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE 'INSERT INTO investigations%'").fetchone()[0]
+            if waiting == 1: break
+            time.sleep(0.02)
+        assert waiting == 1
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            cancelling = executor.submit(app.client.post, f"/api/conversations/{conversation}/cancel")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                blocked = gate.execute("SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'SELECT id FROM conversations WHERE id=%'").fetchone()[0]
+                if blocked: break
+                time.sleep(0.02)
+            assert blocked == 1 and not cancelling.done()
+            gate.execute("SELECT pg_advisory_unlock(28001)")
+            response = cancelling.result(timeout=10)
+        gate.execute("DROP TRIGGER pause_handoff_insert ON investigations")
+        gate.execute("DROP FUNCTION pause_handoff_insert()")
+    assert response.status_code == 202
+    history = app.history(conversation, "handed_off")
+    investigation_id = history["turns"][-1]["investigation_id"]
+    assert investigation_id and response.json().get("investigation_id") == investigation_id
+
+
+@pytest.mark.parametrize("winner", ["cancel", "complete"])
+def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: Harness, winner: str) -> None:
+    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "信息不足", "evidence": [], "alternatives": ["其他原因"], "gaps": ["缺少现场观测"], "recommendations": ["继续观察"], "risks": ["证据有限"], "recovery_status": "未验证"}
+    model_started, release_model = threading.Event(), threading.Event()
+    app.replies = [lambda body: (model_started.set(), release_model.wait(10), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "complete-vs-cancel", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]})[-1]]
+    app.start(worker=True)
+    created = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
+    assert created.status_code == 202
+    investigation_id = created.json()["id"]
+    assert model_started.wait(10)
+    if winner == "cancel":
+        cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling"
+        release_model.set()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] == "cancelled": break
+            time.sleep(0.05)
+        assert detail["status"] == "cancelled" and detail["report_id"] is None and detail["report"] is None
+        return
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], autocommit=True) as gate:
+        gate.execute("SELECT pg_advisory_lock(28002)")
+        gate.execute("CREATE FUNCTION pause_report_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(28002); RETURN NEW; END $$")
+        gate.execute("CREATE TRIGGER pause_report_insert AFTER INSERT ON investigation_reports FOR EACH ROW EXECUTE FUNCTION pause_report_insert()")
+        release_model.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            waiting = gate.execute("SELECT count(*) FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE 'INSERT INTO investigation_reports%'").fetchone()[0]
+            if waiting == 1: break
+            time.sleep(0.02)
+        assert waiting == 1
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            cancelling = executor.submit(app.client.post, f"/api/investigations/{investigation_id}/cancel")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                blocked = gate.execute("SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'SELECT id,status FROM investigations WHERE id=%'").fetchone()[0]
+                if blocked: break
+                time.sleep(0.02)
+            assert blocked == 1 and not cancelling.done()
+            gate.execute("SELECT pg_advisory_unlock(28002)")
+            response = cancelling.result(timeout=10)
+        gate.execute("DROP TRIGGER pause_report_insert ON investigation_reports")
+        gate.execute("DROP FUNCTION pause_report_insert()")
+    assert response.status_code == 202 and response.json()["status"] == "completed_inconclusive"
+    detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+    assert detail["status"] == "completed_inconclusive" and detail["report_id"] is not None
+    assert detail["report"]["conclusion"] == "信息不足"

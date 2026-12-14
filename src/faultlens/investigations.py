@@ -1,6 +1,8 @@
 """调查创建、状态转换和正式报告的唯一业务入口。"""
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -21,20 +23,87 @@ from faultlens.safety import SensitivePolicy, SensitiveFailure
 
 
 
-def pending_supplement_messages(pool: ConnectionPool[Any], investigation_id: UUID) -> list[dict[str, Any]]:
-    """读取调查尚未处理的原始补充，按会话消息序号稳定排序。
+def read_context_original(pool: ConnectionPool[Any], investigation_id: UUID, message_id: str, offset: int) -> dict[str, Any]:
+    """Read one bounded source only within its investigation or linked conversation."""
+    if type(offset) is not int or offset < 0:
+        raise ValueError("invalid message offset")
+    with pool.connection() as conn:
+        investigation = conn.execute("SELECT conversation_id FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
+        if investigation is None:
+            return {"message_id": message_id, "status": "unavailable"}
+        try:
+            source_id = UUID(message_id)
+        except ValueError:
+            source_id = None
+        if source_id is not None and investigation["conversation_id"] is not None:
+            result = conversations.read_context_message(pool, investigation["conversation_id"], source_id, offset)
+            if result.get("status") != "unavailable":
+                return result
+        row = conn.execute(
+            "SELECT message FROM investigation_context_originals WHERE investigation_id=%s AND id=%s",
+            (investigation_id, message_id),
+        ).fetchone()
+    message = row["message"] if row is not None else None
+    if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"} or not isinstance(message.get("content"), str):
+        return {"message_id": message_id, "status": "unavailable"}
+    content = message["content"]
+    end = min(len(content), offset + 1024)
+    return {"message_id": message_id, "source": message["role"], "content": content[offset:end],
+            "offset": offset, "next_offset": end if end < len(content) else None,
+            "complete": end >= len(content), "kind": "original_message"}
 
-    该 helper 不领取或改写回执；在当前模型响应及其工具动作结束后调用，
-    以避免把新输入插入已发送的模型请求。回执只有在正式产物持久化时才能收敛。
-    """
+
+def archive_context(conn: Any, investigation_id: UUID, messages: list[dict[str, Any]]) -> None:
+    """Keep immutable copies before compacted model context replaces them."""
+    for message in messages:
+        if message.get("role") in {"system", "tool"}:
+            continue
+        identity = str(message.get("id") or hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest())
+        conn.execute(
+            "INSERT INTO investigation_context_originals(investigation_id,id,message) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+            (investigation_id, identity, Jsonb(message)),
+        )
+
+
+def pending_supplement_messages(pool: ConnectionPool[Any], investigation_id: UUID) -> list[dict[str, Any]]:
+    """Read not-yet-included original supplement messages in conversation order."""
     with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT m.role,m.content,m.seq FROM investigation_supplements s "
+            "SELECT m.id AS user_message_id,m.role,m.content,m.seq FROM investigation_supplements s "
             "JOIN messages m ON m.id=s.user_message_id "
-            "WHERE s.investigation_id=%s ORDER BY m.seq",
+            "WHERE s.investigation_id=%s AND s.status='pending' ORDER BY m.seq",
             (investigation_id,),
         ).fetchall()
-        return [{"role": row["role"], "content": row["content"], "seq": row["seq"]} for row in rows]
+        return [dict(row) for row in rows]
+
+
+def freeze_supplements(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, supplement_message_ids: list[UUID], supplement_seq: int, messages: list[dict[str, Any]]) -> UUID | None:
+    """Bind pending supplements to the next model request before external I/O."""
+    with pool.connection() as conn:
+        with conn.transaction():
+            investigation = conn.execute(
+                "SELECT pending_supplement_request_id,status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE",
+                (investigation_id, job_id),
+            ).fetchone()
+            if investigation is None or investigation["status"] != "running":
+                raise ValueError("调查执行身份已失效")
+            if investigation["pending_supplement_request_id"] is not None:
+                return UUID(str(investigation["pending_supplement_request_id"]))
+            supplements = conn.execute(
+                "SELECT s.user_message_id FROM investigation_supplements s JOIN messages m ON m.id=s.user_message_id "
+                "WHERE s.investigation_id=%s AND s.status='pending' AND s.user_message_id=ANY(%s) ORDER BY m.seq FOR UPDATE OF s",
+                (investigation_id, supplement_message_ids),
+            ).fetchall()
+            if not supplements:
+                return None
+            request_id = uuid4()
+            ids = [row["user_message_id"] for row in supplements]
+            conn.execute(
+                "UPDATE investigation_supplements SET status='in_flight',request_id=%s WHERE user_message_id=ANY(%s)",
+                (request_id, ids),
+            )
+            conn.execute("UPDATE investigations SET pending_supplement_request_id=%s,model_context=%s,supplement_seq=GREATEST(supplement_seq,%s) WHERE id=%s", (request_id, Jsonb(messages), supplement_seq, investigation_id))
+            return request_id
 
 
 ASK_USER_TOOL = {
@@ -65,6 +134,8 @@ def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int
             row = conn.execute("SELECT status,model_context FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
             if row is None or row["status"] != "running":
                 raise ValueError("调查执行身份已失效")
+            if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1", (investigation_id,)).fetchone():
+                return "supplement_pending"
             waiting_question = {"id": question_id, "question": question, "missing_information_significance": significance, "tool_call_id": call_id}
             context = list(row["model_context"])
             context.append(assistant_message)
@@ -151,6 +222,8 @@ TEMPO_TOOLS = [
     {"type": "function", "function": {"name": "tempo_read_evidence", "description": "读取调查已保存的 Tempo 快照，不重新查询。", "parameters": {"type": "object", "properties": {"evidence_id": {"type": "string"}, "cursor": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["evidence_id"], "additionalProperties": False}}},
 ]
 TEMPO_TOOL_NAMES: tuple[str, ...] = ("tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence")
+
+TCP_TLS_TOOL = {"type": "function", "function": {"name": "tcp_tls_check", "description": "执行已由用户批准的单一主机和端口 TCP/TLS 连通性检查；不得扫描或尝试其他目标。", "parameters": {"type": "object", "properties": {"authorization_id": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer"}, "tls": {"type": "boolean"}}, "required": ["authorization_id", "host", "port", "tls"], "additionalProperties": False}}}
 
 PROMETHEUS_TOOLS = [
     {
@@ -399,6 +472,46 @@ def _saved_tool_result(conn: Any, investigation_id: UUID, model_round: int, call
     return dict(previous["result"])
 
 
+def _call_observation(
+    pool: ConnectionPool[Any], investigation_id: UUID,
+    failure: type[RuntimeError], operation: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Serialize local call creation with cancellation, never network under lock.
+
+    Like model admission, creation of the local task is the linearization point:
+    cancellation that wins the row gate prevents creation; a task created first
+    is in flight and may retain a compliant late result, excluded from analysis.
+
+    execute_* runs in an already-started Worker executor thread. Use a private
+    loop in THAT thread, not create_task(to_thread(operation)): another executor
+    queue after admission could start fresh synchronous HTTP work after cancel.
+    The task body runs the synchronous adapter directly, only after this short
+    transaction/connection has exited. It blocks only this observation thread,
+    not the Worker loop. Cancelling the outer to_thread await cannot stop that
+    thread; the existing result-save/late-cancel path must still finish.
+    """
+    async def invoke() -> dict[str, Any]:
+        return operation()
+
+    async def admit() -> dict[str, Any]:
+        calling: asyncio.Task[dict[str, Any]] | None = None
+        try:
+            with pool.connection() as conn:
+                state = conn.execute(
+                    "SELECT status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,),
+                ).fetchone()
+                if state is None or state["status"] != "running":
+                    raise failure("investigation_not_running")
+                calling = asyncio.create_task(invoke())
+            return await calling
+        finally:
+            # A failed transaction exit must not leave a scheduled HTTP task.
+            if calling is not None and not calling.done():
+                calling.cancel()
+
+    return asyncio.run(admit())
+
+
 def execute_prometheus_tool(
     pool: ConnectionPool[Any],
     investigation_id: UUID,
@@ -448,17 +561,17 @@ def execute_prometheus_tool(
         operation = args["operation"]
         start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
         if operation == "label_names":
-            raw = adapter.label_names(start=start, end=end)
+            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.label_names(start=start, end=end))
             target = "label_names"
         elif operation == "label_values":
             if not isinstance(args.get("label"), str):
                 raise ValueError("标签参数无效")
-            raw = adapter.label_values(args["label"], start=start, end=end)
+            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.label_values(args["label"], start=start, end=end))
             target = "label_values:" + args["label"]
         elif operation == "series":
             if not isinstance(args.get("match"), list) or not all(isinstance(value, str) for value in args["match"]):
                 raise ValueError("序列匹配参数无效")
-            raw = adapter.series(args["match"], start=start, end=end)
+            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.series(args["match"], start=start, end=end))
             target = "series"
         else:
             raise ValueError("发现操作无效")
@@ -469,12 +582,12 @@ def execute_prometheus_tool(
             raise ValueError("Prometheus 查询参数无效")
         if args["mode"] == "instant":
             at = _parse_time(args.get("at"))
-            raw = adapter.query(args["query"], at=at)
+            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.query(args["query"], at=at))
         else:
             start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
             if start is None or end is None or not isinstance(args.get("step_seconds"), (int, float)) or isinstance(args.get("step_seconds"), bool):
                 raise ValueError("区间查询参数无效")
-            raw = adapter.query_range(args["query"], start, end, timedelta(seconds=float(args["step_seconds"])))
+            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.query_range(args["query"], start, end, timedelta(seconds=float(args["step_seconds"]))))
         target, query = "query", args["query"]
     safe, count = policy.process(raw)
     evidence_id, call_record_id = uuid4(), uuid4()
@@ -556,10 +669,10 @@ def execute_loki_tool(
         args = _require_keys(arguments, {"operation"}, {"label", "start", "end"})
         start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
         if args["operation"] == "labels":
-            raw = adapter.labels(start=start, end=end)
+            raw = _call_observation(pool, investigation_id, LokiFailure, lambda: adapter.labels(start=start, end=end))
             target, query = "labels", None
         elif args["operation"] == "label_values" and isinstance(args.get("label"), str):
-            raw = adapter.label_values(args["label"], start=start, end=end)
+            raw = _call_observation(pool, investigation_id, LokiFailure, lambda: adapter.label_values(args["label"], start=start, end=end))
             target, query = "label_values:" + args["label"], None
         else:
             raise ValueError("Loki 发现操作无效")
@@ -574,10 +687,10 @@ def execute_loki_tool(
         if observed_start is None or observed_end is None:
             raise ValueError("Loki 查询时间范围无效")
         if tool_name == "loki_query_logs":
-            raw = adapter.query_logs(args["query"], observed_start, observed_end, limit=args.get("limit", settings.loki_max_entries), direction=args.get("direction", "backward"))
+            raw = _call_observation(pool, investigation_id, LokiFailure, lambda: adapter.query_logs(args["query"], observed_start, observed_end, limit=args.get("limit", settings.loki_max_entries), direction=args.get("direction", "backward")))
             target = "logs"
         else:
-            raw = adapter.query_stats(args["query"], observed_start, observed_end)
+            raw = _call_observation(pool, investigation_id, LokiFailure, lambda: adapter.query_stats(args["query"], observed_start, observed_end))
             target = "stats"
         query = args["query"]
     else:
@@ -790,12 +903,14 @@ def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
             row = conn.execute("SELECT id,status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "调查不存在")
-            if row["status"] == "queued":
+            if row["status"] in {"queued", "waiting_user", "recovering"}:
                 conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s", (investigation_id,))
                 row["status"] = "cancelled"
             elif row["status"] == "running":
                 conn.execute("UPDATE investigations SET status='cancelling' WHERE id=%s", (investigation_id,))
                 row["status"] = "cancelling"
+            if row["status"] in {"cancelling", "cancelled"}:
+                conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason='investigation_cancelled',request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (investigation_id,))
             return dict(row)
 
 
@@ -812,37 +927,47 @@ def claim(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, worker
             "UPDATE investigations SET status='running',worker_run_id=%s "
             "WHERE id=%s AND job_id=%s AND status IN ('queued','recovering') "
             "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL AND reconciled_at IS NULL) "
-            "RETURNING id,conversation_id,source_message_id,model_context,draft,pending_tool_call,model_round",
+            "RETURNING id,conversation_id,source_message_id,model_context,draft,pending_tool_call,model_round,supplement_seq,pending_supplement_request_id",
             (worker_run_id, investigation_id, job_id, worker_run_id),
         ).fetchone()
         return dict(row) if row is not None else None
 
 
 def save_pending_tool_call(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, call: dict[str, Any], model_round: int) -> None:
-    """Commit the exact complete model tool response before any external action."""
-    if model_round < 1 or not isinstance(call.get("tool_calls"), list) or len(call["tool_calls"]) != 1:
+    """Persist the complete response and inclusion receipts atomically."""
+    if model_round < 1 or not isinstance(call.get("tool_calls"), list) or not call["tool_calls"]:
         raise ValueError("调查工具调用无法可靠检查点化")
     with pool.connection() as conn:
         with conn.transaction():
+            request = conn.execute("SELECT pending_supplement_request_id FROM investigations WHERE id=%s AND job_id=%s AND status='running' FOR UPDATE", (investigation_id, job_id)).fetchone()
+            if request is None:
+                raise ValueError("调查工具检查点身份已失效")
+            request_id = request["pending_supplement_request_id"]
             row = conn.execute(
-                "UPDATE investigations SET pending_tool_call=%s,model_round=%s "
+                "UPDATE investigations SET pending_tool_call=%s,model_round=%s,pending_supplement_request_id=NULL "
                 "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL "
                 "RETURNING id",
                 (Jsonb(call), model_round, investigation_id, job_id),
             ).fetchone()
             if row is None:
                 raise ValueError("调查工具检查点身份已失效")
+            if request_id is not None:
+                conn.execute(
+                    "UPDATE investigation_supplements SET status='included',inclusion_model_round=%s,status_reason=NULL "
+                    "WHERE request_id=%s AND status='in_flight'",
+                    (model_round, request_id),
+                )
 
 
-def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], call_id: str) -> None:
-    """Commit the tool result context only after its business record is durable."""
+def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], call_id: str, supplement_seq: int = 0) -> None:
+    """Commit tool result context and its appended supplement cursor atomically."""
     with pool.connection() as conn:
         with conn.transaction():
             row = conn.execute(
-                "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,model_round=model_round+1 "
+                "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,model_round=model_round+1,supplement_seq=GREATEST(supplement_seq,%s) "
                 "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call->'tool_calls'->0->>'id'=%s "
                 "RETURNING id",
-                (Jsonb(messages), investigation_id, job_id, call_id),
+                (Jsonb(messages), supplement_seq, investigation_id, job_id, call_id),
             ).fetchone()
             if row is None:
                 raise ValueError("调查工具结果检查点身份不匹配")
@@ -855,12 +980,15 @@ def save_draft(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, d
 
 
 def fail(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, code: str, draft: Any) -> None:
-    """保存调查失败原因和 Agent 草稿，不构造替代报告。"""
+    """Save failure and explicit non-inclusion reasons for unprocessed supplements."""
     with pool.connection() as conn:
-        conn.execute("UPDATE investigations SET status='failed',failure_code=%s,failure_message=%s,draft=%s WHERE id=%s AND job_id=%s AND status='running'", (code, "调查未能交付有效报告（" + code + "）", Jsonb(draft) if draft is not None else None, investigation_id, job_id))
+        with conn.transaction():
+            updated = conn.execute("UPDATE investigations SET status='failed',failure_code=%s,failure_message=%s,draft=%s WHERE id=%s AND job_id=%s AND status='running' RETURNING id", (code, "调查未能交付有效报告（" + code + "）", Jsonb(draft) if draft is not None else None, investigation_id, job_id)).fetchone()
+            if updated is not None:
+                conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason=%s,request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (code, investigation_id))
 
 
-def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: dict[str, Any], material_ids: set[str]) -> UUID:
+def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: dict[str, Any], material_ids: set[str]) -> UUID | None:
     """原子登记已校验 Agent 报告并转换为相应完成状态。
 
     Args:
@@ -871,7 +999,7 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
         material_ids: 实际提供给 Agent 的可读材料 ID。
 
     Returns:
-        已登记的唯一报告标识。
+        已登记的唯一报告标识；存在尚未进入已保存模型响应的补充时返回 None。
 
     Raises:
         ValueError: 调查任务失效或报告不合法。
@@ -885,6 +1013,8 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
             row = conn.execute("SELECT status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
             if row is None or row["status"] != "running":
                 raise ValueError("调查执行身份已失效")
+            if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1", (investigation_id,)).fetchone():
+                return None
             conn.execute("INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)", (report_id, investigation_id, Jsonb(report)))
             conn.execute("UPDATE investigations SET status=%s,draft=NULL WHERE id=%s AND job_id=%s AND status='running'", (status, investigation_id, job_id))
     return report_id
@@ -928,9 +1058,9 @@ def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_i
     if tool_name == "tempo_discover":
         args = _require_keys(arguments, {"operation"}, {"tag"})
         if args["operation"] == "tags":
-            raw, target = adapter.tags(), "tags"
+            raw, target = _call_observation(pool, investigation_id, TempoFailure, adapter.tags), "tags"
         elif args["operation"] == "tag_values" and isinstance(args.get("tag"), str):
-            raw, target = adapter.tag_values(args["tag"]), "tag_values:" + args["tag"]
+            raw, target = _call_observation(pool, investigation_id, TempoFailure, lambda: adapter.tag_values(args["tag"])), "tag_values:" + args["tag"]
         else:
             raise ValueError("Tempo 发现操作无效")
         query = None
@@ -940,10 +1070,10 @@ def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_i
         if start is None or end is None:
             raise ValueError("Tempo 搜索时间无效")
         query = args["query"]
-        raw, target = adapter.search(query, start, end, limit=args.get("limit", 20)), "search"
+        raw, target = _call_observation(pool, investigation_id, TempoFailure, lambda: adapter.search(args["query"], start, end, limit=args.get("limit", 20))), "search"
     elif tool_name == "tempo_read_trace":
         args = _require_keys(arguments, {"trace_id"}, set())
-        raw, target, query = adapter.trace(args["trace_id"]), "trace:" + args["trace_id"], None
+        raw, target, query = _call_observation(pool, investigation_id, TempoFailure, lambda: adapter.trace(args["trace_id"])), "trace:" + args["trace_id"], None
     else:
         raise ValueError("Tempo 工具参数无效")
     safe, count = policy.process(raw)
@@ -963,13 +1093,98 @@ def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_i
     return result
 
 
+def saved_tcp_tls_result(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, arguments: dict[str, Any], *, model_round: int) -> dict[str, Any] | None:
+    """Reuse the formal tool outcome before any authorization or network work."""
+    with pool.connection() as conn:
+        return _saved_tcp_tls_result(conn, investigation_id, model_round, call_id, arguments)
+
+
+def _saved_tcp_tls_result(conn: Any, investigation_id: UUID, model_round: int, call_id: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Denied, failed and interrupted outcomes are terminal too, never retry them."""
+    previous = conn.execute("SELECT tool_name,arguments,result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
+    if previous is None:
+        return None
+    if previous["tool_name"] != "tcp_tls_check" or previous["arguments"] != arguments or previous["result"] is None:
+        raise ValueError("已保存的工具调用与恢复请求不匹配")
+    return dict(previous["result"])
+
+
+def record_tcp_tls_evidence(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, arguments: dict[str, Any], result: dict[str, Any], *, model_round: int) -> str:
+    """Persist a bounded TCP/TLS check outcome as investigation evidence."""
+    evidence_id, tool_record_id = uuid4(), uuid4()
+    safe_value: dict[str, Any] = {key: result[key] for key in ("status", "host", "port", "tls", "outcome", "error_code", "network_view", "pinned_address", "observed_at") if key in result}
+    safe_value["evidence_ids"] = [str(evidence_id)]
+    status = "succeeded" if result.get("status") == "succeeded" else "failed"
+    completeness = "complete" if status == "succeeded" else "failed"
+    with pool.connection() as conn:
+        with conn.transaction():
+            state = conn.execute("SELECT status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
+            previous = _saved_tcp_tls_result(conn, investigation_id, model_round, call_id, arguments)
+            if previous is not None:
+                return str(previous["evidence_ids"][0])
+            if state is None or state["status"] not in {"running", "cancelling", "cancelled"}:
+                raise ValueError("investigation_not_running")
+            if state["status"] != "running":
+                safe_value.update(returned_after_cancel=True, used_for_analysis=False)
+                status = "cancelled"
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,'tcp_tls_check',%s,%s,%s)", (tool_record_id, investigation_id, model_round, call_id, Jsonb(arguments), status, Jsonb(safe_value)))
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,query,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'tcp_tls',%s,%s,%s,%s,'[]'::jsonb,false)", (evidence_id, investigation_id, tool_record_id, f"{safe_value.get('host', 'unknown')}:{safe_value.get('port', '')}", "TCP/TLS connectivity check", completeness, Jsonb(safe_value)))
+    return str(evidence_id)
+
+
+def saved_http_health_result(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, arguments: dict[str, Any], *, model_round: int) -> dict[str, Any] | None:
+    """Replay a saved HTTP result only for its exact durable call identity."""
+    with pool.connection() as conn:
+        previous = conn.execute("SELECT tool_name,arguments,result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
+    if previous is None:
+        return None
+    if previous["tool_name"] != "http_health_check" or previous["arguments"] != arguments or previous["result"] is None:
+        raise ValueError("saved HTTP health call does not match recovery request")
+    return dict(previous["result"])
+
+
+def record_http_health_evidence(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, arguments: dict[str, Any], result: dict[str, Any], *, model_round: int) -> str:
+    """Persist an HTTP outcome without accepting or storing response-body data."""
+    safe_value: dict[str, Any] = {key: result[key] for key in ("status", "status_code", "elapsed_ms", "body_bytes", "body_complete", "headers", "redirected", "network_view", "observed_at", "error_code") if key in result}
+    evidence_id, tool_record_id = uuid4(), uuid4()
+    safe_value["evidence_ids"] = [str(evidence_id)]
+    status = "succeeded" if result.get("status") == "succeeded" else "failed"
+    with pool.connection() as conn:
+        with conn.transaction():
+            previous = _saved_http_health_result(conn, investigation_id, model_round, call_id, arguments)
+            if previous is not None:
+                return str(previous["evidence_ids"][0])
+            state = conn.execute("SELECT status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
+            if state is None or state["status"] not in {"running", "cancelling", "cancelled"}:
+                raise ValueError("investigation_not_running")
+            if state["status"] != "running":
+                safe_value.update(returned_after_cancel=True, used_for_analysis=False)
+                status = "cancelled"
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,'http_health_check',%s,%s,%s)", (tool_record_id, investigation_id, model_round, call_id, Jsonb(arguments), status, Jsonb(safe_value)))
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,query,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'http_health',%s,%s,%s,%s,'[]'::jsonb,false)", (evidence_id, investigation_id, tool_record_id, "authorized HTTP health target", "HTTP health check", "complete" if status == "succeeded" else "failed", Jsonb(safe_value)))
+    return str(evidence_id)
+
+
+def _saved_http_health_result(conn: Any, investigation_id: UUID, model_round: int, call_id: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    previous = conn.execute("SELECT tool_name,arguments,result FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s", (investigation_id, model_round, call_id)).fetchone()
+    if previous is None:
+        return None
+    if previous["tool_name"] != "http_health_check" or previous["arguments"] != arguments or previous["result"] is None:
+        raise ValueError("saved HTTP health call does not match recovery request")
+    return dict(previous["result"])
+
+
 def evidence_detail(pool: ConnectionPool[Any], investigation_id: UUID, evidence_id: UUID) -> dict[str, Any]:
-    """读取已保存证据快照；不会重新查询 Prometheus。"""
+    """Read a saved evidence snapshot without re-querying the source."""
     with pool.connection() as conn:
         row = conn.execute("SELECT id,investigation_id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,value,warnings,sensitive_processed FROM investigation_evidence WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
-        if row is None:
-            raise HTTPException(404, "证据不存在")
-        return dict(row)
+        if row is not None:
+            return dict(row)
+        retired = conn.execute("SELECT reason FROM investigation_evidence_retired WHERE id=%s AND investigation_id=%s", (evidence_id, investigation_id)).fetchone()
+        if retired is not None:
+            reason = "超过配置保留期限" if retired["reason"] == "expired" else "超过配置保留容量"
+            raise HTTPException(410, "证据已清理：" + reason)
+        raise HTTPException(404, "证据不存在")
 
 
 def evidence_listing(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
@@ -977,7 +1192,7 @@ def evidence_listing(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[
     with pool.connection() as conn:
         if conn.execute("SELECT id FROM investigations WHERE id=%s", (investigation_id,)).fetchone() is None:
             raise HTTPException(404, "调查不存在")
-        rows = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
+        rows = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed,true AS available,NULL::text AS unavailable_reason FROM investigation_evidence WHERE investigation_id=%s UNION ALL SELECT id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,expired_at,NULL,NULL,NULL,'[]'::jsonb,false,false,reason FROM investigation_evidence_retired WHERE investigation_id=%s ORDER BY executed_at NULLS LAST,id", (investigation_id, investigation_id)).fetchall()
         return {"investigation_id": investigation_id, "evidence": rows}
 
 
@@ -995,11 +1210,57 @@ def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
         HTTPException: 调查不存在。
     """
     with pool.connection() as conn:
-        row = conn.execute("SELECT i.id,i.conversation_id,i.source_message_id,i.status,i.waiting_question,i.failure_code,i.failure_message,i.draft,r.id AS report_id,r.content AS report FROM investigations i LEFT JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id=%s", (investigation_id,)).fetchone()
+        row = conn.execute("SELECT i.id,i.conversation_id,i.source_message_id,i.status,i.waiting_question,i.failure_code,i.failure_message,i.draft,COALESCE(r.id,rr.id) AS report_id,r.content AS report,rr.reason AS report_retired_reason FROM investigations i LEFT JOIN investigation_reports r ON r.investigation_id=i.id LEFT JOIN investigation_reports_retired rr ON rr.investigation_id=i.id WHERE i.id=%s", (investigation_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "调查不存在")
         result = dict(row)
+        result["report_available"] = result["report"] is not None
+        result["report_unavailable_reason"] = result.pop("report_retired_reason")
         result["related_investigations"] = conn.execute("SELECT referenced_investigation_id,source_message_id FROM investigation_reference_lineage WHERE investigation_id=%s ORDER BY referenced_investigation_id", (investigation_id,)).fetchall()
         result["tool_calls"] = conn.execute("SELECT id,call_id,model_round,tool_name,status,result,created_at,completed_at FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY created_at,id", (investigation_id,)).fetchall()
-        result["evidence"] = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed FROM investigation_evidence WHERE investigation_id=%s ORDER BY executed_at,id", (investigation_id,)).fetchall()
+        result["evidence"] = conn.execute("SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,executed_at,query,unit,completeness,warnings,sensitive_processed,true AS available,NULL::text AS unavailable_reason FROM investigation_evidence WHERE investigation_id=%s UNION ALL SELECT id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,expired_at,NULL,NULL,NULL,'[]'::jsonb,false,false,reason FROM investigation_evidence_retired WHERE investigation_id=%s ORDER BY executed_at NULLS LAST,id", (investigation_id, investigation_id)).fetchall()
         return result
+
+
+def cleanup_evidence(pool: ConnectionPool[Any], retention_seconds: int, max_bytes: int) -> int:
+    """清理超期或超全局保留容量的快照，并保留无敏感内容的失效标记。"""
+    with pool.connection() as conn:
+        result = conn.execute(
+            "WITH ranked AS ("
+            "SELECT id,investigation_id,executed_at,"
+            "sum(pg_column_size(value)) OVER (ORDER BY executed_at DESC,id DESC) AS retained_bytes "
+            "FROM investigation_evidence"
+            "), retired AS ("
+            "SELECT id,investigation_id,CASE WHEN executed_at < now()-make_interval(secs => %s) "
+            "THEN 'expired' ELSE 'capacity' END AS reason FROM ranked "
+            "WHERE executed_at < now()-make_interval(secs => %s) OR retained_bytes > %s"
+            "), saved AS ("
+            "INSERT INTO investigation_evidence_retired(id,investigation_id,reason) "
+            "SELECT id,investigation_id,reason FROM retired ON CONFLICT(id) DO NOTHING RETURNING id"
+            ") DELETE FROM investigation_evidence e USING saved s WHERE e.id=s.id",
+            (retention_seconds, retention_seconds, max_bytes),
+        )
+        return int(result.rowcount)
+
+
+def cleanup_reports(pool: ConnectionPool[Any], retention_seconds: int, max_bytes: int) -> int:
+    """按独立期限和容量清理报告，保留其身份和清理原因。"""
+    with pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("SELECT set_config('faultlens.retention_cleanup','on',true)")
+            result = conn.execute(
+                "WITH ranked AS ("
+                "SELECT id,investigation_id,created_at,"
+                "sum(pg_column_size(content)) OVER (ORDER BY created_at DESC,id DESC) AS retained_bytes "
+                "FROM investigation_reports"
+                "), retired AS ("
+                "SELECT id,investigation_id,CASE WHEN created_at < now()-make_interval(secs => %s) "
+                "THEN 'expired' ELSE 'capacity' END AS reason FROM ranked "
+                "WHERE created_at < now()-make_interval(secs => %s) OR retained_bytes > %s"
+                "), saved AS ("
+                "INSERT INTO investigation_reports_retired(id,investigation_id,reason) "
+                "SELECT id,investigation_id,reason FROM retired ON CONFLICT(id) DO NOTHING RETURNING id"
+                ") DELETE FROM investigation_reports r USING saved s WHERE r.id=s.id",
+                (retention_seconds, retention_seconds, max_bytes),
+            )
+            return int(result.rowcount)

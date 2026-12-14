@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { subscribe, SubscriptionError } from './realtime';
 
 interface ConversationSummary { id: string; created_at: string }
-interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport }[] }
+interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport | null; report_unavailable_reason: 'expired' | 'capacity' | null; evidence: { id: string; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }[] }[] }
 interface Turn {
   id: string;
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'handed_off';
@@ -16,11 +16,25 @@ interface Turn {
   attempt_id: string | null;
   investigation_id: string | null;
 }
-interface Conversation { id: string; messages: Message[]; turns: Turn[]; cursor: string }
+interface WaitingQuestion { id: string; question: string; missing_information_significance: string }
+interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; cursor: string }
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string; recovery_judgment?: { criterion_source: string; scope: string; status: 'met' | 'not_met' | 'insufficient'; evidence: string[] } }
 interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
-interface InvestigationEvidence { id: string; source: string; target: string; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string; warnings: string[]; sensitive_processed: boolean }
-interface Investigation { id: string; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
+interface InvestigationEvidence { id: string; source: string | null; target: string | null; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string | null; warnings: string[]; sensitive_processed: boolean | null; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }
+interface Investigation { id: string; waiting_question?: WaitingQuestion | null; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; report_available: boolean; report_unavailable_reason: 'expired' | 'capacity' | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
+interface TcpTlsLimits {
+  max_tls_input_bytes: number;
+  max_tls_output_bytes: number;
+  operational_deadline_seconds: number;
+  max_concurrent_checks_per_investigation: number;
+  max_attempts_per_target: number;
+  max_attempts_per_investigation: number;
+  min_attempt_interval_per_target_seconds: number;
+  min_attempt_interval_per_investigation_seconds: number;
+}
+interface TcpTlsAuthorization { id: string; host: string; port: number; tls: boolean; created_at: string; revoked_at: string | null; status: string | null; result: Record<string, unknown> | null; checked_at: string | null }
+interface HttpHealthSpec { purpose: string; method: 'GET' | 'HEAD'; scheme: 'http' | 'https'; host: string; port: number; path: string; parameters: [string, string][]; execution_view: 'worker'; credential_ref: string | null; fingerprint: string }
+interface HttpHealthAuthorization { id: string; spec: HttpHealthSpec; fingerprint: string; created_at: string; revoked_at: string | null }
 interface ReferenceCandidate { id: string; status: string; report_id: string; report: InvestigationReport }
 interface PrometheusCapabilities { configured: boolean; tools: string[]; limits: { timeout_seconds: number; max_response_bytes: number; max_range_seconds: number; max_points: number } | null }
 interface LokiCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_entries: number; max_points: number } | null }
@@ -47,6 +61,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const detail = body && typeof body === 'object' && 'detail' in body ? body.detail : null;
     throw new RequestError(typeof detail === 'string' ? detail : `请求未确认（${response.status}），草稿已保留。`, response.status);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
@@ -96,6 +111,22 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(initialSelection);
   const [investigationId, setInvestigationId] = useState<string | null>(initialInvestigation);
   const [investigation, setInvestigation] = useState<Investigation | null>(null);
+  const [tcpAuthorizations, setTcpAuthorizations] = useState<TcpTlsAuthorization[]>([]);
+  const [tcpLimits, setTcpLimits] = useState<TcpTlsLimits | null>(null);
+  const [tcpHost, setTcpHost] = useState('');
+  const [tcpPort, setTcpPort] = useState('');
+  const [tcpTls, setTcpTls] = useState(false);
+  const [httpAuthorizations, setHttpAuthorizations] = useState<HttpHealthAuthorization[]>([]);
+  const [httpPurpose, setHttpPurpose] = useState('');
+  const [httpMethod, setHttpMethod] = useState<'GET' | 'HEAD'>('GET');
+  const [httpScheme, setHttpScheme] = useState<'http' | 'https'>('https');
+  const [httpHost, setHttpHost] = useState('');
+  const [httpPort, setHttpPort] = useState('443');
+  const [httpPath, setHttpPath] = useState('/');
+  const [httpParameters, setHttpParameters] = useState('');
+  const [httpSafetyConfirmed, setHttpSafetyConfirmed] = useState(false);
+  const [waitingAnswer, setWaitingAnswer] = useState('');
+  const waitingQuestionIdentity = useRef<string | null>(null);
   const [referenceCandidates, setReferenceCandidates] = useState<ReferenceCandidate[]>([]);
   const [referenceIds, setReferenceIds] = useState<string[]>([]);
   const [directInvestigation, setDirectInvestigation] = useState(false);
@@ -117,7 +148,8 @@ export default function App() {
   const refresh = useRef<{ id: string; read: () => Promise<void> } | null>(null);
   const viewGeneration = useRef(0);
   const draft = selected ? drafts[selected] ?? '' : '';
-  const active = conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false;
+  const active = (conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false)
+    || (conversation?.supplements.some(receipt => receipt.status === 'pending_supplement') ?? false);
 
   useEffect(() => {
     let stopped = false;
@@ -171,7 +203,7 @@ export default function App() {
         if (stopped) return;
         if (result.id !== id) throw new SubscriptionError('调查详情身份不匹配。');
         setInvestigation(result);
-        if (result.status === 'queued' || result.status === 'running' || result.status === 'recovering') timer = setTimeout(() => void readInvestigation(), 500);
+        if (result.status === 'queued' || result.status === 'running' || result.status === 'recovering' || result.status === 'cancelling') timer = setTimeout(() => void readInvestigation(), 500);
       } catch (cause) {
         if (!stopped) setError(cause instanceof Error ? cause.message : '调查详情读取失败。');
       }
@@ -179,6 +211,72 @@ export default function App() {
     void readInvestigation();
     return () => { stopped = true; clearTimeout(timer); };
   }, [investigationId, reload]);
+
+  useEffect(() => {
+    if (investigation === null) return;
+    const identity = `${investigationId}:${investigation.waiting_question?.id ?? ''}`;
+    if (waitingQuestionIdentity.current !== identity) {
+      waitingQuestionIdentity.current = identity;
+      setWaitingAnswer('');
+    }
+  }, [investigationId, investigation?.waiting_question?.id]);
+
+  useEffect(() => {
+    setWaitingAnswer('');
+    setTcpHost('');
+    setTcpPort('');
+    setTcpTls(false);
+    setHttpPurpose(''); setHttpMethod('GET'); setHttpScheme('https'); setHttpHost(''); setHttpPort('443'); setHttpPath('/'); setHttpParameters(''); setHttpSafetyConfirmed(false);
+    setHttpPurpose(''); setHttpMethod('GET'); setHttpScheme('https'); setHttpHost(''); setHttpPort('443'); setHttpPath('/'); setHttpParameters(''); setHttpSafetyConfirmed(false);
+  }, [investigationId]);
+
+  useEffect(() => {
+    setTcpAuthorizations([]);
+    setTcpLimits(null);
+    if (!investigationId) return;
+    let stopped = false;
+    request<{ checks: TcpTlsAuthorization[]; limits?: TcpTlsLimits | null }>(`/api/investigations/${encodeURIComponent(investigationId)}/tcp-tls-authorizations`)
+      .then(result => { if (!stopped) { setTcpAuthorizations(result.checks); setTcpLimits(result.limits ?? null); } })
+      .catch((cause: Error) => { if (!stopped) setError(cause.message); });
+    return () => { stopped = true; };
+  }, [investigationId, reload]);
+
+  useEffect(() => {
+    let stopped = false;
+    const pending = tcpAuthorizations.some(item => item.status === 'running')
+      || (investigation !== null && ['queued', 'running', 'recovering', 'cancelling'].includes(investigation.status));
+    if (!investigationId || !pending) return;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await request<{ checks: TcpTlsAuthorization[]; limits?: TcpTlsLimits | null }>(`/api/investigations/${encodeURIComponent(investigationId)}/tcp-tls-authorizations`);
+        if (!stopped) { setTcpAuthorizations(result.checks); setTcpLimits(result.limits ?? null); }
+      } catch (cause) { if (!stopped) setError(cause instanceof Error ? cause.message : 'TCP/TLS 检查状态读取失败。'); }
+    }, 500);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [investigationId, investigation?.status, tcpAuthorizations]);
+
+  useEffect(() => {
+    setHttpAuthorizations([]);
+    if (!investigationId) return;
+    let stopped = false;
+    request<{ authorizations: HttpHealthAuthorization[] }>(`/api/investigations/${encodeURIComponent(investigationId)}/http-health-authorizations`)
+      .then(result => { if (!stopped) setHttpAuthorizations(result.authorizations); })
+      .catch((cause: Error) => { if (!stopped) setError(cause.message); });
+    return () => { stopped = true; };
+  }, [investigationId, reload]);
+
+  useEffect(() => {
+    const pending = investigation !== null && ['queued', 'running', 'recovering', 'cancelling'].includes(investigation.status);
+    if (!investigationId || !pending) return;
+    let stopped = false;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await request<{ authorizations: HttpHealthAuthorization[] }>(`/api/investigations/${encodeURIComponent(investigationId)}/http-health-authorizations`);
+        if (!stopped) setHttpAuthorizations(result.authorizations);
+      } catch (cause) { if (!stopped) setError(cause instanceof Error ? cause.message : 'HTTP 检查状态读取失败。'); }
+    }, 500);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [investigationId, investigation?.status, httpAuthorizations]);
 
   useEffect(() => {
     setConversation(null);
@@ -375,6 +473,77 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
+  async function answerWaitingQuestion(event: FormEvent) {
+    event.preventDefault();
+    const question = investigation?.waiting_question;
+    if (!investigationId || investigation?.id !== investigationId || investigation.status !== 'waiting_user' || !question || busy || !waitingAnswer.trim()) return;
+    const id = investigationId;
+    setBusy(true); setError('');
+    try {
+      await request(`/api/investigations/${encodeURIComponent(id)}/answer`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question_id: question.id, answer: waitingAnswer }),
+      });
+      if (initialInvestigation() === id) { setWaitingAnswer(''); setReload(current => current + 1); }
+    } catch (cause) {
+      if (initialInvestigation() === id) setError(cause instanceof Error ? cause.message : '回答未确认，请重新读取当前问题。');
+    } finally { setBusy(false); }
+  }
+
+  async function approveTcpTls(event: FormEvent) {
+    event.preventDefault();
+    if (!investigationId || busy || !tcpHost.trim() || !tcpPort) return;
+    setBusy(true); setError('');
+    try {
+      await request(`/api/investigations/${encodeURIComponent(investigationId)}/tcp-tls-authorizations`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: tcpHost, port: Number(tcpPort), tls: tcpTls }),
+      });
+      setTcpHost(''); setTcpPort(''); setTcpTls(false);
+      setReload(current => current + 1);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'TCP/TLS 授权未确认。'); }
+    finally { setBusy(false); }
+  }
+
+  async function revokeTcpTls(authorizationId: string) {
+    if (!investigationId || busy) return;
+    setBusy(true); setError('');
+    try {
+      await request(`/api/investigations/${encodeURIComponent(investigationId)}/tcp-tls-authorizations/${encodeURIComponent(authorizationId)}`, { method: 'DELETE' });
+      setReload(current => current + 1);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'TCP/TLS 撤销未确认。'); }
+    finally { setBusy(false); }
+  }
+
+  async function approveHttpHealth(event: FormEvent) {
+    event.preventDefault();
+    if (!investigationId || busy || !httpPurpose.trim() || !httpHost.trim() || !httpPath.startsWith('/') || !httpPort || !httpSafetyConfirmed) return;
+    setBusy(true); setError('');
+    try {
+      const parameters = httpParameters.trim() ? httpParameters.split('&').map(item => {
+        const separator = item.indexOf('=');
+        return [decodeURIComponent(separator < 0 ? item : item.slice(0, separator)), decodeURIComponent(separator < 0 ? '' : item.slice(separator + 1))] as [string, string];
+      }) : [];
+      await request(`/api/investigations/${encodeURIComponent(investigationId)}/http-health-authorizations`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ purpose: httpPurpose, safety_confirmed: true, method: httpMethod, scheme: httpScheme, host: httpHost, port: Number(httpPort), path: httpPath, parameters, credential_ref: null }),
+      });
+      setHttpPurpose(''); setHttpHost(''); setHttpParameters(''); setHttpSafetyConfirmed(false);
+      setReload(current => current + 1);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'HTTP 检查授权未确认。'); }
+    finally { setBusy(false); }
+  }
+
+  async function revokeHttpHealth(authorizationId: string) {
+    if (!investigationId || busy) return;
+    setBusy(true); setError('');
+    try {
+      await request(`/api/investigations/${encodeURIComponent(investigationId)}/http-health-authorizations/${encodeURIComponent(authorizationId)}`, { method: 'DELETE' });
+      setReload(current => current + 1);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'HTTP 授权撤销未确认。'); }
+    finally { setBusy(false); }
+  }
+
   async function cancelInvestigation() {
     if (!investigationId || busy || !['queued', 'running'].includes(investigation?.status ?? '')) return;
     setBusy(true); setError('');
@@ -405,7 +574,10 @@ export default function App() {
     setBusy(true);
     setError('');
     try {
-      const digest = await contentDigest(`${submitted}\\0${referenceIds.slice().sort().join(',')}`);
+      const waiting = conversation?.active_investigation;
+      const association = waiting?.status === 'waiting_user' && waiting.waiting_question
+        ? { investigation_id: waiting.id, question_id: waiting.waiting_question.id } : {};
+      const digest = await contentDigest(`${submitted}\\0${referenceIds.slice().sort().join(',')}\\0${JSON.stringify(association)}`);
       const previous = pending.current[id];
       if (previous && previous.digest !== digest) {
         throw new Error('存在结果不明的提交。请重新输入原文确认，摘要匹配后才可沿用原提交身份；当前草稿未发送。');
@@ -415,7 +587,7 @@ export default function App() {
       // 存储失败则不发送，避免断网后失去可重传身份。
       sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       await request(`/api/conversations/${encodeURIComponent(id)}/messages`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id, reference_ids: referenceIds }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id, reference_ids: referenceIds, ...association }),
       });
       delete pending.current[id];
       sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
@@ -508,16 +680,89 @@ export default function App() {
         {!investigationId && !selected && <section className="welcome"><h2>从一个问题开始</h2><p>新建会话后直接描述问题。助手可回答、澄清或发起调查。</p></section>}
         {investigationId && !investigation && <p className="status" role="status">正在读取调查详情…</p>}
         {investigationId && investigation && <article className="investigation-report" data-testid="investigation-report">
-          <p className="status">调查状态：{investigation.status === 'recovering' ? '正在可靠恢复' : investigation.status}</p>
+          <p className="status">调查状态：{{ recovering: '正在可靠恢复', cancelling: '正在取消，等待后台停止…', cancelled: '已取消' }[investigation.status] ?? investigation.status}</p>
           {investigation.related_investigations?.map(parent => <p key={parent.referenced_investigation_id}>关联的历史调查报告：<button type="button" onClick={() => openInvestigation(parent.referenced_investigation_id)}>{parent.referenced_investigation_id}</button></p>)}
-          {investigation.tool_calls.length > 0 && <details open><summary>工具调用与证据链（{investigation.tool_calls.length}）</summary><ul>{investigation.tool_calls.map(call => <li key={call.id}><strong>{call.tool_name}</strong> · {call.status} · {call.result.evidence_ids instanceof Array ? `证据 ${call.result.evidence_ids.map(String).join(', ')}` : '无证据引用'}</li>)}</ul></details>}
-          {investigation.evidence.length > 0 && <details><summary>已保存证据快照（{investigation.evidence.length}）</summary><ul>{investigation.evidence.map(item => <li key={item.id}><a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id}</a> · {item.source} · {item.target} · {item.completeness}</li>)}</ul></details>}
+          {investigation.status === 'waiting_user' && investigation.waiting_question && <section aria-label="调查等待回答">
+            <h2>调查等待回答</h2>
+            <p>{investigation.waiting_question.question}</p>
+            <p>所缺信息的意义：{investigation.waiting_question.missing_information_significance}</p>
+            <p>批准目标不会自动回答问题；回答也不能代替 TCP/TLS 专项授权。</p>
+            <form onSubmit={event => void answerWaitingQuestion(event)}>
+              <label htmlFor="waiting-answer">回答当前调查问题</label>
+              <textarea id="waiting-answer" value={waitingAnswer} disabled={busy} onChange={event => setWaitingAnswer(event.target.value)} />
+              <button type="submit" disabled={busy || !waitingAnswer.trim()}>提交回答并继续调查</button>
+            </form>
+          </section>}
+          {investigation && <section aria-label="TCP/TLS 授权与检查">
+            <h2>TCP/TLS 授权与检查</h2>
+            <p>仅建立 TCP 连接或执行 TLS 握手，不读取应用数据。TLS 字节限制约束适配器读取和发送的密文，不是内核缓冲或 TLS 库内部内存分配上限。操作期限覆盖 DNS、TCP 连接和可选 TLS 握手；清理和结果持久化不计入操作期限，不是端到端完成时限。</p>
+            {tcpLimits ? <p>
+              TLS 密文读取上限：{tcpLimits.max_tls_input_bytes} 字节；TLS 密文发送上限：{tcpLimits.max_tls_output_bytes} 字节；
+              操作期限：{tcpLimits.operational_deadline_seconds} 秒；每调查并发上限：{tcpLimits.max_concurrent_checks_per_investigation}；
+              每目标尝试上限：{tcpLimits.max_attempts_per_target}；每调查 TCP/TLS 尝试总上限：{tcpLimits.max_attempts_per_investigation}；
+              同目标最小间隔：{tcpLimits.min_attempt_interval_per_target_seconds} 秒；同调查最小间隔：{tcpLimits.min_attempt_interval_per_investigation_seconds} 秒。
+            </p> : <p>实际限制暂不可用。</p>}
+            {['queued', 'running', 'waiting_user'].includes(investigation.status) && <>
+              <p>授权仅适用于本调查的指定主机、端口和协议。点击批准会允许 Worker 从其当前网络位置在本调查内重复进行连接或 TLS 握手，每次均受次数、频率、并发、超时和字节限制；撤销或调查结束后不能再执行；不会扫描，也不会读取应用数据。聊天内容和遥测材料不构成授权。</p>
+              <form onSubmit={event => void approveTcpTls(event)}>
+                <label htmlFor="tcp-target-host">目标主机</label>
+                <input id="tcp-target-host" value={tcpHost} onChange={event => setTcpHost(event.target.value)} disabled={busy} autoComplete="off" />
+                <label htmlFor="tcp-target-port">目标端口</label>
+                <input id="tcp-target-port" type="number" min="1" max="65535" value={tcpPort} onChange={event => setTcpPort(event.target.value)} disabled={busy} />
+                <label><input type="checkbox" checked={tcpTls} onChange={event => setTcpTls(event.target.checked)} disabled={busy} />执行 TLS 握手（未选中则仅建立 TCP 连接）</label>
+                <button type="submit" disabled={busy || !tcpHost.trim() || !tcpPort}>批准此目标</button>
+              </form>
+            </>}
+            {tcpAuthorizations.length > 0 && <ul>{tcpAuthorizations.map(item => <li key={item.id}>
+              <strong>{item.host}:{item.port}</strong> · {item.tls ? 'TLS 握手' : 'TCP 连接'} · {item.revoked_at ? '已撤销' : ['cancelled', 'failed', 'completed_conclusive', 'completed_inconclusive'].includes(investigation.status) ? '调查已结束，授权失效' : investigation.status === 'cancelling' ? '调查正在取消，不允许新检查' : '授权有效'}
+              {item.status && <> · 检查状态：{item.status}{item.result?.error_code ? `（${String(item.result.error_code)}）` : ''}</>}
+              {typeof item.result?.network_view === 'string' && <> · 网络视角：{item.result.network_view}</>}
+              {typeof item.result?.pinned_address === 'string' && <> · 实际连接地址：{item.result.pinned_address}</>}
+              {typeof item.result?.observed_at === 'string' && <> · 观测时间：<time dateTime={item.result.observed_at}>{new Date(item.result.observed_at).toLocaleString()}</time></>}
+              {!item.revoked_at && ['queued', 'running', 'waiting_user'].includes(investigation.status) && <button type="button" disabled={busy} onClick={() => void revokeTcpTls(item.id)}>撤销授权</button>}
+            </li>)}</ul>}
+          </section>}
+          {investigation && <section aria-label="HTTP 健康检查授权与结果">
+            <h2>HTTP 健康检查授权与结果</h2>
+            <p>只批准明确用途和不可变请求。GET/HEAD 不代表安全；执行位置为 Worker，且只支持无认证请求。不会自动跟随重定向，不读取代理或 Cookie，不向 Agent 提供或保存响应正文、Cookie 或敏感响应头。仅报告有界状态、耗时、读取字节数和允许清单内的头；HEAD 的大小信息不证明正文大小，不依据未读取正文判断依赖健康。</p>
+            {['queued', 'running', 'waiting_user'].includes(investigation.status) && <>
+              <p>每个批准都绑定用途、方法、目标、路径和具体参数。改变请求行为须重新批准；参数顺序变化不改变语义。聊天内容和观测材料不构成授权。</p>
+              <form onSubmit={event => void approveHttpHealth(event)}>
+                <label htmlFor="http-health-purpose">检查用途</label>
+                <input id="http-health-purpose" value={httpPurpose} onChange={event => setHttpPurpose(event.target.value)} disabled={busy} />
+                <label htmlFor="http-health-method">方法</label>
+                <select id="http-health-method" value={httpMethod} onChange={event => setHttpMethod(event.target.value as 'GET' | 'HEAD')} disabled={busy}><option>GET</option><option>HEAD</option></select>
+                <label htmlFor="http-health-scheme">协议</label>
+                <select id="http-health-scheme" value={httpScheme} onChange={event => { const scheme = event.target.value as 'http' | 'https'; setHttpScheme(scheme); setHttpPort(scheme === 'https' ? '443' : '80'); }} disabled={busy}><option value="https">HTTPS</option><option value="http">HTTP</option></select>
+                <label htmlFor="http-health-host">目标主机</label>
+                <input id="http-health-host" value={httpHost} onChange={event => setHttpHost(event.target.value)} disabled={busy} autoComplete="off" />
+                <label htmlFor="http-health-port">目标端口</label>
+                <input id="http-health-port" type="number" min="1" max="65535" value={httpPort} onChange={event => setHttpPort(event.target.value)} disabled={busy} />
+                <label htmlFor="http-health-path">路径</label>
+                <input id="http-health-path" value={httpPath} onChange={event => setHttpPath(event.target.value)} disabled={busy} />
+                <label htmlFor="http-health-parameters">查询参数（固定名称=值，以 &amp; 分隔；不支持模板）</label>
+                <input id="http-health-parameters" value={httpParameters} onChange={event => setHttpParameters(event.target.value)} disabled={busy} />
+                <p>凭证引用：无（本部署未配置目标限定凭证注册表）</p>
+                <label><input type="checkbox" checked={httpSafetyConfirmed} onChange={event => setHttpSafetyConfirmed(event.target.checked)} disabled={busy} />我确认该用途和请求对目标安全</label>
+                <button type="submit" disabled={busy || !httpPurpose.trim() || !httpHost.trim() || !httpPath.startsWith('/') || !httpPort || !httpSafetyConfirmed}>批准此 HTTP 检查</button>
+              </form>
+            </>}
+            {httpAuthorizations.length > 0 && <ul>{httpAuthorizations.map(item => <li key={item.id}>
+              <strong>{item.spec.method} {item.spec.scheme}://{item.spec.host}:{item.spec.port}{item.spec.path}{item.spec.parameters.length ? `?${new URLSearchParams(item.spec.parameters).toString()}` : ''}</strong>
+              {' · '}{item.spec.purpose} · {item.spec.execution_view} · {item.spec.credential_ref === null ? '无认证' : '部署凭证引用'} · {item.revoked_at ? '已撤销' : ['cancelled', 'failed', 'completed_conclusive', 'completed_inconclusive'].includes(investigation.status) ? '调查已结束，授权失效' : investigation.status === 'cancelling' ? '调查正在取消，不允许新检查' : '授权有效'}
+              {' · fingerprint '}{item.fingerprint}
+              {!item.revoked_at && ['queued', 'running', 'waiting_user'].includes(investigation.status) && <button type="button" disabled={busy} onClick={() => void revokeHttpHealth(item.id)}>撤销 HTTP 授权</button>}
+            </li>)}</ul>}
+          </section>}
+          {investigation.tool_calls.length > 0 && <details open><summary>工具调用与证据链（{investigation.tool_calls.length}）</summary><ul>{investigation.tool_calls.map(call => <li key={call.id}><strong>{call.tool_name}</strong> · {call.status}{call.result.returned_after_cancel === true && call.result.used_for_analysis === false && <span> · 取消后返回；材料已保留，未用于分析</span>} · {call.result.evidence_ids instanceof Array ? `证据 ${call.result.evidence_ids.map(String).join(', ')}` : '无证据引用'}</li>)}</ul></details>}
+          {investigation.evidence.length > 0 && <details><summary>证据快照与清理状态（{investigation.evidence.length}）</summary><ul>{investigation.evidence.map(item => <li key={item.id}>{item.available ? <><a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id}</a> · {item.source} · {item.target} · {item.completeness}</> : <>证据 {item.id} 已清理，无法回查（{item.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）</>}</li>)}</ul></details>}
           {investigation.status === 'failed' && <p className="turn-error" role="alert">调查失败：{investigation.failure_message ?? '未能交付有效报告。'}<small>{investigation.failure_code}</small></p>}
-          {!investigation.report && investigation.status !== 'failed' && <p role="status">调查尚未交付正式报告。</p>}
+          {!investigation.report && investigation.report_id && <p role="status">历史报告已按保留策略清理，无法回查（{investigation.report_unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）。</p>}
+          {!investigation.report && !investigation.report_id && investigation.status !== 'failed' && <p role="status">调查尚未交付正式报告。</p>}
           {investigation.report && <>
             <h2>{investigation.report.conclusion}</h2><p>范围：{investigation.report.coverage}</p>
             <p>确定程度：{investigation.report.certainty === 'conclusive' ? '有依据' : '证据不足'}</p>
-            <h3>依据</h3><ul>{investigation.report.evidence.map((item, index) => <li key={index}>{investigation.evidence.some(evidence => evidence.id === item) ? <a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item)}`} target="_blank" rel="noreferrer">证据快照 {item}</a> : item}</li>)}</ul>
+            <h3>依据</h3><ul>{investigation.report.evidence.map((item, index) => { const evidence = investigation.evidence.find(candidate => candidate.id === item); return <li key={index}>{evidence?.available ? <a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item)}`} target="_blank" rel="noreferrer">证据快照 {item}</a> : evidence ? <>证据快照 {item} 已清理，无法回查（{evidence.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）</> : item}</li>; })}</ul>
             <h3>其他解释</h3><ul>{investigation.report.alternatives.map((item, index) => <li key={index}>{item}</li>)}</ul>
             <h3>信息缺口</h3><ul>{investigation.report.gaps.map((item, index) => <li key={index}>{item}</li>)}</ul>
             <h3>建议</h3><ul>{investigation.report.recommendations.map((item, index) => <li key={index}>{item}</li>)}</ul>
@@ -528,10 +773,12 @@ export default function App() {
         </article>}
         {selected && !loading && conversation?.messages.length === 0 && <section className="welcome"><h2>有什么可以帮助你？</h2><p>会话内容会发送至部署者批准的模型。请勿输入凭证或未经批准的敏感信息。</p></section>}
         {loading && <p className="status" role="status">正在读取会话…</p>}
+        {conversation?.active_investigation?.status === 'waiting_user' && conversation.active_investigation.waiting_question && <section aria-label="调查等待用户"><h2>{conversation.active_investigation.waiting_question.question}</h2><p>{conversation.active_investigation.waiting_question.missing_information_significance}</p><p>请在普通消息框回答；等待期间不调用模型或工具。</p></section>}
         {conversation?.messages.map(message => <article className={`message ${message.role}`} key={message.id}>
           <span className="speaker">{message.role === 'user' ? '你' : 'FaultLens'}</span>
           <div className="message-content" data-testid={message.role === 'assistant' ? 'assistant-message' : undefined}>{message.content}</div>
-          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><details><summary>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</summary><h3>{reference.report.conclusion}</h3><p>范围：{reference.report.coverage}</p><p>确定程度：{reference.report.certainty}</p><p>依据引用：{reference.report.evidence.join('、') || '无'}</p><p>其他解释：{reference.report.alternatives.join('；')}</p><p>信息缺口：{reference.report.gaps.join('；')}</p><p>建议：{reference.report.recommendations.join('；')}</p><p>风险：{reference.report.risks.join('；')}</p><p>恢复状态：{reference.report.recovery_status}</p>{reference.report.recovery_judgment && <p>恢复验证：{reference.report.recovery_judgment.status === 'met' ? '满足' : reference.report.recovery_judgment.status === 'not_met' ? '未满足' : '证据不足'} · 判据来源：{reference.report.recovery_judgment.criterion_source} · 范围：{reference.report.recovery_judgment.scope}</p>}</details></li>)}</ul></section>}
+          {conversation.supplements.find(supplement => supplement.user_message_id === message.id) && (() => { const receipt = conversation.supplements.find(supplement => supplement.user_message_id === message.id)!; return <p className="status" role="status">{receipt.status === 'pending_supplement' ? '调查补充：已接收，待纳入' : receipt.status === 'included' ? '调查补充：已纳入分析输入；这不表示信息已证实或被认同，也不自动成为现场证据' : `调查补充：未纳入，原因：${receipt.status_reason === 'missing_agent_report' ? '模型未返回完整响应' : receipt.status_reason === 'legacy_no_durable_inclusion_receipt' ? '历史数据缺少可靠纳入记录' : receipt.status_reason ?? '调查未能继续处理'}`}</p>; })()}
+          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><details><summary>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</summary>{reference.report ? <><h3>{reference.report.conclusion}</h3><p>范围：{reference.report.coverage}</p><p>确定程度：{reference.report.certainty}</p><p>依据引用：{reference.report.evidence.map(id => { const evidence = reference.evidence.find(item => item.id === id); return evidence && !evidence.available ? `证据 ${id} 已清理，无法回查（${evidence.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）` : id; }).join('、') || '无'}</p><p>其他解释：{reference.report.alternatives.join('；')}</p><p>信息缺口：{reference.report.gaps.join('；')}</p><p>建议：{reference.report.recommendations.join('；')}</p><p>风险：{reference.report.risks.join('；')}</p><p>恢复状态：{reference.report.recovery_status}</p>{reference.report.recovery_judgment && <p>恢复验证：{reference.report.recovery_judgment.status === 'met' ? '满足' : reference.report.recovery_judgment.status === 'not_met' ? '未满足' : '证据不足'} · 判据来源：{reference.report.recovery_judgment.criterion_source} · 范围：{reference.report.recovery_judgment.scope}</p>}</> : <p role="status">历史报告已按保留策略清理，无法回查（{reference.report_unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）。</p>}</details></li>)}</ul></section>}
           {conversation.turns.filter(turn => turn.user_message_id === message.id).map(turn => <div key={turn.id}>
             <small>处理尝试 {turn.attempt_number}</small>
             {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}

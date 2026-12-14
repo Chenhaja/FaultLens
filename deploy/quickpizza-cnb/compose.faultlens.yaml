@@ -36,6 +36,7 @@ services:
       FAULTLENS_TOKEN_RESERVE: "${FAULTLENS_TOKEN_RESERVE:?Set protocol token reserve}"
       FAULTLENS_PROMETHEUS_URL: http://prometheus:9090
       FAULTLENS_LOKI_URL: http://loki:3100
+      FAULTLENS_TEMPO_URL: "${FAULTLENS_TEMPO_URL:-http://tempo:3200}"
       FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP: "true"
     depends_on:
       faultlens-db:

@@ -24,13 +24,13 @@ def main() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS faultlens_schema_version (version integer PRIMARY KEY)")
         rows = conn.execute("SELECT version FROM faultlens_schema_version").fetchall()
         version = rows[0][0] if rows else 0
-        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) or len(rows) > 1:
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) or len(rows) > 1:
             raise ValueError("不支持的数据库版本")
         if version == 0:
             conn.execute(SchemaManager.get_schema())
             conn.execute((directory / "001_initial.sql").read_text(encoding="utf-8"))
             conn.execute("INSERT INTO faultlens_schema_version VALUES (1)")
-        for target, filename in ((2, "002_realtime.sql"), (3, "003_conversation_control.sql"), (4, "004_worker_exit.sql"), (5, "005_investigations.sql"), (6, "006_prometheus_evidence.sql"), (7, "007_loki_evidence.sql"), (8, "008_tempo_evidence.sql"), (9, "009_investigation_supplements.sql"), (10, "010_cross_session_references.sql"), (11, "011_investigation_waiting_user.sql"), (12, "012_independent_reference_lineage.sql"), (13, "013_investigation_recovery.sql"), (14, "014_investigation_tool_checkpoint.sql")):
+        for target, filename in ((2, "002_realtime.sql"), (3, "003_conversation_control.sql"), (4, "004_worker_exit.sql"), (5, "005_investigations.sql"), (6, "006_prometheus_evidence.sql"), (7, "007_loki_evidence.sql"), (8, "008_tempo_evidence.sql"), (9, "009_investigation_supplements.sql"), (10, "010_cross_session_references.sql"), (11, "011_investigation_waiting_user.sql"), (12, "012_independent_reference_lineage.sql"), (13, "013_investigation_recovery.sql"), (14, "014_investigation_tool_checkpoint.sql"), (15, "015_evidence_retention.sql"), (16, "016_supplement_receipts.sql"), (17, "017_conversation_context_summary.sql"), (18, "018_tcp_tls_authorization.sql"), (19, "019_tcp_tls_recovery.sql"), (20, "020_http_health_authorization.sql"), (21, "021_http_health_checks.sql")):
             if version < target:
                 conn.execute((directory / filename).read_text(encoding="utf-8"))
                 conn.execute("UPDATE faultlens_schema_version SET version=%s", (target,))

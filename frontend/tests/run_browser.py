@@ -84,18 +84,49 @@ def run() -> None:
         app = Harness(Path(directory))
         prometheus = PrometheusFixture()
         try:
+            context_only = os.environ.get("FAULTLENS_BROWSER_CONTEXT_ONLY") == "1"
             app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "262144"
-            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
-            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
-            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
-            app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
-            app.env["FAULTLENS_LOKI_URL"] = prometheus.url
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1800" if context_only else "8192"
+            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "2400" if context_only else "8320"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "100000" if context_only else "32768"
+            if not context_only:
+                app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
+                app.env["FAULTLENS_LOKI_URL"] = prometheus.url
+            if context_only:
+                app.env.pop("FAULTLENS_PROMETHEUS_URL", None)
+                app.env.pop("FAULTLENS_LOKI_URL", None)
+                def context_reply(request: dict[str, Any]) -> dict[str, Any]:
+                    if not request.get("tools"):
+                        content = "User statements: release 1.2 was corrected to release 1.3; not observed evidence."
+                    else:
+                        content = "Acknowledged. " + "ordinary background detail " * 40
+                    return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+                app.reply = context_reply
             app.start(worker=True)
             env = dict(os.environ, FAULTLENS_BROWSER_URL=app.origin,
                        FAULTLENS_AUTH_USER=app.env["FAULTLENS_AUTH_USER"],
                        FAULTLENS_AUTH_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"])
             cli = ROOT / "frontend/node_modules/@playwright/test/cli.js"
             config = ROOT / "frontend/playwright.config.ts"
+            if os.environ.get("FAULTLENS_BROWSER_HTTP_HEALTH_ONLY") == "1":
+                subprocess.run(["node", str(cli), "test", "--config", str(config),
+                                "--grep", "HTTP health approval binds"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                assert app.calls == [], "HTTP health authorization UI must not call the model"
+                return
+            if os.environ.get("FAULTLENS_BROWSER_UI_ONLY") == "1":
+                subprocess.run(["node", str(cli), "test", "--config", str(config),
+                                "--grep", "持久纳入回执|等待问题显示|取消调查显示取消进度"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                return
+            if context_only:
+                subprocess.run(["node", str(cli), "test", "--config", str(config),
+                                "--grep", "长普通会话压缩"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                assert len([call for call in app.calls if not call["body"].get("tools")]) > 0
+                assert any(
+                    message.get("role") == "user" and str(message.get("content", "")).startswith("Summarize historical context,")
+                    for call in app.calls for message in call["body"]["messages"]
+                ), "Long ordinary conversation must use the summary generation path"
+                assert not app.reply_overflow
+                return
             if os.environ.get("FAULTLENS_BROWSER_EXPIRED_ONLY") == "1":
                 for sequence in (1, 2, 3):
                     run_large_answer(app, env, cli, config, expired_sequence=sequence)

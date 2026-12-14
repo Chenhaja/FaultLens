@@ -133,6 +133,12 @@ async def reconcile(settings: Settings, pool: ConnectionPool[Any], run_id: UUID)
                 conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',error_message='执行进程已确认退出，缺少可靠续接位置' WHERE worker_run_id=%s AND status='running'", (run_id,))
                 conn.execute("UPDATE investigations SET status='failed',failure_code='execution_interrupted',failure_message='执行进程已确认退出，恢复次数已耗尽' WHERE worker_run_id=%s AND status='running' AND recovery_count>=1", (run_id,))
                 conn.execute("UPDATE investigations SET status='cancelled' WHERE worker_run_id=%s AND status='cancelling'", (run_id,))
+                conn.execute(
+                    "UPDATE investigation_supplements s SET status='not_included',status_reason=CASE WHEN i.status='cancelled' THEN 'investigation_cancelled' ELSE i.failure_code END,request_id=NULL "
+                    "FROM investigations i WHERE i.id=s.investigation_id AND i.worker_run_id=%s "
+                    "AND i.status IN ('failed','cancelled') AND s.status IN ('pending','in_flight')",
+                    (run_id,),
+                )
                 conn.execute("UPDATE worker_runs SET reconciled_at=clock_timestamp() WHERE id=%s AND exited_at IS NOT NULL", (run_id,))
     except Exception:
         logger.exception("退出执行清理失败，禁止启动替代执行者", extra={"event": "worker_recovery_failed", "worker_run_id": str(run_id)})

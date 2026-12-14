@@ -16,11 +16,12 @@ FaultLens source and runtime:
 - `FAULTLENS_DB_PASSWORD`: a separate random hexadecimal password, not the QuickPizza DB password.
 - `FAULTLENS_AUTH_USER` and `FAULTLENS_AUTH_PASSWORD`: restricted UI/API Basic Auth credentials.
 - `FAULTLENS_MODEL_URL`, `FAULTLENS_MODEL_API_KEY`, `FAULTLENS_MODEL_NAME=deepseek-flash`, `FAULTLENS_MODEL_THINKING`, `FAULTLENS_MODEL_ALLOW_EGRESS`.
+- `FAULTLENS_TEMPO_URL` (defaults to the private Compose service `http://tempo:3200`); optionally set `FAULTLENS_TEMPO_USERNAME` with `FAULTLENS_TEMPO_PASSWORD`, or `FAULTLENS_TEMPO_BEARER_TOKEN` when the Tempo endpoint requires authentication.
 - `FAULTLENS_PUBLIC_ORIGIN`: exact HTTPS origin shown by the restricted CNB preview.
 - `FAULTLENS_MAX_INPUT_TOKENS`, `FAULTLENS_MAX_OUTPUT_TOKENS`, `FAULTLENS_MODEL_CONTEXT_TOKENS`, and `FAULTLENS_TOKEN_RESERVE`.
 - Optionally `FAULTLENS_PREVIEW_PORT` (defaults to `8001`).
 
-Inject credentials through CNB personal variables only. Never commit secrets, `.env` files, tokenizer artifacts, or local smoke artifacts. Alternatively, the launcher reads a trusted shell-format `.env.real-model` from `/workspace` (or the path in `FAULTLENS_ENV_FILE`) before validating settings. Protect this file with `chmod 600`; the launcher refuses group/world-readable modes and never prints its contents. It is ignored by Git. The model endpoint must use HTTPS; no model request is made merely by starting containers.
+Inject credentials through CNB personal variables only. Never commit secrets, `.env` files, tokenizer artifacts, or local smoke artifacts. The model endpoint must use HTTPS; no model request is made merely by starting containers.
 
 ## Start and inspect
 

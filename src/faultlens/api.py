@@ -19,7 +19,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, FileResponse
 from procrastinate.exceptions import ConnectorException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -28,10 +28,31 @@ from faultlens.db import create_pool
 from faultlens.queue import create_queue
 from faultlens import conversations
 from faultlens import investigations
+from faultlens import tcp_handshake, tcp_tls, http_health
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging, request_id
 
 logger = logging.getLogger("faultlens.api")
+
+
+class TcpTlsApprovalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535)
+    tls: bool
+
+
+class HttpHealthAuthorizationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    purpose: str = Field(min_length=1, max_length=500)
+    safety_confirmed: bool
+    method: str
+    scheme: str
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535)
+    path: str = Field(min_length=1, max_length=4096)
+    parameters: list[list[StrictStr]] = Field(default_factory=list, max_length=64)
+    credential_ref: str | None = Field(default=None, max_length=200)
 
 
 class MessageInput(BaseModel):
@@ -46,6 +67,8 @@ class MessageInput(BaseModel):
     content: str
     submission_id: UUID = Field(strict=False)
     reference_ids: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=20)
+    investigation_id: Annotated[UUID, Field(strict=False)] | None = None
+    question_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class InvestigationInput(BaseModel):
@@ -191,6 +214,24 @@ def create_app() -> FastAPI:
                     logger.exception("临时记录清理失败", extra={"event": "fragment_cleanup_failed"})
                 else:
                     logger.info("临时记录清理完成", extra={"event": "fragment_cleanup_completed", "count": count, "duration_ms": round((time.monotonic()-started)*1000)})
+                try:
+                    evidence_count = await run_in_threadpool(
+                        investigations.cleanup_evidence, app.state.pool,
+                        settings.evidence_retention_seconds, settings.evidence_retention_max_bytes,
+                    )
+                except Exception:
+                    logger.exception("证据保留清理失败", extra={"event": "evidence_cleanup_failed"})
+                else:
+                    logger.info("证据保留清理完成", extra={"event": "evidence_cleanup_completed", "count": evidence_count, "duration_ms": round((time.monotonic()-started)*1000)})
+                try:
+                    report_count = await run_in_threadpool(
+                        investigations.cleanup_reports, app.state.pool,
+                        settings.report_retention_seconds, settings.report_retention_max_bytes,
+                    )
+                except Exception:
+                    logger.exception("报告保留清理失败", extra={"event": "report_cleanup_failed"})
+                else:
+                    logger.info("报告保留清理完成", extra={"event": "report_cleanup_completed", "count": report_count, "duration_ms": round((time.monotonic()-started)*1000)})
                 try:
                     await asyncio.wait_for(stop_cleanup.wait(), timeout=1)
                 except TimeoutError:
@@ -345,6 +386,66 @@ def create_app() -> FastAPI:
             } if settings.tempo_url else None,
         }
 
+    @app.post("/api/investigations/{investigation_id}/tcp-tls-authorizations", status_code=201)
+    def approve_tcp_tls(investigation_id: UUID, body: TcpTlsApprovalInput, request: Request) -> dict[str, object]:
+        """Explicitly approve one investigation-scoped host and port check."""
+        try:
+            return tcp_tls.approve(request.app.state.pool, investigation_id, body.host, body.port, body.tls)
+        except tcp_tls.TcpTlsFailure as exc:
+            raise HTTPException(409, exc.code) from None
+
+    @app.delete("/api/investigations/{investigation_id}/tcp-tls-authorizations/{authorization_id}", status_code=204)
+    def revoke_tcp_tls(investigation_id: UUID, authorization_id: UUID, request: Request) -> Response:
+        """Revoke an exact investigation-scoped approval."""
+        tcp_tls.revoke(request.app.state.pool, investigation_id, authorization_id)
+        return Response(status_code=204)
+
+    @app.get("/api/investigations/{investigation_id}/tcp-tls-authorizations")
+    def list_tcp_tls(investigation_id: UUID, request: Request) -> dict[str, object]:
+        """Read approvals and their durable execution history."""
+        with request.app.state.pool.connection() as conn:
+            rows = conn.execute("SELECT a.id,a.host,a.port,a.tls,a.created_at,a.revoked_at,c.status,c.result,c.created_at AS checked_at FROM tcp_tls_authorizations a LEFT JOIN tcp_tls_checks c ON c.authorization_id=a.id WHERE a.investigation_id=%s ORDER BY a.created_at,c.created_at", (investigation_id,)).fetchall()
+            return {
+                "checks": [dict(row) for row in rows],
+                "limits": {
+                    "max_tls_input_bytes": tcp_handshake.MAX_INPUT_BYTES,
+                    "max_tls_output_bytes": tcp_handshake.MAX_OUTPUT_BYTES,
+                    "operational_deadline_seconds": tcp_tls.MAX_TIMEOUT_SECONDS,
+                    "max_concurrent_checks_per_investigation": tcp_tls.MAX_CONCURRENT_CHECKS_PER_INVESTIGATION,
+                    "max_attempts_per_target": tcp_tls.MAX_ATTEMPTS_PER_TARGET,
+                    "max_attempts_per_investigation": tcp_tls.MAX_TCP_ATTEMPTS_PER_INVESTIGATION,
+                    "min_attempt_interval_per_target_seconds": tcp_tls.MIN_ATTEMPT_INTERVAL_SECONDS,
+                    "min_attempt_interval_per_investigation_seconds": tcp_tls.MIN_TCP_ATTEMPT_INTERVAL_PER_INVESTIGATION_SECONDS,
+                },
+            }
+
+    @app.get("/api/investigations/{investigation_id}/http-health-authorizations")
+    def list_http_health(investigation_id: UUID, request: Request) -> dict[str, object]:
+        """Read investigation-scoped HTTP approvals and bounded results."""
+        return http_health.listing(request.app.state.pool, investigation_id)
+
+    @app.post("/api/investigations/{investigation_id}/http-health-authorizations", status_code=201)
+    def approve_http_health(investigation_id: UUID, body: HttpHealthAuthorizationInput, request: Request) -> dict[str, object]:
+        """Approve one exact HTTP health request after explicit safety confirmation."""
+        try:
+            if any(len(pair) != 2 for pair in body.parameters):
+                raise HTTPException(422, "HTTP 参数必须是名称和值")
+            return http_health.approve(
+                request.app.state.pool, investigation_id,
+                purpose=body.purpose, safety_confirmed=body.safety_confirmed,
+                method=body.method, scheme=body.scheme, host=body.host, port=body.port,
+                path=body.path, parameters=tuple((pair[0], pair[1]) for pair in body.parameters),
+                credential_ref=body.credential_ref,
+            )
+        except http_health.HttpHealthFailure as exc:
+            raise HTTPException(422, exc.code) from None
+
+    @app.delete("/api/investigations/{investigation_id}/http-health-authorizations/{authorization_id}", status_code=204)
+    def revoke_http_health(investigation_id: UUID, authorization_id: UUID, request: Request) -> Response:
+        """Revoke one exact HTTP authorization."""
+        http_health.revoke(request.app.state.pool, investigation_id, authorization_id)
+        return Response(status_code=204)
+
     @app.get("/api/investigations/{investigation_id}/evidence")
     def investigation_evidence(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取当前调查的已保存证据索引，不重新查询上游。"""
@@ -445,7 +546,7 @@ def create_app() -> FastAPI:
             content, count = policy.process(body.content)
         except SensitiveFailure:
             raise HTTPException(422, "输入无法按部署规则安全处理") from None
-        return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256((body.content + "\\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")).hexdigest(), count > 0, body.reference_ids)
+        return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256((body.content + "\\0" + ",".join(sorted(str(item) for item in body.reference_ids)) + ("\\0" + str(body.investigation_id) + "\\0" + str(body.question_id) if body.investigation_id is not None or body.question_id is not None else "")).encode("utf-8")).hexdigest(), count > 0, body.reference_ids, investigation_task, body.investigation_id, body.question_id)
 
     @app.post("/api/conversations/{conversation_id}/cancel", status_code=202)
     def cancel(conversation_id: UUID, request: Request) -> dict[str, object]:

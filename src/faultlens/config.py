@@ -65,6 +65,10 @@ class Settings:
     sensitive_fields: tuple[str, ...] = field(repr=False)
     sensitive_patterns: tuple[str, ...] = field(repr=False)
     sensitive_secrets: tuple[str, ...] = field(repr=False)
+    evidence_retention_seconds: int
+    evidence_retention_max_bytes: int
+    report_retention_seconds: int
+    report_retention_max_bytes: int
     prometheus_url: str | None = field(default=None, repr=False)
     prometheus_username: str | None = field(default=None, repr=False)
     prometheus_password: str | None = field(default=None, repr=False)
@@ -140,6 +144,16 @@ class Settings:
             except ValueError:
                 raise ValueError("不支持 FAULTLENS_" + name) from None
             if not 1 <= value <= 16_777_216:
+                raise ValueError("不支持 FAULTLENS_" + name)
+            return value
+
+        def retention_limit(name: str, default: int, maximum: int) -> int:
+            """保留期限与总容量接受有界正整数。"""
+            try:
+                value = int(os.environ.get("FAULTLENS_" + name, str(default)))
+            except ValueError:
+                raise ValueError("不支持 FAULTLENS_" + name) from None
+            if not 1 <= value <= maximum:
                 raise ValueError("不支持 FAULTLENS_" + name)
             return value
 
@@ -315,11 +329,17 @@ class Settings:
         if tempo_max_response < 256:
             raise ValueError("FAULTLENS_TEMPO_MAX_RESPONSE_BYTES 必须至少为 256")
         tempo_max_traces = limit("TEMPO_MAX_TRACES", 100)
+        evidence_retention_seconds = retention_limit("EVIDENCE_RETENTION_SECONDS", 2_592_000, 315_360_000)
+        evidence_retention_max_bytes = retention_limit("EVIDENCE_RETENTION_MAX_BYTES", 536_870_912, 1_099_511_627_776)
+        report_retention_seconds = retention_limit("REPORT_RETENTION_SECONDS", 31_536_000, 315_360_000)
+        report_retention_max_bytes = retention_limit("REPORT_RETENTION_MAX_BYTES", 134_217_728, 1_099_511_627_776)
         return cls(dsn, required("AUTH_USER"), required("AUTH_PASSWORD"), url,
                    model_name, required("MODEL_API_KEY"), thinking, permission == "true", origin, timeout,
                    limit("MAX_INPUT_BYTES", 16384), limit("MAX_CONTEXT_BYTES", 65536), limit("MAX_RESPONSE_BYTES", 262144),
                    max_input_tokens, max_output_tokens, model_context_tokens, token_reserve, token_counter,
-                   concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"), prometheus_url,
+                   concurrency, fields, patterns, strings("SENSITIVE_SECRETS", "[]"),
+                   evidence_retention_seconds, evidence_retention_max_bytes, report_retention_seconds, report_retention_max_bytes,
+                   prometheus_url,
                    prometheus_username, prometheus_password, prometheus_bearer_token, prometheus_timeout,
                    prometheus_max_response, prometheus_max_points, loki_url,
                    loki_username, loki_password, loki_bearer_token, loki_timeout,

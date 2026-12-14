@@ -1,10 +1,12 @@
 """普通会话短事务与历史查询。"""
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
@@ -25,18 +27,28 @@ def create_conversation(pool: ConnectionPool[Any]) -> dict[str, Any]:
         return dict(row)
 
 
+def read_context_message(pool: ConnectionPool[Any], conversation_id: UUID, message_id: UUID, offset: int = 0) -> dict[str, Any]:
+    """Read a bounded original message within its owning conversation."""
+    if type(offset) is not int or offset < 0:
+        raise ValueError("invalid message offset")
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT role,content FROM messages WHERE id=%s AND conversation_id=%s",
+            (message_id, conversation_id),
+        ).fetchone()
+    if row is None:
+        return {"message_id": str(message_id), "status": "unavailable"}
+    content = row["content"]
+    end = min(len(content), offset + 1024)
+    return {"message_id": str(message_id), "source": row["role"], "content": content[offset:end],
+            "offset": offset, "next_offset": end if end < len(content) else None,
+            "complete": end >= len(content), "kind": "original_message"}
+
+
 def list_conversations(pool: ConnectionPool[Any]) -> dict[str, Any]:
-    """按创建顺序列出普通会话。
-
-    Args:
-        pool: 当前进程连接池。
-
-    Returns:
-        会话列表。
-    """
+    """List persisted conversations in creation order."""
     with pool.connection() as conn:
         return {"conversations": conn.execute("SELECT id,created_at FROM conversations ORDER BY created_at,id").fetchall()}
-
 
 def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     """读取一致快照中的正式消息及安全处理状态。
@@ -56,23 +68,22 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         scope = scope_snapshot(conn, conversation_id)
         messages = conn.execute("SELECT id,role,content,seq,investigation_id FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
         turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
-        supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,i.status AS investigation_status FROM investigation_supplements s JOIN investigations i ON i.id=s.investigation_id WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
+        supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,s.status,s.inclusion_model_round,s.status_reason FROM investigation_supplements s WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
         for supplement in supplements:
-            # This product slice accepts a supplement only with a durable report;
-            # no intermediate assistant/tool response is currently persisted.
-            supplement["status"] = "included" if supplement["investigation_status"] in {"completed_conclusive", "completed_inconclusive"} else "pending_supplement"
-            del supplement["investigation_status"]
-        references = conn.execute("SELECT r.message_id,r.investigation_id,i.status,rep.id AS report_id,rep.content AS report FROM message_investigation_references r JOIN investigations i ON i.id=r.investigation_id JOIN investigation_reports rep ON rep.investigation_id=i.id WHERE r.conversation_id=%s ORDER BY r.message_id,r.investigation_id", (conversation_id,)).fetchall()
+            if supplement["status"] in {"pending", "in_flight"}:
+                supplement["status"] = "pending_supplement"
+        references = conn.execute("SELECT r.message_id,r.investigation_id,i.status,COALESCE(rep.id,retired.id) AS report_id,rep.content AS report,retired.reason AS report_unavailable_reason,(SELECT jsonb_agg(evidence ORDER BY evidence->>'id') FROM (SELECT jsonb_build_object('id',e.id,'available',true,'unavailable_reason',NULL) AS evidence FROM investigation_evidence e WHERE e.investigation_id=i.id UNION ALL SELECT jsonb_build_object('id',retired_evidence.id,'available',false,'unavailable_reason',retired_evidence.reason) AS evidence FROM investigation_evidence_retired retired_evidence WHERE retired_evidence.investigation_id=i.id) snapshots) AS evidence FROM message_investigation_references r JOIN investigations i ON i.id=r.investigation_id LEFT JOIN investigation_reports rep ON rep.investigation_id=i.id LEFT JOIN investigation_reports_retired retired ON retired.investigation_id=i.id WHERE r.conversation_id=%s ORDER BY r.message_id,r.investigation_id", (conversation_id,)).fetchall()
         reference_map: dict[str, list[dict[str, Any]]] = {}
         for reference in references:
-            reference_map.setdefault(str(reference["message_id"]), []).append({"investigation_id": str(reference["investigation_id"]), "status": reference["status"], "report_id": str(reference["report_id"]), "report": reference["report"]})
+            reference_map.setdefault(str(reference["message_id"]), []).append({"investigation_id": str(reference["investigation_id"]), "status": reference["status"], "report_id": str(reference["report_id"]), "report": reference["report"], "report_unavailable_reason": reference["report_unavailable_reason"], "evidence": reference["evidence"] or []})
         for message in messages:
             message["references"] = reference_map.get(str(message["id"]), [])
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         for turn in turns:
             turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
-        return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "cursor": cursor(scope)}
+        active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE conversation_id=%s AND status IN ('queued','running','waiting_user','recovering','cancelling')", (conversation_id,)).fetchone()
+        return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "active_investigation": active_investigation, "cursor": cursor(scope)}
 
 
 def eligible_reference_ids(conn: Any, reference_ids: list[UUID]) -> set[UUID]:
@@ -128,13 +139,21 @@ def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     with pool.connection() as conn:
         if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone() is None:
             raise HTTPException(404, "会话不存在")
-        turn = conn.execute("SELECT t.id,t.status FROM turns t JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,)).fetchone()
+        turn = conn.execute("SELECT t.id,t.status,t.investigation_id FROM turns t JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,)).fetchone()
         if turn is None:
             return {"id": None, "status": None}
         if turn["status"] in {"queued", "running"}:
             status = "cancelled" if turn["status"] == "queued" else "cancelling"
             conn.execute("UPDATE turns SET status=%s WHERE id=%s", (status, turn["id"]))
             turn["status"] = status
+        elif turn["status"] == "handed_off" and turn["investigation_id"] is not None:
+            investigation = conn.execute("SELECT id,status FROM investigations WHERE id=%s FOR UPDATE", (turn["investigation_id"],)).fetchone()
+            if investigation is not None and investigation["status"] in {"queued", "running"}:
+                status = "cancelled" if investigation["status"] == "queued" else "cancelling"
+                conn.execute("UPDATE investigations SET status=%s WHERE id=%s", (status, investigation["id"]))
+                investigation["status"] = status
+            if investigation is not None:
+                return {"id": turn["id"], "status": investigation["status"], "investigation_id": investigation["id"]}
         return dict(turn)
 
 
@@ -171,7 +190,7 @@ def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id:
         return _accepted({"id": new_id, "user_message_id": original["user_message_id"]})
 
 
-def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None) -> dict[str, Any]:
+def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None, investigation_task: Task[Any, Any, Any] | None = None, investigation_id: UUID | None = None, question_id: str | None = None) -> dict[str, Any]:
     """用同一连接原子保存用户输入、处理与队列任务。
 
     Args:
@@ -204,11 +223,27 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                 if receipt["fingerprint"] != fingerprint:
                     raise HTTPException(409, "提交身份已用于不同内容或操作")
                 return {"status": "pending_supplement", "user_message_id": receipt["user_message_id"], "investigation_id": receipt["investigation_id"]}
-            investigation = conn.execute("SELECT id FROM investigations WHERE conversation_id=%s AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE", (conversation_id,)).fetchone()
+            investigation = conn.execute("SELECT id,status,waiting_question,model_context FROM investigations WHERE conversation_id=%s AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE", (conversation_id,)).fetchone()
+            if investigation_id is not None and (investigation is None or investigation["id"] != investigation_id):
+                raise HTTPException(409, "原调查已不可接纳此回答；输入未发送，请保留草稿")
+            if question_id is not None and investigation_id is None:
+                raise HTTPException(422, "回答必须关联原调查")
             if investigation is not None:
+                if investigation["status"] == "cancelling":
+                    raise HTTPException(409, "调查正在取消，输入未发送")
+                if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status IN ('pending','in_flight') LIMIT 1", (investigation["id"],)).fetchone():
+                    raise HTTPException(409, "上一条调查补充仍待纳入或明确处理")
                 conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq,investigation_id) VALUES (%s,%s,'user',%s,%s,%s)", (message_id, conversation_id, content, row["next_seq"], investigation["id"]))
                 conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
                 conn.execute("INSERT INTO investigation_supplements(conversation_id,submission_id,fingerprint,user_message_id,investigation_id) VALUES (%s,%s,%s,%s,%s)", (conversation_id, submission_id, fingerprint, message_id, investigation["id"]))
+                if investigation["status"] == "waiting_user":
+                    question = investigation["waiting_question"]
+                    if investigation_task is None or not isinstance(question, dict):
+                        raise ValueError("等待问题缺少可靠续跑依据")
+                    context = list(investigation["model_context"])
+                    context.append({"role": "tool", "tool_call_id": question["tool_call_id"], "content": json.dumps({"status": "answered" if question_id is None or question_id == question["id"] else "supplement_received", "question_id": question["id"], "submitted_question_id": question_id}, ensure_ascii=False)})
+                    resume_job = investigation_task.configure(connection=conn).defer(investigation_id=str(investigation["id"]))
+                    conn.execute("UPDATE investigations SET model_context=%s,waiting_question=NULL,job_id=%s,status='queued' WHERE id=%s", (Jsonb(context), resume_job, investigation["id"]))
                 return {"status": "pending_supplement", "user_message_id": message_id, "investigation_id": investigation["id"]}
             _check_gate(conn, conversation_id)
             conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user',%s,%s)", (message_id, conversation_id, content, row["next_seq"]))
