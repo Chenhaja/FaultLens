@@ -4,6 +4,19 @@ set -euo pipefail
 umask 077
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${FAULTLENS_ENV_FILE:-${ROOT}/.env.real-model}"
+if [[ -f "$ENV_FILE" ]]; then
+  chmod 600 -- "$ENV_FILE"
+  if [[ "$(stat -c '%a' -- "$ENV_FILE")" != 600 ]]; then
+    printf '%s\n' 'FaultLens env file must have mode 600; run chmod 600 .env.real-model.' >&2
+    exit 1
+  fi
+  # Normalize Windows CRLF before sourcing this trusted deployment shell file.
+  sed -i 's/\r$//' "$ENV_FILE"
+  set -a
+  . "$ENV_FILE"
+  set +a
+fi
 RUNTIME="${FAULTLENS_RUNTIME_DIR:-${ROOT}/.runtime/faultlens}"
 QUICKPIZZA="${QUICKPIZZA_RUNTIME_DIR:-${ROOT}/.runtime/quickpizza}"
 REPOSITORY="https://cnb.cool/dlmycc/faultlens-demo-env.git"
