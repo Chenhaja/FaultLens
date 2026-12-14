@@ -67,7 +67,7 @@ class PrometheusAdapter:
         started = time.monotonic()
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds, transport=self.transport) as client:
-                with client.stream("GET", self.base_url + "/api/v1/" + endpoint, params=cast(Any, params), headers=self.headers, auth=self.auth) as response:
+                with client.stream("GET", self.base_url + "/api/v1/" + endpoint, params=cast(Any, params), headers={**self.headers, "Accept-Encoding": "identity"}, auth=self.auth) as response:
                     response.raise_for_status()
                     if response.headers.get("content-encoding", "identity") != "identity":
                         raise PrometheusFailure("invalid_response_encoding")

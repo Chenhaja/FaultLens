@@ -63,6 +63,41 @@ class PrometheusFixture:
         self.thread.join(timeout=2)
 
 
+def test_prometheus_requests_identity_encoding_for_bounded_raw_response() -> None:
+    from faultlens.prometheus import PrometheusAdapter
+
+    headers_seen: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            headers_seen.append(self.headers.get("Accept-Encoding"))
+            payload = json.dumps({"status": "success", "data": {"resultType": "vector", "result": []}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        adapter = PrometheusAdapter(
+            f"http://127.0.0.1:{server.server_port}", allow_egress=True,
+            allow_insecure_monitoring_http=False,
+        )
+        result = adapter.query("up")
+        assert result["status"] == "success"
+        assert headers_seen == ["identity"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 @pytest.mark.parametrize("cancel_first", [True, False], ids=["cancel-before-dispatch", "inflight-before-cancel"])
 def test_observation_dispatch_and_cancel_share_admission_gate(
     app: Harness, cancel_first: bool,
