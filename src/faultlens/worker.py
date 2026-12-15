@@ -441,7 +441,27 @@ async def run() -> None:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
                     return
                 if response["choices"][0]["finish_reason"] != "tool_calls":
-                    raise ModelFailure("missing_agent_report")
+                    if repair_attempts:
+                        raise ModelFailure("missing_agent_report")
+                    repair_attempts = 1
+                    observations_allowed = False
+                    observation_tools = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES) | {"tcp_tls_check", "http_health_check"}
+                    toolset = [tool for tool in toolset if tool["function"]["name"] not in observation_tools - {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}]
+                    messages.extend([
+                        response["choices"][0]["message"],
+                        {"role": "user", "content": "你尚未提交正式调查报告。请依据现有上下文，通过 submit_report 提交完整报告；不得新增观测查询。若信息不足，明确标注不确定性、缺口及建议。"},
+                    ])
+                    late_supplements = unrepresented_supplements(messages)
+                    if late_supplements:
+                        safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in late_supplements])
+                        for safe_supplement, original in zip(safe_supplements, late_supplements):
+                            safe_supplement["id"] = str(original["user_message_id"])
+                        messages.extend(safe_supplements)
+                        input_count += supplement_count
+                        supplement_seq = max(item["seq"] for item in late_supplements)
+                    investigations.save_repair_transition(pool, identifier, job_id, messages, supplement_seq)
+                    model_round += 1
+                    continue
                 calls = response["choices"][0]["message"]["tool_calls"]
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
                 if len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):

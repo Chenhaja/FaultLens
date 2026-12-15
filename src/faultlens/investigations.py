@@ -959,6 +959,31 @@ def save_pending_tool_call(pool: ConnectionPool[Any], investigation_id: UUID, jo
                 )
 
 
+def save_repair_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], supplement_seq: int = 0) -> None:
+    """Persist a bounded report-repair prompt and its supplement inclusion boundary."""
+    with pool.connection() as conn:
+        with conn.transaction():
+            request = conn.execute(
+                "SELECT pending_supplement_request_id FROM investigations WHERE id=%s AND job_id=%s AND status='running' FOR UPDATE",
+                (investigation_id, job_id),
+            ).fetchone()
+            if request is None:
+                raise ValueError("调查修正检查点身份已失效")
+            row = conn.execute(
+                "UPDATE investigations SET model_context=%s,pending_supplement_request_id=NULL,model_round=model_round+1,supplement_seq=GREATEST(supplement_seq,%s) "
+                "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL RETURNING id",
+                (Jsonb(messages), supplement_seq, investigation_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("调查修正检查点身份已失效")
+            if request["pending_supplement_request_id"] is not None:
+                conn.execute(
+                    "UPDATE investigation_supplements SET status='included',inclusion_model_round=(SELECT model_round FROM investigations WHERE id=%s),status_reason=NULL "
+                    "WHERE request_id=%s AND status='in_flight'",
+                    (investigation_id, request["pending_supplement_request_id"]),
+                )
+
+
 def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], call_id: str, supplement_seq: int = 0) -> None:
     """Commit tool result context and its appended supplement cursor atomically."""
     with pool.connection() as conn:
@@ -971,6 +996,7 @@ def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_
             ).fetchone()
             if row is None:
                 raise ValueError("调查工具结果检查点身份不匹配")
+
 
 
 def save_draft(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, draft: Any) -> None:

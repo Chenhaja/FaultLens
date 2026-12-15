@@ -4,6 +4,7 @@ from copy import deepcopy
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -41,7 +42,48 @@ def test_request_local_authority_counts_toward_limit_without_entering_history() 
     assert summary is None
 
 
-def test_identical_context_messages_receive_distinct_stable_ids() -> None:
+def test_oversized_summary_candidate_retires_more_history_before_retry() -> None:
+    from faultlens.model import ModelFailure
+
+    messages = [
+        {"id": f"m{index}", "role": "user", "content": f"source statement {index}"}
+        for index in range(12)
+    ]
+    original = deepcopy(messages)
+    prompts: list[list[dict[str, Any]]] = []
+    settings = SimpleNamespace(
+        model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=800, token_reserve=0,
+        token_counter=SimpleNamespace(estimate=lambda request: _compaction_test_estimate(request)),
+    )
+
+    async def summarize(prompt):
+        prompts.append(prompt)
+        return {"choices": [{"message": {"content": "compact history"}}]}
+
+    prepared, summary = asyncio.run(prepare_context(messages, settings=settings, generate=summarize))
+
+    assert summary is not None
+    assert prepared[0]["role"] == "system"
+    assert [item["id"] for item in prepared[1:]] == [f"m{index}" for index in range(7, 12)]
+    assert summary["retired_through_message_id"] == "m6"
+    assert summary["source_message_ids"] == [f"m{index}" for index in range(7)]
+    assert _compaction_test_estimate({"messages": prepared, "tools": []}) <= settings.max_input_tokens
+    assert len(prompts) == 2
+    assert messages == original
+
+
+def _compaction_test_estimate(request: dict[str, Any]) -> int:
+    messages = request["messages"]
+    if not request.get("tools") and len(messages) == 1 and messages[0]["role"] == "user":
+        return 100
+    if messages and messages[0]["role"] == "system" and len(messages) > 6:
+        return 900
+    if messages and messages[0]["role"] == "system" and messages[0].get("content", "").startswith("Historical context summary"):
+        return 500
+    return len(messages) * 100
+
+
     messages = [
         {"role": "user", "content": "repeat"},
         {"role": "assistant", "content": "same response"},

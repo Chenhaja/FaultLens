@@ -131,45 +131,52 @@ async def prepare_context(
             + json.dumps(request, ensure_ascii=False, default=str),
         }]
 
-    retired = original[:cut]
-    prompt = summarization_input(retired)
-    while cut > 1 and estimate_request_tokens(prompt, []) > settings.max_input_tokens:
+    while cut > 0 and estimate_request_tokens(summarization_input(original[:cut]), []) > settings.max_input_tokens:
         cut -= 1
         while cut > 0 and original[cut].get("role") == "tool":
             cut -= 1
+
+    failure: ModelFailure | None = None
+    while 0 < cut < len(original):
         retired = original[:cut]
         prompt = summarization_input(retired)
-    if not retired:
+        if estimate_request_tokens(prompt, []) > settings.max_input_tokens:
+            break
+        cards = compact_messages(original, anchor_message_id=anchor_message_id, recent_limit=len(original) - cut)["messages"]
+        attempts = 1 if count <= settings.max_input_tokens else 2
+        advance_cut = False
+        for _ in range(attempts):
+            try:
+                response = await generate(prompt)
+                content = response["choices"][0]["message"]["content"]
+                if not isinstance(content, str) or not content.strip():
+                    raise ModelFailure("invalid_context_summary")
+                sources = list(dict.fromkeys(
+                    (summary or {}).get("source_message_ids", [])
+                    + [str(item["id"]) for item in retired if item.get("id")]
+                ))
+                candidate_summary = {
+                    "kind": "conversation_context_summary", "content": content,
+                    "source_message_ids": sources,
+                    "retired_through_message_id": str(retired[-1]["id"]) if retired[-1].get("id") else None,
+                }
+                candidate = [summary_message(candidate_summary), *cards]
+                if estimate_request_tokens(candidate) <= settings.max_input_tokens:
+                    return candidate, candidate_summary
+                failure = ModelFailure("input_token_limit")
+                advance_cut = True
+                break
+            except ModelFailure as exc:
+                if exc.code == "context_cancelled":
+                    raise
+                failure = exc
         if count <= settings.max_input_tokens:
             return current, summary
-        raise ModelFailure("context_compaction_failed")
-
-    cards = compact_messages(original, anchor_message_id=anchor_message_id, recent_limit=len(original) - cut)["messages"]
-    failure: ModelFailure | None = None
-    attempts = 1 if count <= settings.max_input_tokens else 2
-    for _ in range(attempts):
-        try:
-            response = await generate(prompt)
-            content = response["choices"][0]["message"]["content"]
-            if not isinstance(content, str) or not content.strip():
-                raise ModelFailure("invalid_context_summary")
-            sources = list(dict.fromkeys(
-                (summary or {}).get("source_message_ids", [])
-                + [str(item["id"]) for item in retired if item.get("id")]
-            ))
-            candidate_summary = {
-                "kind": "conversation_context_summary", "content": content,
-                "source_message_ids": sources,
-                "retired_through_message_id": str(retired[-1]["id"]) if retired[-1].get("id") else None,
-            }
-            candidate = [summary_message(candidate_summary), *cards]
-            if estimate_request_tokens(candidate) > settings.max_input_tokens:
-                raise ModelFailure("input_token_limit")
-            return candidate, candidate_summary
-        except ModelFailure as exc:
-            if exc.code == "context_cancelled":
-                raise
-            failure = exc
+        if not advance_cut:
+            break
+        cut += 1
+        while cut < len(original) and original[cut].get("role") == "tool":
+            cut += 1
     if count <= settings.max_input_tokens:
         return current, summary
     raise ModelFailure("context_compaction_failed") from failure

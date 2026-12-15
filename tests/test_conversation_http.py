@@ -1236,6 +1236,62 @@ def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> N
 
 
 
+def test_handoff_repairs_a_prose_only_investigation_response(app: Harness) -> None:
+    create = {"id": str(uuid4()), "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务变慢？", "scope": "没有现场观测材料"})}}
+    report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "仍需更多证据", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少观测材料"], "recommendations": ["补充观测材料"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
+    submit = {"id": "call-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "目前还需要总结。"}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [submit]}}]},
+    ]
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    history = app.history(conversation, "handed_off")
+    investigation_id = history["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive", json.dumps(detail) + f" calls={len(app.calls)} overflow={app.reply_overflow} toolsets={[[tool['function']['name'] for tool in call['body'].get('tools', [])] for call in app.calls]}"
+    assert detail["report"]["conclusion"] == report["conclusion"]
+    assert len(app.calls) == 3
+    assert app.calls[2]["body"]["tools"] == [ASK_USER_TOOL, SUBMIT_REPORT_TOOL, READ_CONTEXT_TOOL]
+    assert app.reply_overflow is False
+
+
+def test_handoff_fails_after_one_prose_report_repair(app: Harness) -> None:
+    create = {"id": str(uuid4()), "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务变慢？", "scope": "没有现场观测材料"})}}
+    prose = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "仍未提交工具报告。"}}]}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        prose,
+        prose,
+    ]
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为什么变慢？").status_code == 202
+    history = app.history(conversation, "handed_off")
+    investigation_id = history["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+        if detail["status"] in {"failed", "completed_conclusive", "completed_inconclusive"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "failed", json.dumps(detail) + "\\n" + app.log_text()
+    assert detail["failure_code"] == "missing_agent_report"
+    assert len(app.calls) == 3
+    assert app.reply_overflow is False
+
+
 def test_unsupported_response_media_type_fails(app: Harness) -> None:
     """不将协议之外的媒体类型误认成完整模型响应。"""
     app.response_type = "application/json"
