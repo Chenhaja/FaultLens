@@ -133,6 +133,7 @@ export default function App() {
   const [investigationQuestion, setInvestigationQuestion] = useState('');
   const independentSubmission = useRef<{ question: string; submission_id: string } | null>(null);
   const [conversation, setConversation] = useState<Conversation | null>(null);
+  const [inspectorInvestigation, setInspectorInvestigation] = useState<Investigation | null>(null);
   const pending = useRef<Record<string, PendingSubmission>>(readPending());
   const retrySubmissions = useRef<Record<string, string>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -148,6 +149,9 @@ export default function App() {
   const refresh = useRef<{ id: string; read: () => Promise<void> } | null>(null);
   const viewGeneration = useRef(0);
   const draft = selected ? drafts[selected] ?? '' : '';
+  const linkedInvestigationId = selected
+    ? conversation?.active_investigation?.id ?? [...(conversation?.turns ?? [])].reverse().find(turn => turn.investigation_id)?.investigation_id ?? null
+    : null;
   const active = (conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false)
     || (conversation?.supplements.some(receipt => receipt.status === 'pending_supplement') ?? false);
 
@@ -158,6 +162,32 @@ export default function App() {
       .catch(() => { if (!stopped) setReferenceCandidates([]); });
     return () => { stopped = true; };
   }, [reload]);
+
+  useEffect(() => {
+    if (!selected || !linkedInvestigationId || linkedInvestigationId === investigationId) {
+      setInspectorInvestigation(null);
+      return;
+    }
+    const id = linkedInvestigationId;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function readInspector() {
+      try {
+        const result = await request<Investigation>(`/api/investigations/${encodeURIComponent(id)}`, { signal: controller.signal });
+        if (controller.signal.aborted || result.id !== id) return;
+        setInspectorInvestigation(result);
+        if (['queued', 'running', 'recovering', 'cancelling'].includes(result.status)) timer = setTimeout(() => void readInspector(), 750);
+      } catch (cause) {
+        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '调查检查器读取失败。');
+      }
+    }
+    void readInspector();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [selected, linkedInvestigationId, investigationId, reload]);
+
+  useEffect(() => {
+    setInspectorInvestigation(null);
+  }, [selected]);
 
   useEffect(() => {
     let stopped = false;
@@ -670,7 +700,9 @@ export default function App() {
       </header>
       {error && <div className="error" role="alert">{error}</div>}
       {selected && pending.current[selected] && <p role="status">存在结果不明的提交，浏览器未保存原文。请重新输入原文确认，摘要匹配后才会沿用原提交身份；不会自动补发。</p>}
-      <div className="messages" ref={scroller} onScroll={() => {
+      <div className={`conversation-layout${selected && inspectorInvestigation ? '' : ' single-column'}`}>
+        <section className="conversation-column" aria-label={selected ? '会话工作区' : '调查工作区'}>
+          <div className="messages" ref={scroller} onScroll={() => {
         const element = scroller.current;
         if (element) {
           pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 60;
@@ -821,6 +853,46 @@ export default function App() {
           <button type="submit" disabled={!selected || !draft.trim() || active || busy || loading}>发送</button>
         </div>
       </form>}
+        </section>
+        {selected && inspectorInvestigation && !investigationId && <aside className="investigation-inspector" aria-label="调查检查器" data-testid="conversation-investigation-inspector">
+          <header className="inspector-header">
+            <div><span className="eyebrow">INVESTIGATION</span><h2>关联调查</h2></div>
+            <span className={`inspector-status status-${inspectorInvestigation.status}`} data-testid="conversation-investigation-status">
+              {{ queued: '等待处理', running: '调查进行中', recovering: '正在恢复', waiting_user: '等待你补充', cancelling: '正在取消', cancelled: '已取消', failed: '调查失败', completed_conclusive: '调查已完成', completed_inconclusive: '调查已完成（证据不足）' }[inspectorInvestigation.status] ?? inspectorInvestigation.status}
+            </span>
+          </header>
+          <p className="inspector-id">调查 ID：<code>{inspectorInvestigation.id}</code></p>
+          {inspectorInvestigation.status === 'waiting_user' && inspectorInvestigation.waiting_question && <section className="inspector-section" aria-label="等待补充信息">
+            <h3>等待补充信息</h3><p>{inspectorInvestigation.waiting_question.question}</p>
+            <small>{inspectorInvestigation.waiting_question.missing_information_significance}</small>
+            <p>请在左侧会话输入框回答，答案会绑定到当前调查。</p>
+          </section>}
+          {['queued', 'running', 'recovering', 'cancelling'].includes(inspectorInvestigation.status) && <section className="inspector-section">
+            <h3>调查进度</h3><p>后台正在处理本次调查，新的状态会自动更新。</p>
+          </section>}
+          {inspectorInvestigation.status === 'failed' && <section className="inspector-section inspector-failure" role="status">
+            <h3>调查未能完成</h3><p>{inspectorInvestigation.failure_message ?? '无法交付有效报告。'}</p>
+            {inspectorInvestigation.failure_code && <code>{inspectorInvestigation.failure_code}</code>}
+          </section>}
+          <section className="inspector-section inspector-counts">
+            <span>工具调用：{inspectorInvestigation.tool_calls.length}</span>
+            <span>证据快照：{inspectorInvestigation.evidence.length}</span>
+          </section>
+          {inspectorInvestigation.tool_calls.length > 0 && <section className="inspector-section">
+            <h3>最近的调查活动</h3><ol className="inspector-activity">{inspectorInvestigation.tool_calls.slice(-4).map(call => <li key={call.id}><strong>{call.tool_name}</strong><span>{call.status}</span></li>)}</ol>
+          </section>}
+          {inspectorInvestigation.report && <section className="inspector-section inspector-report">
+            <h3>正式报告</h3><p className="inspector-conclusion">{inspectorInvestigation.report.conclusion}</p>
+            <p>确定程度：{inspectorInvestigation.report.certainty === 'conclusive' ? '有证据支持' : '证据不足'}</p>
+            <p>恢复状态：{inspectorInvestigation.report.recovery_status}</p>
+          </section>}
+          {!inspectorInvestigation.report && inspectorInvestigation.report_id && <section className="inspector-section" role="status">
+            <h3>报告已清理</h3><p>正式报告已按保留策略清理，身份与调查状态仍保留。</p>
+          </section>}
+          {inspectorInvestigation.evidence.some(item => !item.available) && <p className="inspector-retention" role="status">部分证据快照已按保留策略清理。</p>}
+          <a className="inspector-link" href={`/?investigation=${encodeURIComponent(inspectorInvestigation.id)}`} onClick={event => { event.preventDefault(); openInvestigation(inspectorInvestigation.id); }}>打开调查详情</a>
+        </aside>}
+      </div>
     </main>
   </div>;
 }

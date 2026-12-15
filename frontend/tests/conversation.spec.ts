@@ -706,3 +706,81 @@ test('窄矮视口可读取长回答，模型 HTML 仅作为文本展示', async
   expect(await history.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
   await page.screenshot({ path: 'test-results/conversation-narrow.png' });
 });
+
+test.describe('conversation investigation inspector', () => {
+  async function mockConversation(page: import('@playwright/test').Page, conversation: Record<string, any>, investigation?: Record<string, any>) {
+    await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id: conversation.id, created_at: '2026-12-15T00:00:00Z' }] } }));
+    await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+    await page.route('**/api/prometheus', route => route.fulfill({ json: { configured: false, tools: [], limits: null } }));
+    await page.route('**/api/loki', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+    await page.route('**/api/tempo', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+    await page.route(`**/api/conversations/${conversation.id}`, route => route.fulfill({ json: conversation }));
+    await page.route(`**/api/conversations/${conversation.id}/events**`, route => route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: ': keep-alive\n\n' }));
+    if (investigation) await page.route(`**/api/investigations/${investigation.id}`, route => route.fulfill({ json: investigation }));
+    await page.goto(`/?conversation=${conversation.id}`);
+  }
+
+  test('active inspector shows status, ID, counts and keeps ordinary sends associated', async ({ page }) => {
+    const submitted: { body?: Record<string, unknown> } = {};
+    const conversation = { id: 'inspector-active', messages: [], turns: [], supplements: [], cursor: 'v1.conversation.inspector-active.1.1', active_investigation: { id: 'inv-active', status: 'running', waiting_question: null } };
+    await mockConversation(page, conversation, { id: 'inv-active', status: 'running', report: null, report_id: null, tool_calls: [{ id: 'tool-1', tool_name: 'prometheus_query', status: 'succeeded' }], evidence: [] });
+    await page.route(`**/api/conversations/${conversation.id}/messages`, async route => { submitted.body = route.request().postDataJSON(); await route.fulfill({ status: 202, json: { status: 'pending_supplement' } }); });
+    const inspector = page.getByRole('complementary', { name: '调查检查器' });
+    await expect(inspector).toContainText('调查进行中');
+    await expect(inspector).toContainText('inv-active');
+    await expect(inspector).toContainText('工具调用：1');
+    await page.getByRole('textbox', { name: '消息' }).fill('补充上下文');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    await expect.poll(() => submitted.body).toMatchObject({ content: '补充上下文' });
+  });
+
+  test('waiting inspector shows question and ordinary composer sends its association', async ({ page }) => {
+    const submitted: { body?: Record<string, unknown> } = {};
+    const conversation = { id: 'inspector-waiting', messages: [], turns: [], supplements: [], cursor: 'v1.conversation.inspector-waiting.1.1', active_investigation: { id: 'inv-waiting', status: 'waiting_user', waiting_question: { id: 'question-1', question: '哪个时间段受影响？', missing_information_significance: '用于限定查询范围' } } };
+    await mockConversation(page, conversation, { id: 'inv-waiting', status: 'waiting_user', waiting_question: conversation.active_investigation.waiting_question, report: null, tool_calls: [], evidence: [] });
+    await page.route(`**/api/conversations/${conversation.id}/messages`, async route => { submitted.body = route.request().postDataJSON(); await route.fulfill({ status: 202, json: { status: 'pending_supplement' } }); });
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toContainText('哪个时间段受影响？');
+    await page.getByRole('textbox', { name: '消息' }).fill('14:00 到 15:00');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    await expect.poll(() => submitted.body).toMatchObject({ investigation_id: 'inv-waiting', question_id: 'question-1' });
+  });
+
+  test('latest completed linked turn shows conclusion and evidence retention state', async ({ page }) => {
+    const id = 'inspector-completed';
+    const conversation = { id, messages: [{ id: 'm-1', role: 'user', content: '调查', seq: 1 }], turns: [{ id: 'turn-1', status: 'succeeded', can_retry: false, submission_id: null, attempt_number: 1, user_message_id: 'm-1', assistant_message_id: null, error_code: null, error_message: null, attempt_id: null, investigation_id: 'inv-completed' }], supplements: [], cursor: `v1.conversation.${id}.1.1` };
+    await mockConversation(page, conversation, { id: 'inv-completed', status: 'completed_inconclusive', report_id: 'report-1', report: { coverage: '指标', certainty: 'inconclusive', conclusion: '仍需更多证据' }, report_available: true, report_unavailable_reason: null, tool_calls: [{ id: 'tool-1' }], evidence: [{ id: 'e-1', available: false, unavailable_reason: 'expired' }] });
+    const inspector = page.getByRole('complementary', { name: '调查检查器' });
+    await expect(inspector).toContainText('调查已完成');
+    await expect(inspector).toContainText('仍需更多证据');
+    await expect(inspector).toContainText('部分证据快照已按保留策略清理');
+  });
+
+  test('no linked investigation renders no inspector', async ({ page }) => {
+    const id = 'inspector-none';
+    await mockConversation(page, { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1` });
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toHaveCount(0);
+  });
+
+  test('detail link opens existing view and back returns to conversation', async ({ page }) => {
+    const id = 'inspector-navigation';
+    const conversation = { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1`, active_investigation: { id: 'inv-navigation', status: 'completed_conclusive', waiting_question: null } };
+    await mockConversation(page, conversation, { id: 'inv-navigation', status: 'completed_conclusive', report_id: 'r-1', report: { coverage: '指标', certainty: 'conclusive', conclusion: '已定位', evidence: [], alternatives: [], gaps: [], recommendations: [], risks: [], recovery_status: '恢复正常' }, report_available: true, tool_calls: [], evidence: [], conversation_id: id });
+    const inspector = page.getByRole('complementary', { name: '调查检查器' });
+    await inspector.getByRole('link', { name: '打开调查详情' }).click();
+    await expect(page).toHaveURL(/investigation=inv-navigation/);
+    await expect(page.getByTestId('investigation-report')).toContainText('已定位');
+    await page.getByRole('button', { name: '返回发起会话' }).click();
+    await expect(page).toHaveURL(/conversation=inspector-navigation/);
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toBeVisible();
+  });
+
+  test('responsive layout becomes one column below desktop split breakpoint', async ({ page }) => {
+    const id = 'inspector-responsive';
+    await page.setViewportSize({ width: 800, height: 700 });
+    const conversation = { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1`, active_investigation: { id: 'inv-responsive', status: 'running', waiting_question: null } };
+    await mockConversation(page, conversation, { id: 'inv-responsive', status: 'running', report: null, tool_calls: [], evidence: [] });
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toBeVisible();
+    const columns = await page.locator('.conversation-layout').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length);
+    expect(columns).toBe(1);
+  });
+});
