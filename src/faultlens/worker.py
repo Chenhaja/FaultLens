@@ -383,19 +383,20 @@ async def run() -> None:
                 except SensitiveFailure as exc:
                     raise ModelFailure("sensitive_processing_failed") from exc
 
-            def request_messages(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                # Keep DB snapshots outside durable messages; neither tool transitions nor history compaction retain them.
-                return [{key: value for key, value in item.items() if key != "id"} for item in [messages[0], *snapshots, *messages[1:]]]
-
-            async def fit_context(snapshots: list[dict[str, Any]]) -> None:
+            async def fit_context(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 nonlocal messages
+                messages = identify_context(messages)
                 prepared, _ = await prepare_context(
                     messages, settings=settings, generate=summarize_investigation,
                     tools=toolset, anchor_message_id=anchor_message_id,
                     request_local_messages=snapshots,
                 )
+                request_view = protocol_messages([prepared[0], *snapshots, *prepared[1:]])
+                # Restore durable payloads by stable message ID, never by list position.
+                originals = {item["id"]: item for item in messages if item["role"] == "tool"}
+                prepared = [originals[item["id"]] if item["role"] == "tool" else item for item in prepared]
                 if prepared == messages:
-                    return
+                    return request_view
                 with pool.connection() as conn:
                     with conn.transaction():
                         row = conn.execute(
@@ -406,6 +407,7 @@ async def run() -> None:
                             raise ModelFailure("context_checkpoint_rejected")
                         investigations.archive_context(conn, identifier, messages)
                 messages = prepared
+                return request_view
 
             while True:
                 if investigations.is_cancelled(pool, identifier):
@@ -417,7 +419,7 @@ async def run() -> None:
                         _tcp_tls_authorization_message(pool, identifier, policy),
                         _http_health_authorization_message(pool, identifier, policy),
                     ]
-                    await fit_context(snapshots)
+                    request_view = await fit_context(snapshots)
                     supplement_message_ids = []
                     for item in messages:
                         if item.get("id") is None:
@@ -430,7 +432,7 @@ async def run() -> None:
                         investigations.freeze_supplements, pool, identifier, job_id,
                         supplement_message_ids, supplement_seq, messages,
                     )
-                    response = await call_investigation_model(request_messages(snapshots), tools=toolset)
+                    response = await call_investigation_model(request_view, tools=toolset)
                     response, output_count = policy.process(response)
                     response = validate_response(response)
                 else:

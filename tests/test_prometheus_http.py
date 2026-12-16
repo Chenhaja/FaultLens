@@ -325,7 +325,12 @@ def test_report_retention_expires_independently_and_preserves_its_identity(app: 
     reference_history = app.history(reference_conversation, "succeeded")
     reference = next(message for message in reference_history["messages"] if message["role"] == "user")["references"][0]
     assert reference["report_id"] == report_id
-    assert reference["report"]["conclusion"] == "现有信息不足以确定原因"
+    assert detail["report"]["conclusion"] == "现有信息不足以确定原因"
+    # The one-byte capacity policy may retire the report between the two reads.
+    if retirement == "capacity" and reference["report"] is None:
+        assert reference["report_unavailable_reason"] == "capacity"
+    else:
+        assert reference["report"]["conclusion"] == detail["report"]["conclusion"]
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -732,6 +737,7 @@ def test_supplement_without_saved_model_response_is_marked_not_included(app: Har
         app.replies = [
             {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-failing-supplement", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "无观测材料"})}}]}}]},
             lambda body: (request_started.set(), release_request.wait(5), {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "不完整的回答不能构成纳入回执"}}]})[-1],
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "修正仍未提交报告"}}]},
         ]
         app.start(worker=True)
         conversation = app.create()
@@ -800,6 +806,155 @@ def test_completion_commits_before_late_message_and_keeps_it_in_ordinary_convers
     late_message = next(message for message in completed["messages"] if message["content"] == "调查结束后仍要讨论一个新问题")
     assert late_message["investigation_id"] is None
     assert len(app.calls) == 3 and not app.reply_overflow
+
+
+def test_large_series_discovery_cards_and_explicit_pages_preserve_durable_evidence(app: Harness) -> None:
+    """218 KiB discovery is carded only in model requests, then explicitly paged."""
+    from faultlens.tokens import load_tokenizer
+
+    tokenizer = app.env["FAULTLENS_TOKENIZER_PATH"]
+    counter = load_tokenizer(tokenizer)
+    fixture = PrometheusFixture()
+    series = [
+        {"__name__": "http_requests_total", "job": "api", "instance": f"node-{index:04d}:8080", "route": f"/synthetic/{index:04d}", "description": "synthetic-series-" * 6}
+        for index in range(800)
+    ]
+    payload = {"status": "success", "data": series, "warnings": [], "infos": []}
+    padding = 218 * 1024 - len(json.dumps(payload).encode())
+    assert padding > 0
+    series[-1]["description"] += "x" * padding
+    assert len(json.dumps(payload).encode()) == 218 * 1024
+    observed: dict[str, Any] = {}
+
+    def reply(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }],
+        }}]}
+
+    def read_card(body: dict[str, Any]) -> dict[str, Any]:
+        card = json.loads(body["messages"][-1]["content"])
+        assert card["kind"] == "evidence_reference"
+        assert card["read_tool"] == "prometheus_read_evidence"
+        assert card["requires_explicit_read"] is True
+        assert len(card["evidence_ids"]) == 1
+        assert "data" not in card
+        observed["evidence_id"] = card["evidence_ids"][0]
+        return reply("read-series-first", card["read_tool"], {
+            "evidence_id": observed["evidence_id"], "limit": 1200,
+        })
+
+    def continue_page(body: dict[str, Any]) -> dict[str, Any]:
+        result = json.loads(body["messages"][-1]["content"])
+        assert result["status"] == "success" and result["requeried"] is False
+        assert result["evidence_ids"] == [observed["evidence_id"]]
+        page = result["data"]
+        assert page["format"] == "json_records" and page["records"]
+        assert page["cursor"] == 0 and page["view_partial"] is True
+        assert isinstance(result["next_cursor"], str) and result["next_cursor"].startswith("v1.")
+        assert result["next_cursor"] == page["next_cursor"]
+        observed["first"] = result
+        return reply("read-series-next", "prometheus_read_evidence", {
+            "evidence_id": observed["evidence_id"], "cursor": result["next_cursor"], "limit": 1200,
+        })
+
+    def submit_partial_report(body: dict[str, Any]) -> dict[str, Any]:
+        result = json.loads(body["messages"][-1]["content"])
+        assert result["status"] == "success" and result["requeried"] is False
+        assert result["evidence_ids"] == [observed["evidence_id"]]
+        page = result["data"]
+        assert page["format"] == "json_records" and page["records"]
+        assert page["cursor"] == observed["first"]["next_cursor"]
+        assert page["view_partial"] is True and page["has_more"] is True
+        assert result["next_cursor"] == page["next_cursor"] != page["cursor"]
+        first_paths = {record["path"] for record in observed["first"]["data"]["records"]}
+        assert first_paths.isdisjoint(record["path"] for record in page["records"])
+        observed["second"] = result
+        observed["report"] = {
+            "coverage": "Series discovery; only two explicit evidence pages read (partial coverage).",
+            "certainty": "inconclusive", "conclusion": "Partial discovery evidence cannot establish a root cause.",
+            "evidence": [observed["evidence_id"]], "alternatives": ["Other services or routes may be involved."],
+            "gaps": ["Unread series remain after next_cursor; evidence has not been fully read."],
+            "recommendations": ["Continue reading the saved snapshot before content-dependent conclusions."],
+            "risks": ["Partial evidence coverage is not proof of absence."], "recovery_status": "Not verified",
+        }
+        return reply("report-partial-series", "submit_report", observed["report"])
+
+    try:
+        fixture.payload = payload
+        app.env.update({
+            "FAULTLENS_PROMETHEUS_URL": fixture.url,
+            "FAULTLENS_TEST_TOKENIZER_PATH": tokenizer,
+            "FAULTLENS_TOKENIZER_PATH": tokenizer,
+            "FAULTLENS_MAX_INPUT_TOKENS": "8192",
+            "FAULTLENS_MAX_OUTPUT_TOKENS": "128",
+            "FAULTLENS_MODEL_CONTEXT_TOKENS": "8320",
+            "FAULTLENS_TOKEN_RESERVE": "32",
+            "FAULTLENS_MAX_CONTEXT_BYTES": "1048576",
+            "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
+            "FAULTLENS_MODEL_TIMEOUT_SECONDS": "30",
+        })
+        app.replies = [
+            reply("discover-large-series", "prometheus_discover", {"operation": "series", "match": ['{job="api"}']}),
+            read_card, continue_page, submit_partial_report,
+        ]
+        app.start(worker=True)
+        created = app.client.post("/api/investigations", json={
+            "question": "Investigate API errors using saved series evidence.", "submission_id": str(uuid4()),
+        })
+        assert created.status_code == 202, created.text
+        identifier = created.json()["id"]
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{identifier}").json()
+            if detail["status"] in {"completed_inconclusive", "completed_conclusive", "failed"}:
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\n" + app.log_text()
+        assert detail["report"]["certainty"] == "inconclusive"
+        for key, value in observed["report"].items():
+            assert detail["report"][key] == value
+        assert len(app.calls) == 4 and not app.reply_overflow
+        assert app.replies == []
+        for call in app.calls:
+            request = call["body"]
+            assert request["tools"] and request["messages"]
+            estimated = counter.estimate(request)
+            assert estimated + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= int(app.env["FAULTLENS_MAX_INPUT_TOKENS"])
+            assert estimated + request["max_tokens"] + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= int(app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"])
+        assert len(fixture.calls) == 1 and fixture.calls[0].startswith("/api/v1/series?")
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            evidence_rows = conn.execute(
+                "SELECT id,value FROM investigation_evidence WHERE investigation_id=%s", (identifier,),
+            ).fetchall()
+            tool_rows = conn.execute(
+                "SELECT call_id,tool_name,arguments,result FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY model_round", (identifier,),
+            ).fetchall()
+            context = conn.execute("SELECT model_context FROM investigations WHERE id=%s", (identifier,)).fetchone()[0]
+        assert len(evidence_rows) == 1
+        assert str(evidence_rows[0][0]) == observed["evidence_id"]
+        assert evidence_rows[0][1]["data"] == series
+        assert [row[1] for row in tool_rows] == ["prometheus_discover", "prometheus_read_evidence", "prometheus_read_evidence"]
+        discovery_result = tool_rows[0][3]
+        assert discovery_result["data"] == evidence_rows[0][1]
+        assert discovery_result["data"]["data"] == series
+        assert discovery_result["evidence_ids"] == [observed["evidence_id"]]
+        assert tool_rows[1][3] == observed["first"]
+        assert tool_rows[2][3] == observed["second"]
+        assert "cursor" not in tool_rows[1][2]
+        assert tool_rows[2][2]["cursor"] == observed["first"]["next_cursor"]
+        durable_results = {message["tool_call_id"]: json.loads(message["content"]) for message in context if message.get("role") == "tool"}
+        for call_id, _, _, result in tool_rows:
+            assert durable_results[call_id] == result
+            assert durable_results[call_id].get("kind") != "evidence_reference"
+        snapshot = app.client.get(f"/api/investigations/{identifier}/evidence/{observed['evidence_id']}")
+        assert snapshot.status_code == 200
+        assert snapshot.json()["value"] == evidence_rows[0][1]
+        assert len(fixture.calls) == 1
+    finally:
+        fixture.close()
 
 
 def test_report_can_reference_returned_evidence_id_without_requery(app: Harness) -> None:

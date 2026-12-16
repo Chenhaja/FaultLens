@@ -4,7 +4,7 @@ from copy import deepcopy
 from collections.abc import Awaitable, Callable
 import hashlib
 import json
-from typing import Any
+from typing import Any, cast
 
 from faultlens.config import Settings
 
@@ -100,6 +100,31 @@ async def prepare_context(
             request["tool_choice"] = "auto"
         return settings.token_counter.estimate(request) + settings.token_reserve
 
+    def compact_model_view(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        view = list(candidate)
+        savings: list[tuple[int, int, str]] = []
+        threshold = min(1500, max(1, settings.max_input_tokens // 4))
+        for index, item in enumerate(candidate):
+            if item.get("role") != "tool":
+                continue
+            card = _evidence_reference_card(item, candidate)
+            if card is None:
+                continue
+            size = settings.token_counter.estimate_tool_content(item["content"])
+            saved = size - settings.token_counter.estimate_tool_content(card)
+            if saved <= 0:
+                continue
+            if size > threshold:
+                view[index] = {**item, "content": card}
+            else:
+                savings.append((saved, index, card))
+        for _, index, card in sorted(savings, key=lambda entry: -entry[0]):
+            if estimate_request_tokens(view) <= settings.max_input_tokens:
+                break
+            view[index] = {**view[index], "content": card}
+        return view
+
+    current = compact_model_view(current)
     count = estimate_request_tokens(current)
     cut = max(0, len(original) - 6)
     while cut > 0 and original[cut].get("role") == "tool":
@@ -160,7 +185,7 @@ async def prepare_context(
                     "source_message_ids": sources,
                     "retired_through_message_id": str(retired[-1]["id"]) if retired[-1].get("id") else None,
                 }
-                candidate = [summary_message(candidate_summary), *cards]
+                candidate = compact_model_view([summary_message(candidate_summary), *cards])
                 if estimate_request_tokens(candidate) <= settings.max_input_tokens:
                     return candidate, candidate_summary
                 failure = ModelFailure("input_token_limit")
@@ -189,17 +214,58 @@ READ_CONTEXT_TOOL = {"type": "function", "function": {
 }}
 
 
+def _evidence_reference_card(message: dict[str, Any], messages: list[dict[str, Any]]) -> str | None:
+    try:
+        result = json.loads(message["content"])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(result, dict) or result.get("status") != "success":
+        return None
+    evidence_ids = result.get("evidence_ids")
+    if not isinstance(evidence_ids, list) or not evidence_ids or not all(isinstance(item, str) for item in evidence_ids):
+        return None
+    tool_name = None
+    call_id = message.get("tool_call_id")
+    for previous in reversed(messages):
+        if previous.get("role") != "assistant":
+            continue
+        call = next((item for item in previous.get("tool_calls", []) if isinstance(item, dict) and item.get("id") == call_id), None)
+        if call is not None:
+            tool_name = call.get("function", {}).get("name")
+            break
+    read_tool = next((name + "_read_evidence" for name in ("prometheus", "loki", "tempo") if isinstance(tool_name, str) and tool_name.startswith(name + "_")), None)
+    if read_tool is None or tool_name == read_tool or result.get("kind") == "evidence_reference":
+        return None
+    warnings = result.get("warnings", [])
+    return json.dumps({
+        "kind": "evidence_reference",
+        "tool": tool_name,
+        "read_tool": read_tool,
+        "status": result.get("status"),
+        "completeness": result.get("completeness"),
+        "view_partial": True,
+        "warnings": warnings if len(json.dumps(warnings)) <= 256 else [],
+        "warnings_in_snapshot": bool(warnings),
+        "evidence_ids": evidence_ids,
+        "requires_explicit_read": True,
+        "notice": f"Not fully read; use {read_tool} before content-dependent claims.",
+    }, ensure_ascii=False, separators=(",", ":"))
+
+
 def compact_messages(
     messages: list[dict[str, Any]],
     *,
     anchor_message_id: str | None,
     recent_limit: int,
+    max_latest_tool_result_tokens: int | None = None,
+    estimate_tool_tokens: Callable[[str], int] | None = None,
+    force_latest_tool_call_ids: set[str] | None = None,
+    card_historical_tool_results: bool = True,
 ) -> dict[str, Any]:
     """Retain an anchor and recent messages while reference-carding old tool results.
 
-    The latest contiguous tool-result batch is always retained, even when it falls
-    just outside the recent-message window. The input list and its nested values
-    are never modified.
+    The latest contiguous tool-result batch is kept, but oversized evidence-bearing
+    results can be replaced in the model view by explicit-read cards.
     """
     if recent_limit < 0:
         raise ValueError("recent_limit must be non-negative")
@@ -286,10 +352,29 @@ def compact_messages(
     for index, message in enumerate(copied):
         if index not in keep:
             continue
-        if message.get("role") == "tool" and index not in latest_batch:
-            card = {key: deepcopy(value) for key, value in message.items() if key in {"id", "tool_call_id"}}
-            card.update({"role": "tool", "content": REFERENCE_CONTENT})
-            compacted.append(card)
+        if message.get("role") == "tool" and index not in latest_batch and card_historical_tool_results:
+            evidence_card = _evidence_reference_card(message, copied)
+            if evidence_card is not None:
+                card = {key: deepcopy(value) for key, value in message.items() if key in {"id", "tool_call_id"}}
+                card.update({"role": "tool", "content": evidence_card})
+                compacted.append(card)
+            else:
+                card = {key: deepcopy(value) for key, value in message.items() if key in {"id", "tool_call_id"}}
+                card.update({"role": "tool", "content": REFERENCE_CONTENT})
+                compacted.append(card)
+        elif message.get("role") == "tool" and (max_latest_tool_result_tokens is not None or force_latest_tool_call_ids) and estimate_tool_tokens is not None:
+            card_content = _evidence_reference_card(message, copied)
+            if card_content is not None:
+                original_tokens = estimate_tool_tokens(message.get("content", ""))
+                card_tokens = estimate_tool_tokens(card_content)
+                force_card = message.get("tool_call_id") in (force_latest_tool_call_ids or set())
+                should_card = force_card or (max_latest_tool_result_tokens is not None and original_tokens > max_latest_tool_result_tokens)
+                if card_tokens < original_tokens and should_card:
+                    compacted.append({**message, "content": card_content})
+                else:
+                    compacted.append(message)
+            else:
+                compacted.append(message)
         else:
             compacted.append(message)
 

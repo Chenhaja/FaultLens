@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 from typing import Any
 
@@ -84,6 +85,7 @@ def _compaction_test_estimate(request: dict[str, Any]) -> int:
     return len(messages) * 100
 
 
+def test_identical_context_messages_receive_distinct_stable_ids() -> None:
     messages = [
         {"role": "user", "content": "repeat"},
         {"role": "assistant", "content": "same response"},
@@ -145,6 +147,7 @@ def test_failed_summary_refuses_to_drop_originals_when_over_budget() -> None:
     assert [message["id"] for message in messages] == [f"m{index}" for index in range(10)]
 
 
+def test_saved_summary_retires_only_its_source_prefix() -> None:
     messages = [
         {"id": f"m{index}", "role": "user" if index % 2 else "assistant", "content": f"message {index}"}
         for index in range(1, 6)
@@ -266,6 +269,48 @@ def test_latest_tool_batch_and_explicit_read_cards_survive_compaction() -> None:
     assert next(item for item in compacted if item.get("id") == "new-result")["content"] == "latest result"
 
 
+def test_oversized_latest_observation_result_is_carded_without_mutating_source() -> None:
+    tool_result = {
+        "status": "success", "evidence_ids": ["evidence-1"], "completeness": "complete",
+        "data": {"data": [{"__name__": f"metric_{index}", "labels": {"job": "api"}} for index in range(30)]},
+    }
+    messages = [
+        {"id": "anchor", "role": "user", "content": "Investigate service health."},
+        {"id": "tool-call", "role": "assistant", "content": None, "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "prometheus_discover", "arguments": "{}"}}]},
+        {"id": "tool-result", "role": "tool", "tool_call_id": "call-1", "content": json.dumps(tool_result)},
+    ]
+    original = deepcopy(messages)
+
+    compacted = compact_messages(
+        messages, anchor_message_id="anchor", recent_limit=1,
+        max_latest_tool_result_tokens=30,
+        estimate_tool_tokens=lambda content: len(content),
+    )
+    result = next(item for item in compacted["messages"] if item.get("role") == "tool")
+    card = json.loads(result["content"])
+
+    assert result["tool_call_id"] == "call-1"
+    assert card["evidence_ids"] == ["evidence-1"]
+    assert card["read_tool"] == "prometheus_read_evidence"
+    assert card["completeness"] == "complete"
+    assert card["requires_explicit_read"] is True
+    assert "Not fully read" in card["notice"]
+    assert messages == original
+
+
+def test_latest_tool_result_below_card_threshold_remains_available() -> None:
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "prometheus_query", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call-1", "content": json.dumps({"status": "success", "evidence_ids": ["e-1"], "data": [1]})},
+    ]
+    compacted = compact_messages(
+        messages, anchor_message_id=None, recent_limit=1,
+        max_latest_tool_result_tokens=1000,
+        estimate_tool_tokens=lambda content: len(content),
+    )
+    assert compacted["messages"][-1]["content"] == messages[-1]["content"]
+
+
 def test_anchor_outside_recent_window_is_retained() -> None:
     messages = [
         {"id": "anchor", "role": "user", "content": "investigate this"},
@@ -277,6 +322,140 @@ def test_anchor_outside_recent_window_is_retained() -> None:
 
     assert compacted["anchor"] == messages[0]
     assert [message["id"] for message in compacted["messages"]] == ["anchor", "latest"]
+
+
+def test_prepare_context_cards_large_latest_result_before_failing_input_limit() -> None:
+    tool_result = {"status": "success", "evidence_ids": ["evidence-1"], "completeness": "complete", "data": [{"series": index, "labels": {"job": "api"}} for index in range(50)]}
+    messages = [
+        {"id": "anchor", "role": "user", "content": "Investigate."},
+        {"id": "call", "role": "assistant", "content": None, "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "prometheus_discover", "arguments": "{}"}}]},
+        {"id": "result", "role": "tool", "tool_call_id": "call-1", "content": json.dumps(tool_result)},
+    ]
+    original = deepcopy(messages)
+    settings = SimpleNamespace(
+        model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=1200, token_reserve=0,
+        token_counter=SimpleNamespace(estimate=lambda request: len(json.dumps(request)), estimate_tool_content=len),
+    )
+
+    async def no_summary(prompt):
+        raise AssertionError("A carded latest result should fit without historical summarization")
+
+    prepared, summary = asyncio.run(prepare_context(messages, settings=settings, generate=no_summary, tools=[]))
+
+    card = json.loads(prepared[-1]["content"])
+    assert card["evidence_ids"] == ["evidence-1"]
+    assert card["requires_explicit_read"] is True
+    assert summary is None
+    assert messages == original
+
+
+def test_prepare_context_cards_latest_batch_until_complete_request_fits() -> None:
+    calls = [{"id": str(i), "type": "function", "function": {"name": "prometheus_discover", "arguments": "{}"}} for i in range(6)]
+    messages = [{"id": "anchor", "role": "user", "content": "Investigate"},
+                {"role": "assistant", "content": None, "tool_calls": calls}]
+    for call in calls:
+        messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({
+            "status": "success", "evidence_ids": [call["id"]], "data": "x" * 850})})
+    original = deepcopy(messages)
+    settings = SimpleNamespace(model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=6000, token_reserve=32, token_counter=SimpleNamespace(
+            estimate=lambda request: len(json.dumps(request)), estimate_tool_content=len))
+
+    async def summarize(prompt):
+        return {"choices": [{"message": {"content": "Investigate"}}]}
+
+    prepared, _ = asyncio.run(prepare_context(messages, settings=settings, generate=summarize, anchor_message_id="anchor"))
+    results = [m for m in prepared if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in results] == [str(i) for i in range(6)]
+    assert [json.loads(m["content"])["evidence_ids"] for m in results] == [[str(i)] for i in range(6)]
+    assert any(json.loads(m["content"]).get("kind") == "evidence_reference" for m in results)
+    assert len(json.dumps(protocol_messages(prepared))) < 6000
+    assert messages == original
+
+
+def test_evidence_snapshot_reader_returns_structured_bounded_pages() -> None:
+    from faultlens.investigations import _bounded_snapshot
+
+    value = {
+        "id": "evidence-1", "source": "prometheus", "target": "series",
+        "completeness": "complete", "warnings": [],
+        "value": {"data": {"data": [{"__name__": f"metric_{i}", "labels": {"job": "api"}} for i in range(40)]}},
+    }
+    original = deepcopy(value)
+    settings = SimpleNamespace(
+        model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=12000,
+        token_counter=SimpleNamespace(estimate_tool_content=len),
+    )
+
+    first = _bounded_snapshot(value, 0, 2000, settings)
+    pages = [first]
+    while pages[-1]["has_more"]:
+        pages.append(_bounded_snapshot(value, pages[-1]["next_cursor"], 2000, settings))
+
+    assert first["format"] == "json_records"
+    assert first["has_more"] is True
+    assert first["source_completeness"] == "complete"
+    assert first["view_partial"] is True
+    assert all("path" in record and ("value" in record or record.get("oversized")) for page in pages for record in page["records"])
+    assert pages[-1]["next_cursor"] is None
+    assert pages[-1]["has_more"] is False
+    assert pages[-1]["view_partial"] is True
+    paths = [record["path"] for page in pages for record in page["records"]]
+    assert len(paths) == len(set(paths))
+    assert [r["value"] for p in pages for r in p["records"] if r["path"].endswith("/__name__")] == [f"metric_{i}" for i in range(40)]
+    for changed in ({**value, "id": "another"}, {**value, "value": {}}):
+        with pytest.raises(ValueError):
+            _bounded_snapshot(changed, first["next_cursor"], 2000, settings)
+    with pytest.raises(ValueError):
+        _bounded_snapshot(value, first["next_cursor"], 1200, settings)
+    assert _bounded_snapshot(value, 0, 2000, settings) == first
+    assert all(len(json.dumps(page, ensure_ascii=False)) <= 2000 for page in pages)
+    assert value == original
+    with pytest.raises(ValueError, match="证据读取游标无效"):
+        _bounded_snapshot(value, 1_000_000, 2000, settings)
+
+
+def test_evidence_page_limit_uses_the_configured_tokenizer() -> None:
+    tokenizer_path = os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH")
+    if not tokenizer_path:
+        pytest.skip("set FAULTLENS_TEST_TOKENIZER_PATH to run the configured tokenizer check")
+    from faultlens.investigations import _bounded_snapshot, _snapshot_page_tokens
+    from faultlens.tokens import load_tokenizer
+
+    value = {
+        "id": "evidence-tokenizer", "source": "prometheus", "target": "series",
+        "completeness": "complete", "warnings": [],
+        "value": {"data": {"data": [{"__name__": f"metric_{index}", "labels": {"job": "api", "instance": f"host-{index}"}} for index in range(200)]}},
+    }
+    settings = SimpleNamespace(
+        model_name="deepseek-flash", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=12000, token_counter=load_tokenizer(tokenizer_path),
+    )
+
+    page = _bounded_snapshot(value, 0, 1500, settings)
+
+    assert page["records"]
+    assert _snapshot_page_tokens(page, settings) <= 1500
+    assert page["has_more"] is True
+
+
+def test_evidence_snapshot_reader_marks_an_indivisible_oversized_value() -> None:
+    from faultlens.investigations import _bounded_snapshot
+
+    value = {"id": "e-1", "source": "prometheus", "completeness": "complete", "warnings": [], "value": {"opaque": "x" * 5000}}
+    settings = SimpleNamespace(
+        model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=12000,
+        token_counter=SimpleNamespace(estimate_tool_content=len),
+    )
+
+    page = _bounded_snapshot(value, 0, 2000, settings)
+
+    assert any(record.get("oversized") is True for record in page["records"])
+    assert page["source_completeness"] == "complete"
+    assert page["view_partial"] is True
 
 
 def test_latest_tool_batch_is_retained() -> None:

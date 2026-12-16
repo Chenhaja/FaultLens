@@ -320,6 +320,10 @@ class InputTokenCounter:
 
     tokenizer: Tokenizer
 
+    def estimate_tool_content(self, content: str) -> int:
+        """单结果只计正文与工具标签；完整请求仍须独立校验。"""
+        return len(self.tokenizer.encode(f"<tool_result>{content}</tool_result>", add_special_tokens=False).ids)
+
     def estimate(self, request: dict[str, Any]) -> int:
         """计量完整请求映射的参考 prompt，不包含显式 reserve。
 
