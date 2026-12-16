@@ -10,7 +10,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import httpx
-
+import psycopg
+from psycopg.rows import dict_row
+from faultlens.topology import query_observations
 from test_conversation_http import Harness
 from uuid import uuid4
 
@@ -193,6 +195,14 @@ def test_agent_tempo_trace_evidence_through_product_path(tmp_path: Any) -> None:
         assert trace[0]["spanId"] == "span-root" and trace[1]["parentSpanId"] == "span-root"
         assert "span-root" in json.dumps(detail_response.json()["value"], ensure_ascii=False)
         assert len(fixture.calls) == 2
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
+            observations = query_observations(conn, connection_id=fixture.url, scope=None)
+        assert len(observations) == 1
+        assert observations[0]["edges"] == []
+        assert "sampled_trace_not_complete_topology" in observations[0]["limitations"]
+        assert observations[0]["evidence_available"] is True
+        assert observations[0]["trigger"] == "investigation"
+        assert observations[0]["scope"] is None
     finally:
         fixture.close()
         app.close()

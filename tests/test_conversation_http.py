@@ -1232,7 +1232,7 @@ def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> N
     assert len(history["messages"]) == 1
     assert len(app.calls) == 2
     assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
-    assert app.calls[1]["body"]["tools"] == [TCP_TLS_TOOL, HTTP_HEALTH_TOOL, ASK_USER_TOOL, SUBMIT_REPORT_TOOL, READ_CONTEXT_TOOL]
+    assert [tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]] == ["tcp_tls_check", "http_health_check", "ask_user", "submit_report", "read_context_message"]
 
 
 
@@ -1261,7 +1261,7 @@ def test_handoff_repairs_a_prose_only_investigation_response(app: Harness) -> No
     assert detail["status"] == "completed_inconclusive", json.dumps(detail) + f" calls={len(app.calls)} overflow={app.reply_overflow} toolsets={[[tool['function']['name'] for tool in call['body'].get('tools', [])] for call in app.calls]}"
     assert detail["report"]["conclusion"] == report["conclusion"]
     assert len(app.calls) == 3
-    assert app.calls[2]["body"]["tools"] == [ASK_USER_TOOL, SUBMIT_REPORT_TOOL, READ_CONTEXT_TOOL]
+    assert [tool["function"]["name"] for tool in app.calls[2]["body"]["tools"]] == ["ask_user", "submit_report", "read_context_message"]
     assert app.reply_overflow is False
 
 
@@ -1522,15 +1522,68 @@ def test_message_during_open_investigation_is_pending_supplement(app: Harness) -
     assert updated["messages"][-1]["investigation_id"] == str(investigation_id)
     assert updated["supplements"][0]["status"] == "pending_supplement"
     assert len(app.calls) == 2
+def test_agent_service_ranking_is_delivered_with_report_in_session_and_detail(app: Harness) -> None:
+    """One Agent submission preserves ordered service hypotheses in the formal report."""
+    report = {
+        "coverage": "用户提供的服务异常描述，尚无现场观测",
+        "certainty": "inconclusive", "conclusion": "候选原因尚未确认",
+        "evidence": [], "alternatives": ["其他服务也可能受影响"],
+        "gaps": ["缺少现场观测"], "recommendations": ["核对候选服务指标"],
+        "risks": ["排名是假设而非确定根因"], "recovery_status": "未验证",
+        "service_ranking": ["checkoutservice", "paymentservice", "frontend"],
+        "recovery_judgment": {"criterion_source": "用户描述", "scope": "相关服务", "status": "insufficient", "evidence": []},
+    }
+    create = {"id": "create-ranked", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何异常？", "scope": "用户描述"})}}
+    submit = {"id": "submit-ranked", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [create]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [submit]}}]},
+    ]
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, "服务为何异常？").status_code == 202
+    identifier = app.history(conversation, "handed_off")["turns"][0]["investigation_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        if detail["status"] in {"completed_inconclusive", "failed"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\n" + "\n".join(line for line in app.log_text().splitlines() if 'investigation_failed' in line)
+    assert detail["report"] == report
+    session = app.history(conversation)
+    assert session["turns"][0]["report_id"] == detail["report_id"]
+    # Session references and investigation detail must read the same formal source.
+    app.replies = [{"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "这是尚未确认的服务排名"}}]}]
+    assert app.send(conversation, "解释这份报告", reference_ids=[identifier]).status_code == 202
+    session = app.history(conversation, "succeeded")
+    reference = session["messages"][-2]["references"][0]
+    assert reference["report_id"] == detail["report_id"]
+    assert reference["report"] == report
+    assert len(app.calls) == 3
+    assert not app.reply_overflow
+
+
 @pytest.mark.parametrize("repair_valid", [True, False])
-@pytest.mark.parametrize("omit_recovery_status", [False, True])
-def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair_valid: bool, omit_recovery_status: bool) -> None:
+@pytest.mark.parametrize("omit_recovery_status", [False, True, "ranking-string", "ranking-null", "ranking-object", "ranking-blank", "ranking-number", "ranking-duplicate"])
+def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair_valid: bool, omit_recovery_status: bool | str) -> None:
     """无效报告只允许 Agent 修正一次，不新增观测或由程序补报告。"""
     create = {"id": "create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务慢", "scope": "无观测"})}}
     bad = {"coverage": "无观测", "certainty": "maybe", "conclusion": "未知", "evidence": [], "alternatives": [], "gaps": [], "recommendations": [], "risks": [], "recovery_status": "未验证"}
     good = {"coverage": "无现场材料", "certainty": "inconclusive", "conclusion": "信息不足", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["无指标"], "recommendations": ["补充指标"], "risks": ["不构成根因"], "recovery_status": "未验证"}
     incomplete = {key: value for key, value in good.items() if key != "recovery_status"}
     invalid = incomplete if omit_recovery_status else bad
+    if isinstance(omit_recovery_status, str):
+        rankings = {
+            "ranking-string": "checkoutservice,paymentservice",
+            "ranking-null": None,
+            "ranking-object": [{"service": "checkoutservice", "rank": 1}],
+            "ranking-blank": ["checkoutservice", "  "],
+            "ranking-number": ["checkoutservice", 2],
+            "ranking-duplicate": ["checkoutservice", "checkoutservice"],
+        }
+        invalid = {**good, "service_ranking": rankings[omit_recovery_status]}
     first = {"id": "report-1", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(invalid)}}
     second = {"id": "report-2", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(good if repair_valid else invalid)}}
     app.replies = [

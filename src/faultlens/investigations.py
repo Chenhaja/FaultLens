@@ -199,6 +199,11 @@ SUBMIT_REPORT_TOOL = {
                 "recommendations": {"type": "array", "items": {"type": "string"}},
                 "risks": {"type": "array", "items": {"type": "string"}},
                 "recovery_status": {"type": "string"},
+                "service_ranking": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选的服务级根因候选排名，按可能性从高到低填写服务标识，不填指标或故障类型。仅由你根据调查证据提交；证据不足时省略或提交空列表，不要猜测。",
+                },
                 "recovery_judgment": {
                     "type": "object",
                     "properties": {
@@ -374,7 +379,8 @@ def validate_report(report: Any, material_ids: set[str]) -> dict[str, Any]:
         ValueError: 报告结构不完整或引用不属于本调查。
     """
     fields = {"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}
-    if not isinstance(report, dict) or set(report) not in {frozenset(fields), frozenset(fields | {"recovery_judgment"})}:
+    optional = {"recovery_judgment", "service_ranking"}
+    if not isinstance(report, dict) or not fields.issubset(report) or set(report) - fields - optional:
         raise ValueError("报告结构不完整")
     for name in ("coverage", "conclusion", "recovery_status"):
         if not isinstance(report[name], str) or not report[name].strip():
@@ -389,6 +395,12 @@ def validate_report(report: Any, material_ids: set[str]) -> dict[str, Any]:
             raise ValueError("报告列表章节无效")
     if any(reference not in material_ids for reference in report["evidence"]):
         raise ValueError("报告引用不属于当前调查")
+    if "service_ranking" in report:
+        ranking = report["service_ranking"]
+        if not isinstance(ranking, list) or any(not isinstance(service, str) or not service.strip() for service in ranking):
+            raise ValueError("服务排名必须为非空服务标识的列表")
+        if len(set(ranking)) != len(ranking):
+            raise ValueError("服务排名不得包含重复服务")
     judgment = report.get("recovery_judgment")
     if judgment is not None:
         expected = {"criterion_source", "scope", "status", "evidence"}
@@ -1224,6 +1236,9 @@ def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_i
                 result.update(status="cancelled", returned_after_cancel=True, used_for_analysis=False)
             conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,%s,'succeeded',%s)", (call_record_id, investigation_id, model_round, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
             conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_start,observed_end,query,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'tempo',%s,%s,%s,%s,%s,%s,%s,%s)", (eid, investigation_id, call_record_id, target, start, end, query, completeness, Jsonb(safe), Jsonb(warnings), count > 0))
+            if tool_name == "tempo_read_trace" and settings.tempo_url is not None and state["status"] == "running":
+                from faultlens.topology import append_trace_observation
+                append_trace_observation(conn, eid, connection_id=settings.tempo_url, scope=None, trigger="investigation", reason="tempo_read_trace")
     return result
 
 
