@@ -11,8 +11,8 @@ from faultlens.rcaeval_data import freeze_archive
 
 def make_archive(path: Path, *, reverse: bool = False) -> str:
     entries = []
-    for service in range(10):
-        for fault in range(3):
+    for service in range(5):
+        for fault in range(6):
             for repeat in range(3):
                 root = f"RE2-OB/svc{service}_f{fault}/{repeat}"
                 for name, data in {
@@ -42,6 +42,9 @@ def test_archive_freezes_exact_group_disjoint_reproducible_split(tmp_path):
     assert len(split["smoke"]) == 6
     assert split["feasibility_case"] == split["smoke"][0]
     assert set(split["smoke"]) <= set(split["splits"]["development"])
+    private = json.loads(result.inventory_path.read_text())
+    private_by_id = {case["case_id"]: case for case in private["cases"]}
+    assert len({private_by_id[case_id]["fault"] for case_id in split["smoke"]}) == 6
     assert split["split_kind"] == "project-defined in-distribution"
     assert split["test_policy"] == "frozen; no tuning; corrections require a new split version"
     private = json.loads(result.inventory_path.read_text())
@@ -96,8 +99,8 @@ def test_huggingface_directory_freezes_verified_files_and_blind_exports(tmp_path
     dataset = tmp_path / "dataset"
     dataset.mkdir()
     files = {}
-    for service in range(10):
-        for fault in ("cpu", "delay", "loss"):
+    for service in range(5):
+        for fault in ("cpu", "mem", "disk", "delay", "loss", "socket"):
             for repetition in range(1, 4):
                 root = f"re2ob_svc{service}_{fault}_{repetition}"
                 contents = {
@@ -154,8 +157,8 @@ def test_huggingface_directory_rejects_changed_cached_file(tmp_path):
     dataset = tmp_path / "dataset"
     dataset.mkdir()
     files = {}
-    for service in range(10):
-        for fault in ("cpu", "delay", "loss"):
+    for service in range(5):
+        for fault in ("cpu", "mem", "disk", "delay", "loss", "socket"):
             for repetition in range(1, 4):
                 root = f"re2ob_svc{service}_{fault}_{repetition}"
                 for name, data in {

@@ -43,8 +43,9 @@ def test_worker_reads_frozen_blind_case_and_persists_official_prediction(app: Ha
     split = json.loads(SPLIT_PATH.read_text(encoding="utf-8"))
     development_ids = split["splits"]["development"]
     assert isinstance(development_ids, list)
-    if case_id not in development_ids:
-        pytest.skip("current export is not a member of frozen public development split")
+    smoke_ids = split.get("smoke", development_ids[:6])
+    if case_id not in smoke_ids:
+        pytest.skip("current export is not a member of frozen six-case development smoke")
 
     # This literal is an explicit test-only Agent reply, not a ranking inferred from telemetry.
     ranking = ["adservice", "cartservice", "checkoutservice"]

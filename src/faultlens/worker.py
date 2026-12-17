@@ -348,14 +348,20 @@ async def run() -> None:
         try:
             evaluator_run = evaluator_authorization
             if evaluator_run is not None:
+                evaluator_metrics["case_id"] = evaluator_run.case_id
                 evaluator_metrics.update({
                     "decision_rounds": 0, "submit_calls": 0, "compaction_calls": 0,
                     "model_calls": 0, "total_api_calls": 0, "total_model_api_calls": 0,
+                    "tool_calls": 0, "tool_failures": 0, "evidence_count": 0,
+                    "evidence_complete_count": 0, "evidence_partial_count": 0,
+                    "evidence_failed_count": 0, "elapsed_seconds": 0.0,
+                    "estimated_input_tokens_total": 0, "peak_input_tokens": 0,
+                    "peak_context_pressure": 0.0,
+                    "tokens_before_compaction": None, "tokens_after_compaction": None,
                     "estimated_cost_usd": None, "cost_status": "unknown",
                     "estimated_cost_limit_usd": 2.0, "cost_limit_is_advisory": True,
                     "max_decision_rounds": 30, "case_timeout_seconds": 900,
                     "budget_trigger": None, "outcome": "undelivered",
-                    "termination_reason": "worker_failed", "delivery_status": "no_report",
                     "model": settings.model_name,
                     "prompt_sha256": hashlib.sha256(investigations.REPORT_INSTRUCTIONS.encode()).hexdigest(),
                     "code_revision": os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"),
@@ -450,6 +456,19 @@ async def run() -> None:
                         if state is None or state["status"] != "running":
                             raise ModelFailure("investigation_not_running")
                         if evaluator_run is not None:
+                            request_payload = {"model": settings.model_name, "messages": candidate,
+                                               "tools": tools, "stream": True,
+                                               "thinking": {"type": settings.thinking},
+                                               "max_tokens": settings.max_output_tokens}
+                            if tools:
+                                request_payload["tool_choice"] = "auto"
+                            estimated_tokens = settings.token_counter.estimate(request_payload)
+                            evaluator_metrics["estimated_input_tokens_total"] += estimated_tokens
+                            evaluator_metrics["peak_input_tokens"] = max(
+                                evaluator_metrics["peak_input_tokens"], estimated_tokens)
+                            evaluator_metrics["peak_context_pressure"] = max(
+                                evaluator_metrics["peak_context_pressure"],
+                                estimated_tokens / settings.model_context_tokens)
                             remaining = 900.0 - (time.monotonic() - started)
                             if remaining <= 0:
                                 evaluator_metrics["termination_reason"] = "case_timeout"
@@ -621,6 +640,16 @@ async def run() -> None:
                     tool_result = await asyncio.to_thread(evaluator_reader.dispatch, name, arguments)
                     tool_result, _ = policy.process(tool_result)
                     tool_result = await asyncio.to_thread(rcaeval_run.record_result, pool, identifier, job_id, worker_run_id, call["id"], name, arguments, tool_result, model_round, evaluator_run.case_id)
+                    evaluator_metrics["tool_calls"] += 1
+                    evaluator_metrics["evidence_count"] += 1
+                    status = tool_result.get("status")
+                    if status in {"unavailable", "failed"} or "error" in tool_result:
+                        evaluator_metrics["tool_failures"] += 1
+                        evaluator_metrics["evidence_failed_count"] += 1
+                    elif tool_result.get("partial") or tool_result.get("truncated") or tool_result.get("warnings"):
+                        evaluator_metrics["evidence_partial_count"] += 1
+                    else:
+                        evaluator_metrics["evidence_complete_count"] += 1
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
                     pending_tool_call = None
@@ -871,6 +900,8 @@ async def run() -> None:
                     evaluator_metrics["outcome"] = "empty_ranking" if not draft.get("service_ranking") else "delivered"
                     evaluator_metrics["delivery_status"] = "delivered"
                     evaluator_metrics["termination_reason"] = "report_submitted"
+                if evaluator_run is not None:
+                    evaluator_metrics["elapsed_seconds"] = round(time.monotonic() - started, 6)
                 report_id = investigations.complete(
                     pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier),
                     evaluation_prediction=(evaluator_run.case_id, prediction) if evaluator_run is not None and prediction is not None else None,
@@ -906,6 +937,7 @@ async def run() -> None:
             logger.warning("调查未能交付有效报告", exc_info=True, extra={"event": "investigation_failed", "error_code": code, **context})
             try:
                 if evaluator_run is not None:
+                    evaluator_metrics["elapsed_seconds"] = round(time.monotonic() - started, 6)
                     evaluator_metrics["total_model_api_calls"] = evaluator_metrics["total_api_calls"]
                     evaluator_metrics["delivery_status"] = "no_report"
                     evaluator_metrics["outcome"] = "timeout" if code == "rcaeval_case_timeout" else "undelivered"
@@ -923,6 +955,7 @@ async def run() -> None:
             logger.exception("调查执行异常，尝试收敛为显式失败", extra={"event": "investigation_failed", "error_code": "investigation_execution_failed", **context})
             try:
                 if evaluator_authorization is not None:
+                    evaluator_metrics["elapsed_seconds"] = round(time.monotonic() - started, 6)
                     evaluator_metrics["total_model_api_calls"] = evaluator_metrics["total_api_calls"]
                     evaluator_metrics["delivery_status"] = "no_report"
                     evaluator_metrics["outcome"] = "undelivered"

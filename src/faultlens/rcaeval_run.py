@@ -41,6 +41,8 @@ class EvaluatorRun:
         if (case_id not in partitions["development"]
                 or case_id in partitions["validation"] or case_id in partitions["test"]):
             raise ValueError("evaluator Worker only accepts a development case")
+        if "smoke" in split and case_id not in split["smoke"]:
+            raise ValueError("evaluator Worker only accepts a frozen smoke case")
         root = Path(directory).resolve(strict=True)
         if not root.is_dir() or root.is_symlink() or (root / "task.json").is_symlink():
             raise ValueError("invalid anonymous case directory")
@@ -63,6 +65,8 @@ def official_prediction_row(case_id: str, report: dict[str, Any]) -> dict[str, A
 
 def record_case_result(pool: Any, identifier: UUID, result: dict[str, Any]) -> None:
     """Persist one machine-readable evaluator outcome without changing product reports."""
+    if not isinstance(result.get("case_id"), str) or re.fullmatch(r"re2-ob-[0-9a-f]{32}", result["case_id"]) is None:
+        raise ValueError("invalid anonymous case result identity")
     with pool.connection() as conn:
         conn.execute(
             "INSERT INTO rcaeval_case_results(investigation_id,result) VALUES (%s,%s) "

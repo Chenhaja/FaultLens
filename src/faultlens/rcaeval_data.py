@@ -23,7 +23,7 @@ RECORD_URL = "https://zenodo.org/records/14590730"
 DOWNLOAD_URL = RECORD_URL + "/files/RE2-OB.zip?download=1"
 OFFICIAL_MD5 = "b9e23f8842c404b396ffd2becff15de4"
 REFERENCE_REVISION = "3c3e25f3f50a511beb777117b63ead4acb8fdf5a"
-SPLIT_VERSION = "faultlens-re2-ob-v1"
+SPLIT_VERSION = "faultlens-re2-ob-v2"
 EXTRAS = {
     "metrics.csv": "metrics_raw.csv", "logs.csv": "logs.csv",
     "logts.csv": "logts.csv", "traces.csv": "traces.csv",
@@ -102,6 +102,23 @@ def _inventory(archive: zipfile.ZipFile, id_key: bytes) -> list[dict[str, Any]]:
     return cases
 
 
+def _select_smoke(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Choose six deterministic development cases with broad fault coverage."""
+    unique_faults = {str(case.get("fault", "")) for case in cases if case.get("fault")}
+    if len(unique_faults) < 6:
+        raise ValueError("development split does not cover six fault categories")
+    selected: list[dict[str, Any]] = []
+    faults: set[str] = set()
+    for case in cases:
+        fault = str(case.get("fault", ""))
+        if fault and fault not in faults:
+            selected.append(case)
+            faults.add(fault)
+            if len(selected) == 6:
+                return selected
+    raise ValueError("development split must contain six smoke cases")
+
+
 def _split(cases: list[dict[str, Any]]) -> dict[str, list[str]]:
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for case in cases:
@@ -165,12 +182,14 @@ def freeze_archive(archive_path: Path, evaluator_dir: Path, *,
     with zipfile.ZipFile(archive_path) as archive:
         cases = _inventory(archive, id_key)
     splits = _split(cases)
+    development = [case for case in cases if case["case_id"] in set(splits["development"])]
+    smoke = [case["case_id"] for case in _select_smoke(development)]
     split = {"schema_version": 1, "split_version": SPLIT_VERSION,
              "split_kind": "project-defined in-distribution",
              "test_policy": "frozen; no tuning; corrections require a new split version",
              "stratification": "group-disjoint service x fault; best-effort marginal service/fault/modality balance",
-             "splits": splits, "smoke": splits["development"][:6],
-             "feasibility_case": splits["development"][0]}
+             "splits": splits, "smoke": smoke,
+             "feasibility_case": smoke[0]}
     provenance = {"record_url": RECORD_URL, "record_version": None, "filename": "RE2-OB.zip",
                   "license_declarations": {"zenodo_record": "CC-BY-4.0", "huggingface_dataset_card": "MIT"},
                   "license_note": "Source records make different declarations; this freeze is evaluator-only and does not redistribute the dataset.",
@@ -341,12 +360,14 @@ def freeze_hf_directory(dataset_dir: Path, tree_manifest: Path, evaluator_dir: P
         "license_url": "https://creativecommons.org/licenses/by/4.0/",
         "attribution": "RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems; see source and Zenodo record.",
     }
+    development = [case for case in cases if case["case_id"] in set(splits["development"])]
+    smoke = [case["case_id"] for case in _select_smoke(development)]
     split = {"schema_version": 1, "split_version": SPLIT_VERSION,
              "split_kind": "project-defined in-distribution",
              "test_policy": "frozen; no tuning; corrections require a new split version",
              "stratification": "group-disjoint service x fault; best-effort marginal service/fault/modality balance",
-             "splits": splits, "smoke": splits["development"][:6],
-             "feasibility_case": splits["development"][0], "provenance": provenance}
+             "splits": splits, "smoke": smoke,
+             "feasibility_case": smoke[0], "provenance": provenance}
 
     split_bytes = _json(split)
     inventory = {"cases": cases, "provenance": provenance, "case_id_key": id_key.hex(),

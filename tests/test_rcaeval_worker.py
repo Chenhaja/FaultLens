@@ -16,7 +16,7 @@ def run_case(app, tmp_path, responses):
         "system": "Online Boutique", "inject_time": 1700000000,
         "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
     split = tmp_path / "split.json"
-    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}}))
+    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.replies = responses
     app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192",
         FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
@@ -63,7 +63,7 @@ def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_
         "system": "Online Boutique", "inject_time": 1700000000,
         "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
     split = tmp_path / "timeout-split.json"
-    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}}))
+    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.env.update(
         FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192",
         FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="262144",
@@ -92,6 +92,9 @@ def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_
     assert result is not None
     persisted = result[0]
     assert persisted["case_timeout_seconds"] == 900
+    assert persisted["case_id"] == cid
+    assert persisted["elapsed_seconds"] >= 0
+    assert persisted["estimated_input_tokens_total"] > 0
     assert persisted["budget_trigger"] == "timeout"
     assert persisted["termination_reason"] == "case_timeout"
     assert persisted["delivery_status"] == "no_report"
@@ -154,6 +157,13 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     assert result[0]["total_api_calls"] == 3
     assert result[0]["decision_rounds"] == 3
     assert result[0]["submit_calls"] == 1
+    assert result[0]["tool_calls"] == 2
+    assert result[0]["evidence_count"] == 2
+    assert result[0]["evidence_complete_count"] + result[0]["evidence_partial_count"] + result[0]["evidence_failed_count"] == 2
+    assert result[0]["elapsed_seconds"] >= 0
+    assert result[0]["estimated_input_tokens_total"] > 0
+    assert result[0]["peak_input_tokens"] > 0
+    assert result[0]["peak_context_pressure"] > 0
     assert result[0]["compaction_calls"] == 0
     assert result[0]["estimated_cost_usd"] is None
     assert result[0]["cost_status"] == "unknown"
@@ -185,7 +195,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
     iid = created.json()["id"]
     split = tmp_path / "split.json"
-    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}}))
+    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
     app.worker()
