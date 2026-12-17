@@ -5,6 +5,55 @@ import pytest
 from test_topology import database, save_evidence, trace_payload
 
 
+def test_historical_investigation_context_is_provenance_rich_and_leakage_free() -> None:
+    from faultlens.worker import _historical_topology_context
+
+    history = [{
+        "id": "old-observation", "connection_id": "tempo-prod", "scope": None,
+        "source": "tempo", "trace_id": "trace-old", "observed_start": "2024-01-01",
+        "observed_end": "2024-01-02", "completeness": "complete", "trigger": "investigation",
+        "reason": "trace_read", "evidence_id": "evidence-old", "evidence_available": True,
+        "limitations": ["sampled_trace_not_complete_topology"], "absence": "unknown",
+        "edges": [{"caller": "checkout", "callee": "payments"}],
+    }]
+    mappings = [{
+        "service": "payments", "source": "tempo", "connection_id": "tempo-prod",
+        "scope": None, "query_identifier": "service.name=payments", "status": "verified",
+        "evidence_id": "evidence-map", "recorded_at": "2024-01-02", "uncertainty": "asserted",
+    }, {
+        "service": "payments", "source": "tempo", "connection_id": "tempo-prod",
+        "scope": None, "query_identifier": "candidate-only", "status": "candidate",
+        "evidence_id": None, "recorded_at": "2024-01-02", "uncertainty": "unverified",
+    }]
+    context = _historical_topology_context(
+        request="Investigate checkout errors", connection_id="tempo-prod",
+        observations=history, mappings=mappings, configured_connections={"tempo-prod"},
+    )
+    assert "historical" in context.lower()
+    assert "trace-old" in context and "evidence-old" in context
+    assert "unknown" in context and "sampled_trace_not_complete_topology" in context
+    assert "service.name=payments" in context
+    assert "candidate-only" not in context
+    assert "Investigate checkout errors" not in context
+    assert "current" in context.lower()
+    assert "future-trace" not in context
+
+
+def test_topology_context_never_suggests_unconfigured_neighbors() -> None:
+    from faultlens.worker import _historical_topology_context
+
+    context = _historical_topology_context(
+        request="Investigate checkout", connection_id="unconfigured",
+        observations=[{"edges": [{"caller": "checkout", "callee": "secret-neighbor"}]}],
+        mappings=[], configured_connections=set(),
+    )
+    assert "secret-neighbor" not in context
+    assert "unavailable" in context.lower()
+
+
+from test_topology import database, save_evidence, trace_payload
+
+
 def test_investigation_agent_has_a_mapping_submission_tool() -> None:
     from faultlens.investigations import SUBMIT_SERVICE_MAPPING_TOOL
 
