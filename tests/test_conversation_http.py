@@ -287,6 +287,18 @@ def app(tmp_path: Path) -> Iterator[Harness]:
         harness.close()
 
 
+def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
+    """An already migrated schema 24 remains accepted on subsequent migration runs."""
+    app.start()
+    result = subprocess.run(
+        [sys.executable, "-s", "-m", "faultlens.migrate"],
+        env=app.env, cwd=ROOT, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (24,)
+
+
 @pytest.mark.parametrize("started", [False, True], ids=["pending-task", "started-task"])
 def test_admission_commit_failure_never_sends_model_request(app: Harness, started: bool) -> None:
     """准入事务真实提交失败后，旧调用退出才允许新发送。

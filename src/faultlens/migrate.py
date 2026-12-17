@@ -24,7 +24,7 @@ def main() -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS faultlens_schema_version (version integer PRIMARY KEY)")
         rows = conn.execute("SELECT version FROM faultlens_schema_version").fetchall()
         version = rows[0][0] if rows else 0
-        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23) or len(rows) > 1:
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24) or len(rows) > 1:
             raise ValueError("不支持的数据库版本")
         if version == 0:
             conn.execute(SchemaManager.get_schema())
