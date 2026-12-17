@@ -114,7 +114,7 @@ def test_huggingface_directory_freezes_verified_files_and_blind_exports(tmp_path
                     if name.endswith(".parquet"):
                         files[relative] = {"size": len(data), "lfs_sha256": hashlib.sha256(data).hexdigest()}
                     else:
-                        digest = hashlib.sha1(f"blob {len(data)}\\0".encode() + data).hexdigest()
+                        digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
                         files[relative] = {"size": len(data), "blob_id": digest}
     revision = "8b6c06a7a15bcecdbf70b611a13b789c5925dc17"
     manifest = tmp_path / f"{revision}.json"
@@ -170,7 +170,7 @@ def test_huggingface_directory_rejects_changed_cached_file(tmp_path):
                     else:
                         files[f"{root}/{name}"] = {
                             "size": len(data),
-                            "blob_id": hashlib.sha1(f"blob {len(data)}\\0".encode() + data).hexdigest(),
+                            "blob_id": hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest(),
                         }
     manifest = tmp_path / "8b6c06a7a15bcecdbf70b611a13b789c5925dc17.json"
     manifest.write_text(json.dumps({"files": files}))
