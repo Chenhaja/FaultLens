@@ -308,9 +308,9 @@ def freeze_hf_directory(dataset_dir: Path, tree_manifest: Path, evaluator_dir: P
             hashes[relative] = actual
             total_bytes += path.stat().st_size
             tree_digest.update(relative.encode())
-            tree_digest.update(b"\\0")
+            tree_digest.update(b"\0")
             tree_digest.update(actual.encode())
-            tree_digest.update(b"\\n")
+            tree_digest.update(b"\n")
         try:
             inject_time = int((dataset_dir / inputs["inject_time.txt"]).read_text(encoding="utf-8").splitlines()[0])
         except (ValueError, IndexError, UnicodeError):
