@@ -785,7 +785,7 @@ def execute_prometheus_tool(
             observed_start = _parse_time(args.get("start")) if tool_name == "prometheus_query" and args.get("mode") == "range" else observed_at
             observed_end = _parse_time(args.get("end")) if tool_name == "prometheus_query" and args.get("mode") == "range" else observed_at
             step_seconds = float(args["step_seconds"]) if tool_name == "prometheus_query" and args.get("mode") == "range" else None
-            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'prometheus',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, observed_at, observed_start, observed_end, step_seconds, result["query_duration_ms"], query, None, result["completeness"], Jsonb(safe), Jsonb(warnings), count > 0))
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,connection_id,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'prometheus',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, settings.prometheus_url, observed_at, observed_start, observed_end, step_seconds, result["query_duration_ms"], query, None, result["completeness"], Jsonb(safe), Jsonb(warnings), count > 0))
     return result
 
 
@@ -874,7 +874,7 @@ def execute_loki_tool(
             if existing is not None:
                 return dict(existing["result"])
             conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,%s,'succeeded',%s)", (call_record_id, investigation_id, model_round, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
-            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'loki',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, None, observed_start, observed_end, None, result["query_duration_ms"], query, None, result["completeness"], Jsonb(safe), Jsonb(warnings), count > 0))
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,connection_id,observed_at,observed_start,observed_end,step_seconds,query_duration_ms,query,unit,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'loki',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", (evidence_id, investigation_id, call_record_id, target, settings.loki_url, None, observed_start, observed_end, None, result["query_duration_ms"], query, None, result["completeness"], Jsonb(safe), Jsonb(warnings), count > 0))
     return result
 
 
@@ -1171,7 +1171,7 @@ def fail(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, code: s
                 conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason=%s,request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (code, investigation_id))
 
 
-def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: dict[str, Any], material_ids: set[str]) -> UUID | None:
+def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: dict[str, Any], material_ids: set[str], *, evaluation_prediction: tuple[str, dict[str, Any]] | None = None) -> UUID | None:
     """原子登记已校验 Agent 报告并转换为相应完成状态。
 
     Args:
@@ -1180,6 +1180,7 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
         job_id: 原生领取的调查任务身份。
         report: Agent 产出的完整报告。
         material_ids: 实际提供给 Agent 的可读材料 ID。
+        evaluation_prediction: 可选的评测 case ID 与官方 prediction 行，和正式报告同事务保存。
 
     Returns:
         已登记的唯一报告标识；存在尚未进入已保存模型响应的补充时返回 None。
@@ -1199,6 +1200,10 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
             if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1", (investigation_id,)).fetchone():
                 return None
             conn.execute("INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)", (report_id, investigation_id, Jsonb(report)))
+            if evaluation_prediction is not None:
+                case_id, prediction = evaluation_prediction
+                conn.execute("INSERT INTO rcaeval_predictions(investigation_id,case_id,prediction) VALUES (%s,%s,%s)",
+                             (investigation_id, case_id, Jsonb(prediction)))
             conn.execute("UPDATE investigations SET status=%s,draft=NULL WHERE id=%s AND job_id=%s AND status='running'", (status, investigation_id, job_id))
     return report_id
 
@@ -1257,10 +1262,7 @@ def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_i
             if state["status"] != "running":
                 result.update(status="cancelled", returned_after_cancel=True, used_for_analysis=False)
             conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) VALUES (%s,%s,%s,%s,%s,%s,'succeeded',%s)", (call_record_id, investigation_id, model_round, call_id, tool_name, Jsonb(arguments), Jsonb(result)))
-            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,observed_start,observed_end,query,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'tempo',%s,%s,%s,%s,%s,%s,%s,%s)", (eid, investigation_id, call_record_id, target, start, end, query, completeness, Jsonb(safe), Jsonb(warnings), count > 0))
-            if tool_name == "tempo_read_trace" and settings.tempo_url is not None and state["status"] == "running":
-                from faultlens.topology import append_trace_observation
-                append_trace_observation(conn, eid, connection_id=settings.tempo_url, scope=None, trigger="investigation", reason="tempo_read_trace")
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,connection_id,observed_start,observed_end,query,completeness,value,warnings,sensitive_processed) VALUES (%s,%s,%s,'tempo',%s,%s,%s,%s,%s,%s,%s,%s,%s)", (eid, investigation_id, call_record_id, target, settings.tempo_url, start, end, query, completeness, Jsonb(safe), Jsonb(warnings), count > 0))
     return result
 
 

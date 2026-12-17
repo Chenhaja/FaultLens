@@ -288,15 +288,15 @@ def app(tmp_path: Path) -> Iterator[Harness]:
 
 
 def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
-    """An already migrated schema 24 remains accepted on subsequent migration runs."""
-    app.start()
-    result = subprocess.run(
-        [sys.executable, "-s", "-m", "faultlens.migrate"],
-        env=app.env, cwd=ROOT, capture_output=True,
-    )
-    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    """An already migrated schema 28 remains accepted on subsequent migration runs."""
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, "-s", "-m", "faultlens.migrate"],
+            env=app.env, cwd=ROOT, capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (24,)
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (28,)
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["pending-task", "started-task"])

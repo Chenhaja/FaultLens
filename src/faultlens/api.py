@@ -4,6 +4,7 @@ from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from faultlens import realtime
 from contextlib import asynccontextmanager
+from datetime import datetime
 import base64
 import binascii
 import hmac
@@ -12,7 +13,7 @@ import logging
 import time
 import psycopg
 from pathlib import Path
-from typing import Annotated, AsyncIterator
+from typing import Annotated, AsyncIterator, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request, HTTPException
@@ -27,7 +28,7 @@ from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.queue import create_queue
 from faultlens import conversations
-from faultlens import investigations
+from faultlens import investigations, refresh as topology_refresh
 from faultlens import tcp_handshake, tcp_tls, http_health
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging, request_id
@@ -53,6 +54,17 @@ class HttpHealthAuthorizationInput(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
     parameters: list[list[StrictStr]] = Field(default_factory=list, max_length=64)
     credential_ref: str | None = Field(default=None, max_length=200)
+
+
+class RefreshInput(BaseModel):
+    """Exact service target and configured sources only, never arbitrary queries/URLs."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope: str = Field(min_length=1, max_length=200)
+    target: str = Field(min_length=1, max_length=200)
+    sources: list[Literal["tempo", "prometheus", "loki"]] = Field(min_length=1, max_length=3)
+    start: Annotated[datetime, Field(strict=False)]
+    end: Annotated[datetime, Field(strict=False)]
+    limit: int = Field(default=20, ge=1, le=25)
 
 
 class MessageInput(BaseModel):
@@ -580,6 +592,32 @@ def create_app() -> FastAPI:
         if not settings.allow_egress:
             raise HTTPException(403, "部署未许可模型外发")
         return conversations.retry(request.app.state.pool, task, conversation_id, turn_id, body.submission_id)
+
+    @app.post("/api/topology/refreshes", status_code=201)
+    def create_topology_refresh(body: RefreshInput, request: Request) -> dict[str, object]:
+        try:
+            return topology_refresh.refresh(request.app.state.pool, settings,
+                topology_refresh.RefreshRequest("manual", body.scope, body.target, tuple(body.sources), body.start, body.end, body.limit))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @app.get("/api/topology/refreshes")
+    def topology_refresh_results(request: Request, scope: str | None = None, target: str | None = None,
+                                 investigation_id: UUID | None = None, limit: int = 50) -> dict[str, object]:
+        try:
+            if (investigation_id is None) == (scope is None or target is None):
+                raise ValueError("provide investigation_id or both scope and target")
+            return {"refreshes": topology_refresh.list_refresh_results(request.app.state.pool, settings,
+                scope=scope, target=target, investigation_id=investigation_id, limit=limit)}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @app.get("/api/topology/refreshes/{refresh_id}/evidence/{evidence_id}")
+    def topology_refresh_evidence(request: Request, refresh_id: UUID, evidence_id: UUID) -> dict[str, object]:
+        evidence = topology_refresh.read_refresh_evidence(request.app.state.pool, settings, refresh_id, evidence_id)
+        if evidence is None:
+            raise HTTPException(404, "refresh evidence unavailable")
+        return evidence
 
     @app.get("/{path:path}")
     def static(path: str) -> Response:

@@ -15,12 +15,13 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest==9.2.0", "mypy==2.4.1"]
+benchmark = ["pyarrow==26.0.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.data-files]
-"migrations" = ["migrations/001_initial.sql", "migrations/002_realtime.sql", "migrations/003_conversation_control.sql", "migrations/004_worker_exit.sql", "migrations/005_investigations.sql", "migrations/006_prometheus_evidence.sql", "migrations/007_loki_evidence.sql", "migrations/008_tempo_evidence.sql", "migrations/009_investigation_supplements.sql", "migrations/010_cross_session_references.sql", "migrations/011_investigation_waiting_user.sql", "migrations/012_independent_reference_lineage.sql", "migrations/013_investigation_recovery.sql", "migrations/014_investigation_tool_checkpoint.sql", "migrations/015_evidence_retention.sql", "migrations/016_supplement_receipts.sql", "migrations/017_conversation_context_summary.sql", "migrations/018_tcp_tls_authorization.sql", "migrations/019_tcp_tls_recovery.sql", "migrations/020_http_health_authorization.sql", "migrations/021_http_health_checks.sql", "migrations/022_restore_observation_tool_names.sql", "migrations/023_observed_topology.sql", "migrations/024_service_mapping_versions.sql"]
+"migrations" = ["migrations/001_initial.sql", "migrations/002_realtime.sql", "migrations/003_conversation_control.sql", "migrations/004_worker_exit.sql", "migrations/005_investigations.sql", "migrations/006_prometheus_evidence.sql", "migrations/007_loki_evidence.sql", "migrations/008_tempo_evidence.sql", "migrations/009_investigation_supplements.sql", "migrations/010_cross_session_references.sql", "migrations/011_investigation_waiting_user.sql", "migrations/012_independent_reference_lineage.sql", "migrations/013_investigation_recovery.sql", "migrations/014_investigation_tool_checkpoint.sql", "migrations/015_evidence_retention.sql", "migrations/016_supplement_receipts.sql", "migrations/017_conversation_context_summary.sql", "migrations/018_tcp_tls_authorization.sql", "migrations/019_tcp_tls_recovery.sql", "migrations/020_http_health_authorization.sql", "migrations/021_http_health_checks.sql", "migrations/022_restore_observation_tool_names.sql", "migrations/023_observed_topology.sql", "migrations/024_service_mapping_versions.sql", "migrations/025_bounded_topology_refresh.sql", "migrations/026_rcaeval_tool_names.sql", "migrations/027_rcaeval_predictions.sql", "migrations/028_investigation_evidence_connection.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
