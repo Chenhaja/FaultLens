@@ -1162,16 +1162,22 @@ def save_draft(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, d
         conn.execute("UPDATE investigations SET draft=%s WHERE id=%s AND job_id=%s AND status='running'", (Jsonb(draft), investigation_id, job_id))
 
 
-def fail(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, code: str, draft: Any) -> None:
+def fail(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, code: str, draft: Any, *, evaluation_result: dict[str, Any] | None = None) -> None:
     """Save failure and explicit non-inclusion reasons for unprocessed supplements."""
     with pool.connection() as conn:
         with conn.transaction():
             updated = conn.execute("UPDATE investigations SET status='failed',failure_code=%s,failure_message=%s,draft=%s WHERE id=%s AND job_id=%s AND status='running' RETURNING id", (code, "调查未能交付有效报告（" + code + "）", Jsonb(draft) if draft is not None else None, investigation_id, job_id)).fetchone()
             if updated is not None:
                 conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason=%s,request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (code, investigation_id))
+                if evaluation_result is not None:
+                    conn.execute(
+                        "INSERT INTO rcaeval_case_results(investigation_id,result) VALUES (%s,%s) "
+                        "ON CONFLICT (investigation_id) DO UPDATE SET result=EXCLUDED.result, created_at=now()",
+                        (investigation_id, Jsonb(evaluation_result)),
+                    )
 
 
-def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: dict[str, Any], material_ids: set[str], *, evaluation_prediction: tuple[str, dict[str, Any]] | None = None) -> UUID | None:
+def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: dict[str, Any], material_ids: set[str], *, evaluation_prediction: tuple[str, dict[str, Any]] | None = None, evaluation_result: dict[str, Any] | None = None) -> UUID | None:
     """原子登记已校验 Agent 报告并转换为相应完成状态。
 
     Args:
@@ -1204,6 +1210,12 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
                 case_id, prediction = evaluation_prediction
                 conn.execute("INSERT INTO rcaeval_predictions(investigation_id,case_id,prediction) VALUES (%s,%s,%s)",
                              (investigation_id, case_id, Jsonb(prediction)))
+            if evaluation_result is not None:
+                conn.execute(
+                    "INSERT INTO rcaeval_case_results(investigation_id,result) VALUES (%s,%s) "
+                    "ON CONFLICT (investigation_id) DO UPDATE SET result=EXCLUDED.result, created_at=now()",
+                    (investigation_id, Jsonb(evaluation_result)),
+                )
             conn.execute("UPDATE investigations SET status=%s,draft=NULL WHERE id=%s AND job_id=%s AND status='running'", (status, investigation_id, job_id))
     return report_id
 

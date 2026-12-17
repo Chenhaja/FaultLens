@@ -61,6 +61,16 @@ def official_prediction_row(case_id: str, report: dict[str, Any]) -> dict[str, A
     return {"case_id": case_id, "ranks": list(ranking)}
 
 
+def record_case_result(pool: Any, identifier: UUID, result: dict[str, Any]) -> None:
+    """Persist one machine-readable evaluator outcome without changing product reports."""
+    with pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO rcaeval_case_results(investigation_id,result) VALUES (%s,%s) "
+            "ON CONFLICT (investigation_id) DO UPDATE SET result=EXCLUDED.result, created_at=now()",
+            (identifier, Jsonb(result)),
+        )
+
+
 def record_result(pool: Any, identifier: UUID, job_id: int, worker_run_id: UUID,
                   call_id: str, name: str, arguments: dict[str, Any], result: dict[str, Any],
                   model_round: int, case_id: str) -> dict[str, Any]:

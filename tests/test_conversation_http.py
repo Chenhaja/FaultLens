@@ -200,9 +200,9 @@ class Harness:
         self.logs.append(stream)
         self.processes.append(subprocess.Popen([sys.executable, "-s", *args], cwd=ROOT, env=self.env, stdout=stream, stderr=stream))
 
-    def worker(self) -> None:
-        """启动与 API 分离的原生 Worker。"""
-        self.spawn("worker", ["-m", "faultlens.worker"])
+    def worker(self, source: str | None = None) -> None:
+        """Start the native Worker, optionally with a test-only entrypoint."""
+        self.spawn("worker", ["-c", source] if source is not None else ["-m", "faultlens.worker"])
 
     def create(self) -> str:
         """通过 HTTP 创建会话。
@@ -288,7 +288,7 @@ def app(tmp_path: Path) -> Iterator[Harness]:
 
 
 def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
-    """An already migrated schema 28 remains accepted on subsequent migration runs."""
+    """An already migrated schema 29 remains accepted on subsequent migration runs."""
     for _ in range(2):
         result = subprocess.run(
             [sys.executable, "-s", "-m", "faultlens.migrate"],
@@ -296,7 +296,8 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (28,)
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (29,)
+        assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["pending-task", "started-task"])
