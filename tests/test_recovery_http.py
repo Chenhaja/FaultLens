@@ -92,6 +92,21 @@ def wait_marker(marker: Path) -> None:
     assert marker.exists(), "未到达故障屏障"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process exit statuses are unsigned 32-bit values")
+def test_supervisor_persists_unsigned_windows_exit_code_and_reconciles(app: Harness) -> None:
+    """A Windows 32-bit process status remains persistable as PostgreSQL integer."""
+    app.start()
+    process = supervised(app, "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC000013A)")
+    process.wait(timeout=20)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        row = conn.execute(
+            "SELECT exit_code,reconciled_at IS NOT NULL FROM worker_runs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    assert row[0] is not None and row[0] != 0
+    assert row[1] is True
+
+
 def test_cancelled_queued_investigation_survives_supervisor_exit_without_model_call(app: Harness) -> None:
     """取消仍可运行的 todo 调查后，监督恢复不得重新准入或调用模型。"""
     app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
