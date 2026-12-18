@@ -103,6 +103,17 @@ def test_complete_reference_golden(variant: str, expected: int) -> None:
     assert request == original
 
 
+def test_explicit_function_tool_choice_is_counted_and_validated() -> None:
+    request = tool_request()
+    request["tools"].append({"type": "function", "function": {
+        "name": "submit_report", "parameters": {"type": "object", "properties": {}}}})
+    request["tool_choice"] = {"type": "function", "function": {"name": "submit_report"}}
+    assert load_tokenizer(DATA).estimate(request) > load_tokenizer(DATA).estimate(tool_request())
+    request["tool_choice"]["function"]["name"] = "not_present"
+    with pytest.raises(ValueError):
+        load_tokenizer(DATA).estimate(request)
+
+
 @pytest.mark.parametrize("path,value", [
     (("unknown",), True), (("thinking", "effort"), "low"), (("model",), "other"),
     (("tool_choice",), "required"), (("stream",), False), (("max_tokens",), True),
