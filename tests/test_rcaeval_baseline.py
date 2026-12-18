@@ -34,6 +34,8 @@ def test_report_keeps_misses_in_official_denominator_and_omits_private_details()
     report = aggregate_baseline(selected, records, score, metadata={"model": "stub", "tokenizer_path": "PRIVATE_PATH"})
     assert report["official_scores"] == {"n_cases": 6, "n_predicted": 1, "service": {"n": 6, "AC@1": 1 / 6, "AC@3": 1 / 6}}
     assert report["delivery"]["delivered"] == 1
+    assert report["delivery"]["undelivered"] == 5
+    assert report["delivery"]["missing_results"] == 5
     assert report["delivery"]["missing_predictions"] == 5
     assert report["process"]["tool_calls"] == 2
     assert report["evidence"]["complete"] == 2

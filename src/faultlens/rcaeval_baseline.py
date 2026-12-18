@@ -32,9 +32,12 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
                    or re.fullmatch(r"re2-ob-[0-9a-f]{32}", case_id) is None for case_id in case_ids)):
         raise ValueError("baseline requires exactly six distinct anonymous development case IDs")
     by_case = {record.get("case_id"): record for record in records}
-    rows = [by_case[case_id] for case_id in case_ids if case_id in by_case]
-    results = [row.get("result", {}) for row in rows]
+    rows = [by_case.get(case_id, {"case_id": case_id, "result": {}}) for case_id in case_ids]
+    results: list[dict[str, Any]] = [
+        result if isinstance((result := row.get("result")), dict) else {} for row in rows
+    ]
     delivered = sum(result.get("delivery_status") == "delivered" for result in results)
+    missing_results = sum(not result for result in results)
     reasons: dict[str, int] = {}
     for result in results:
         if result.get("delivery_status") != "delivered":
@@ -59,6 +62,7 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
         "case_ids": list(case_ids),
         "official_scores": scores,
         "delivery": {"delivered": delivered, "undelivered": 6 - delivered,
+                      "missing_results": missing_results,
                       "missing_predictions": 6 - int(official_score.get("n_predicted", 0)),
                       "undelivered_reasons": reasons},
         "evidence": {"cases_with_tool_evidence": sum(bool(result.get("evidence_count", 0)) for result in results),
@@ -144,24 +148,22 @@ def run_baseline(*, dsn: str, split_path: Path, answers_path: Path, output_path:
     import psycopg
     from psycopg.rows import dict_row
     with psycopg.connect(dsn, row_factory=dict_row) as conn:
-        db_rows = conn.execute(
-            "SELECT p.case_id,p.prediction,r.result FROM rcaeval_predictions p "
-            "JOIN rcaeval_case_results r ON r.investigation_id=p.investigation_id "
-            "WHERE p.case_id=ANY(%s)", (case_ids,)).fetchall()
-        failed_rows = conn.execute(
-            "SELECT r.result->>'case_id' AS case_id,r.result FROM rcaeval_case_results r "
-            "WHERE r.result->>'case_id'=ANY(%s)", (case_ids,)).fetchall()
+        prediction_rows = conn.execute(
+            "SELECT case_id,prediction FROM rcaeval_predictions "
+            "WHERE case_id=ANY(%s)", (case_ids,)).fetchall()
+        result_rows = conn.execute(
+            "SELECT result->>'case_id' AS case_id,result FROM rcaeval_case_results "
+            "WHERE result->>'case_id'=ANY(%s)", (case_ids,)).fetchall()
     records: dict[str, dict[str, Any]] = {}
     predictions = []
-    for row in db_rows:
+    for row in prediction_rows:
         cid = row["case_id"]
-        records[cid] = {"case_id": cid, "result": row["result"]}
         prediction = row["prediction"]
         if isinstance(prediction, dict) and isinstance(prediction.get("ranks"), list):
             predictions.append({"case_id": cid, "ranks": prediction["ranks"]})
-    for row in failed_rows:
+    for row in result_rows:
         cid = row["case_id"]
-        if cid and cid not in records:
+        if cid:
             records[cid] = {"case_id": cid, "result": row["result"]}
     score = _load_official_score(answers_path, predictions, case_ids)
     sample_result: dict[str, Any] = next((row["result"] for row in records.values()), {})
