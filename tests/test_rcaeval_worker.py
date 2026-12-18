@@ -1,4 +1,5 @@
 import json
+import hashlib
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -52,6 +53,16 @@ def test_invalid_report_repair_is_submit_only(app: Harness, tmp_path: Path):
     assert result["total_api_calls"] == len(app.calls) == 2
     assert [tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]] == ["submit_report"]
     assert not app.reply_overflow
+
+
+def test_denied_evaluator_tool_persists_only_hashed_diagnostic(app: Harness, tmp_path: Path):
+    denied_name = "unauthorized_tool_name"
+    detail, result = run_case(app, tmp_path, [reply(denied_name)])
+    assert detail["status"] == "failed", (detail, app.log_text())
+    assert result["termination_reason"] == "evaluator_tool_denied"
+    assert result["denied_tool_name_sha256"] == hashlib.sha256(denied_name.encode()).hexdigest()
+    assert result["denied_tool_name_length"] == len(denied_name)
+    assert denied_name not in json.dumps(result)
 
 
 def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_path: Path):

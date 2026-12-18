@@ -104,6 +104,40 @@ def test_frozen_six_case_worker_runs_are_blind_and_persisted(app: Harness, case_
 
 @pytest.mark.skipif(not SPLIT_PATH.is_file() or len(list(EXPORT_DIR.glob("case-*"))) != 6,
                     reason="frozen six-case exports are not installed")
+def test_evaluator_runner_stops_after_denied_tool_without_repeating_calls(app: Harness) -> None:
+    app.env.update(
+        FAULTLENS_API_USERNAME="test-user", FAULTLENS_API_PASSWORD="test-password-secret",
+        FAULTLENS_TOKENIZER_PATH=os.environ.get(
+            "FAULTLENS_TEST_TOKENIZER_PATH", "D:/Repo/FaultLens/.local/deepseek-v41"),
+        FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+        FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768",
+    )
+    cases = validate_inputs(SPLIT_PATH, EXPORT_DIR, app.env)
+
+    def denied_reply(body: dict[str, object]) -> dict[str, object]:
+        messages = body.get("messages", [])
+        if isinstance(messages, list) and any(
+            isinstance(message, dict) and message.get("role") == "tool" for message in messages
+        ):
+            return tool_call("unauthorized_tool_name", {})
+        return tool_call("describe_case", {})
+
+    app.reply = denied_reply
+    app.replies = None
+    app.start()
+    with pytest.raises(RuntimeError, match="evaluator_tool_denied"):
+        execute_cases(api_url=app.origin, cases=cases[:2], split_path=SPLIT_PATH, env=app.env)
+    assert len(app.calls) == 2 and not app.reply_overflow
+    import psycopg
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        count = conn.execute("SELECT count(*) FROM investigations").fetchone()[0]
+        result = conn.execute("SELECT result FROM rcaeval_case_results").fetchone()
+    assert count == 1
+    assert result is not None
+    assert result[0]["termination_reason"] == "evaluator_tool_denied"
+    assert result[0]["denied_tool_name_length"] == len("unauthorized_tool_name")
+
+
 def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness) -> None:
     """Exercise the CLI, authenticated API, native Worker and isolated DB with stub model calls."""
     app.env.update(

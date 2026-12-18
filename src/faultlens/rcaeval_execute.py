@@ -142,6 +142,8 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
                 raise TimeoutError("terminal case was saved but supervised Worker did not finish cleanly") from None
             if exit_code != 0:
                 raise RuntimeError("supervised native Worker exited unsuccessfully")
+            if detail.get("failure_code") == "evaluator_tool_denied":
+                raise RuntimeError("evaluator_tool_denied: stopping before launching further cases")
 
 
 def main(argv: list[str] | None = None) -> int:
