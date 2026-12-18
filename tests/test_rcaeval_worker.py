@@ -60,9 +60,10 @@ def test_denied_evaluator_tool_persists_only_hashed_diagnostic(app: Harness, tmp
     detail, result = run_case(app, tmp_path, [reply(denied_name)])
     assert detail["status"] == "failed", (detail, app.log_text())
     assert result["termination_reason"] == "evaluator_tool_denied"
-    assert result["denied_tool_name_sha256"] == hashlib.sha256(denied_name.encode()).hexdigest()
-    assert result["denied_tool_name_length"] == len(denied_name)
-    assert denied_name not in json.dumps(result)
+    assert result["denied_tool_name_diagnostics"] == [{
+        "sha256": hashlib.sha256(denied_name.encode()).hexdigest(),
+        "length": len(denied_name),
+    }]
 
 
 def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_path: Path):

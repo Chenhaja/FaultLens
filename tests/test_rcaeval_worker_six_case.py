@@ -135,7 +135,9 @@ def test_evaluator_runner_stops_after_denied_tool_without_repeating_calls(app: H
     assert count == 1
     assert result is not None
     assert result[0]["termination_reason"] == "evaluator_tool_denied"
-    assert result[0]["denied_tool_name_length"] == len("unauthorized_tool_name")
+    diagnostic = result[0]["denied_tool_name_diagnostics"][0]
+    assert diagnostic["length"] == len("unauthorized_tool_name")
+    assert len(diagnostic["sha256"]) == 64
 
 
 def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness) -> None:

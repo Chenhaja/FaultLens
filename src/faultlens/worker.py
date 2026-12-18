@@ -620,10 +620,13 @@ async def run() -> None:
                     if len(calls) != 1 or calls[0]["function"]["name"] not in BENCHMARK_TOOL_NAMES | {"submit_report"}:
                         evaluator_metrics["termination_reason"] = "evaluator_tool_denied"
                         evaluator_metrics["denied_tool_call_count"] = len(calls)
-                        if len(calls) == 1:
-                            denied_name = calls[0]["function"]["name"]
-                            evaluator_metrics["denied_tool_name_sha256"] = hashlib.sha256(denied_name.encode("utf-8")).hexdigest()
-                            evaluator_metrics["denied_tool_name_length"] = len(denied_name)
+                        evaluator_metrics["denied_tool_name_diagnostics"] = [
+                            {
+                                "sha256": hashlib.sha256(call["function"]["name"].encode("utf-8")).hexdigest(),
+                                "length": len(call["function"]["name"]),
+                            }
+                            for call in calls
+                        ]
                         raise ModelFailure("evaluator_tool_denied")
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
                 if len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
