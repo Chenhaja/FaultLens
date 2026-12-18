@@ -380,7 +380,7 @@ async def run() -> None:
                 safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the six read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
                 toolset = [*BENCHMARK_TOOLS, investigations.SUBMIT_REPORT_TOOL]
                 input_count = 0
-                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, use historical context, infer unavailable modalities as empty, or claim live observations."}, *safe_context]
+                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, use historical context, infer unavailable modalities as empty, or claim live observations. Make at most one tool call in each assistant response; never issue parallel tool calls. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]
                 evaluator_metrics["prompt_sha256"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
             else:
                 safe_context, input_count = policy.process(claimed["model_context"])

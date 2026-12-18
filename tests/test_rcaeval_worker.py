@@ -150,6 +150,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     for call in app.calls:
         assert {t['function']['name'] for t in call['body']['tools']} == {'describe_case', 'list_metrics', 'get_metric', 'search_logs', 'trace_summary', 'call_graph', 'submit_report'}
         assert 'PRIVATE_' not in json.dumps(call['body'])
+    assert "at most one tool call in each assistant response" in app.calls[0]["body"]["messages"][0]["content"]
     assert detail['status'] == 'completed_inconclusive', detail
     assert 'unavailable' in json.dumps(app.calls[2]['body']['messages'])
     assert 'rcaeval' in app.client.get(url + '/evidence').text
