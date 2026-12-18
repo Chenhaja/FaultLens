@@ -9,6 +9,8 @@ from uuid import uuid4
 import pytest
 
 from test_conversation_http import Harness, app
+from faultlens.rcaeval_baseline import aggregate_baseline
+from faultlens.rcaeval_execute import execute_cases, validate_inputs
 
 
 FREEZE_DIR = Path("D:/FaultLens-eval-cache/re2ob-freeze-v3")
@@ -98,3 +100,80 @@ def test_frozen_six_case_worker_runs_are_blind_and_persisted(app: Harness, case_
     assert result[0]["decision_rounds"] == 3
     assert result[0]["submit_calls"] == 1
     assert result[0]["cost_status"] == "unknown"
+
+
+@pytest.mark.skipif(not SPLIT_PATH.is_file() or len(list(EXPORT_DIR.glob("case-*"))) != 6,
+                    reason="frozen six-case exports are not installed")
+def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness) -> None:
+    """Exercise the CLI, authenticated API, native Worker and isolated DB with stub model calls."""
+    app.env.update(
+        FAULTLENS_API_USERNAME="test-user", FAULTLENS_API_PASSWORD="test-password-secret",
+        FAULTLENS_TOKENIZER_PATH=os.environ.get(
+            "FAULTLENS_TEST_TOKENIZER_PATH", "D:/Repo/FaultLens/.local/deepseek-v41"),
+        FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+        FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768",
+    )
+    cases = validate_inputs(SPLIT_PATH, EXPORT_DIR, app.env)
+    assert len(cases) == 6
+    assert len({case_id for case_id, _ in cases}) == 6
+    stub_actions: list[tuple[str, str]] = []
+
+    def stub_reply(body: dict[str, object]) -> dict[str, object]:
+        messages = body.get("messages", [])
+        previous_tool = ""
+        if isinstance(messages, list):
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                tool_calls = message.get("tool_calls")
+                if message.get("role") == "assistant" and isinstance(tool_calls, list) and tool_calls:
+                    function = tool_calls[-1].get("function")
+                    if isinstance(function, dict):
+                        previous_tool = str(function.get("name", ""))
+        if not previous_tool:
+            stub_actions.append((previous_tool, "describe_case"))
+            return tool_call("describe_case", {})
+        if previous_tool == "describe_case":
+            stub_actions.append((previous_tool, "list_metrics"))
+            return tool_call("list_metrics", {})
+        stub_actions.append((previous_tool, "submit_report"))
+        return tool_call("submit_report", {
+            "coverage": "stub", "certainty": "inconclusive",
+            "conclusion": "本测试使用固定 stub 响应，不代表根因判断。", "evidence": [],
+            "alternatives": ["未验证的其他原因"], "gaps": ["stub Worker 回归"],
+            "recommendations": ["不用于基线结论"], "risks": ["固定测试响应"],
+            "recovery_status": "未知", "service_ranking": ["frontend"],
+        })
+
+    app.reply = stub_reply
+    app.replies = None
+    app.start()
+    execute_cases(api_url=app.origin, cases=cases, split_path=SPLIT_PATH, env=app.env)
+    assert len(app.calls) >= 18 and not app.reply_overflow
+    import psycopg
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        predictions = conn.execute(
+            "SELECT case_id,prediction FROM rcaeval_predictions ORDER BY case_id").fetchall()
+        records = conn.execute(
+            "SELECT result->>'case_id',result FROM rcaeval_case_results ORDER BY result->>'case_id'").fetchall()
+        evidence_count = conn.execute("SELECT count(*) FROM investigation_evidence").fetchone()[0]
+    assert len(predictions) == len(records) == 6, {
+        "stub_actions": stub_actions,
+        "outcomes": [(row[1].get("termination_reason"), row[1].get("decision_rounds"),
+                      row[1].get("total_api_calls")) for row in records],
+    }
+    assert evidence_count >= 12
+    assert all(row[1]["delivery_status"] == "delivered" for row in records)
+    assert sum(row[1]["total_api_calls"] for row in records) == len(app.calls)
+    case_ids = [case_id for case_id, _ in cases]
+    aggregate = aggregate_baseline(
+        case_ids,
+        [{"case_id": case_id, "result": result} for case_id, result in records],
+        {"n_cases": 6, "n_predicted": len(predictions),
+         "service": {"n": 6, "AC@1": None, "AC@3": None}},
+        metadata={"model": "stub-only"},
+    )
+    assert aggregate["delivery"]["delivered"] == 6
+    assert aggregate["delivery"]["missing_predictions"] == 0
+    assert aggregate["official_scores"]["service"]["n"] == 6
+    assert "case-01" not in json.dumps(aggregate)

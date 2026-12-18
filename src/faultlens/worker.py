@@ -992,7 +992,11 @@ async def run() -> None:
     queue, _, investigation_task = create_queue(settings, execute, execute_investigation)
     try:
         async with queue.open_async():
-            await queue.run_worker_async(queues=["conversations", "investigations"], concurrency=settings.conversation_concurrency)
+            await queue.run_worker_async(
+                queues=["conversations", "investigations"],
+                concurrency=settings.conversation_concurrency,
+                wait=evaluator_authorization is None,
+            )
     finally:
         pool.close()
 
