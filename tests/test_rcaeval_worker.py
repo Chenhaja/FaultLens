@@ -188,6 +188,52 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     assert result[0]["data_revision"] == "3c3e25f3f50a511beb777117b63ead4acb8fdf5a"
 
 
+def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: Path):
+    case = tmp_path / "report-only-stop-case"
+    case.mkdir()
+    cid = "re2-ob-" + "6" * 32
+    (case / "task.json").write_text(json.dumps({"case_id": cid, "dataset": "re2-ob", "schema_version": 1,
+        "system": "Online Boutique", "inject_time": 1700000000,
+        "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
+    split = tmp_path / "report-only-stop-split.json"
+    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
+    responses = []
+    for index in range(30):
+        response = reply("describe_case")
+        response["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-observe-{index}"
+        responses.append(response)
+    responses.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "调查受限。"}}]})
+    app.replies = responses
+    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192",
+        FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="262144",
+        FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    app.start()
+    created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
+    iid = created.json()["id"]
+    app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
+        FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
+    app.worker()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        detail = app.client.get("/api/investigations/" + iid).json()
+        if detail["status"] not in ("queued", "running"):
+            break
+        time.sleep(.05)
+    assert detail["status"] == "failed"
+    assert len(app.calls) == 31 and not app.reply_overflow
+    assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
+    import psycopg
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        result = conn.execute("SELECT result FROM rcaeval_case_results WHERE investigation_id=%s", (iid,)).fetchone()[0]
+        prediction_count = conn.execute("SELECT count(*) FROM rcaeval_predictions WHERE investigation_id=%s", (iid,)).fetchone()[0]
+    assert result["decision_rounds"] == 30
+    assert result["budget_trigger"] == "decision_round_limit"
+    assert result["submit_calls"] == 0
+    assert result["delivery_status"] == "no_report"
+    assert result["termination_reason"] == "final_report_not_submitted"
+    assert prediction_count == 0
+
+
 def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path: Path):
     case = tmp_path / "round-limit-case"
     case.mkdir()

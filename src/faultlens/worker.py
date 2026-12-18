@@ -592,6 +592,7 @@ async def run() -> None:
                     return
                 if response["choices"][0]["finish_reason"] != "tool_calls":
                     if evaluator_run is not None and evaluator_metrics.get("budget_trigger") == "decision_round_limit":
+                        evaluator_metrics["termination_reason"] = "final_report_not_submitted"
                         raise ModelFailure("missing_agent_report")
                     if repair_attempts:
                         raise ModelFailure("missing_agent_report")
