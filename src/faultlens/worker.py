@@ -460,8 +460,13 @@ async def run() -> None:
                                                "tools": tools, "stream": True,
                                                "thinking": {"type": settings.thinking},
                                                "max_tokens": settings.max_output_tokens}
+                            tool_choice: str | dict[str, Any] | None = None
                             if tools:
-                                request_payload["tool_choice"] = "auto"
+                                tool_choice = (
+                                    {"type": "function", "function": {"name": "submit_report"}}
+                                    if final_submission else "auto"
+                                )
+                                request_payload["tool_choice"] = tool_choice
                             estimated_tokens = settings.token_counter.estimate(request_payload)
                             evaluator_metrics["estimated_input_tokens_total"] += estimated_tokens
                             evaluator_metrics["peak_input_tokens"] = max(
@@ -483,7 +488,8 @@ async def run() -> None:
                                 evaluator_metrics["decision_rounds"] += 1
                             if evaluator_metrics["decision_rounds"] > 30:
                                 raise ModelFailure("rcaeval_budget_exceeded")
-                            calling = asyncio.create_task(asyncio.wait_for(complete(settings, candidate, tools=tools), timeout=remaining))
+                            calling = asyncio.create_task(asyncio.wait_for(
+                                complete(settings, candidate, tools=tools, tool_choice=tool_choice), timeout=remaining))
                         else:
                             calling = asyncio.create_task(complete(settings, candidate, tools=tools))
                     while True:

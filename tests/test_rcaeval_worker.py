@@ -264,9 +264,12 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
         if detail["status"] not in ("queued", "running"):
             break
         time.sleep(.05)
-    assert detail["status"] == "completed_inconclusive", detail
+    assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
     assert len(app.calls) == 31 and not app.reply_overflow
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
+    assert app.calls[-1]["body"]["tool_choice"] == {
+        "type": "function", "function": {"name": "submit_report"}}
+    assert app.calls[0]["body"]["tool_choice"] == "auto"
     import psycopg
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         result = conn.execute("SELECT result FROM rcaeval_case_results WHERE investigation_id=%s", (iid,)).fetchone()[0]

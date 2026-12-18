@@ -164,8 +164,17 @@ def _validate(request: Any) -> None:
     if mode not in ("enabled", "disabled"):
         _invalid()
     tools = request["tools"]
-    if not isinstance(tools, list) or ("tool_choice" in request and (not tools or request["tool_choice"] != "auto")):
+    tool_choice = request.get("tool_choice")
+    if not isinstance(tools, list):
         _invalid()
+    if "tool_choice" in request:
+        if not tools:
+            _invalid()
+        if tool_choice != "auto":
+            _fields(tool_choice, {"type", "function"})
+            _fields(tool_choice["function"], {"name"})
+            if tool_choice["type"] != "function" or not isinstance(tool_choice["function"]["name"], str):
+                _invalid()
     names: set[str] = set()
     for tool in tools:
         _fields(tool, {"type", "function"})
@@ -182,6 +191,8 @@ def _validate(request: Any) -> None:
         _schema(function["parameters"])
         if function["parameters"]["type"] != "object":
             _invalid()
+    if "tool_choice" in request and tool_choice != "auto" and tool_choice["function"]["name"] not in names:
+        _invalid()
     messages = request["messages"]
     if not isinstance(messages, list) or not messages:
         _invalid()

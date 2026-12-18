@@ -98,7 +98,7 @@ def validate_response(result: Any) -> dict[str, Any]:
     return result
 
 
-async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None, tool_choice: str | dict[str, Any] | None = None) -> dict[str, Any]:
     """向唯一配置的外部模型请求完整正式回答。
 
     Args:
@@ -115,7 +115,7 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     started = time.monotonic()
     logger.info("模型调用开始", extra={"event": "model_started", "message_count": len(messages)})
     try:
-        result = await _request(settings, messages, tools if tools is not None else [])
+        result = await _request(settings, messages, tools if tools is not None else [], tool_choice=tool_choice)
     except ModelFailure as exc:
         logger.warning("模型调用失败，不自动重试", exc_info=True, extra={"event": "model_failed", "error_code": exc.code, "duration_ms": round((time.monotonic()-started)*1000)})
         raise
@@ -221,13 +221,13 @@ def _assemble_stream(raw: bytes) -> dict[str, Any]:
         raise ModelFailure("invalid_model_response") from exc
 
 
-async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None) -> dict[str, Any]:
     """执行一次受本地 token、字节限额和总 deadline 保护的外部 HTTP 调用。"""
     if not settings.allow_egress:
         raise ModelFailure("egress_denied")
     payload = {"model": settings.model_name, "messages": messages, "tools": tools, "stream": True, "thinking": {"type": settings.thinking}, "max_tokens": settings.max_output_tokens}
     if tools:
-        payload["tool_choice"] = "auto"
+        payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
     try:
         estimated_input_tokens = settings.token_counter.estimate(payload)
     except ValueError as exc:
