@@ -349,9 +349,128 @@ def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.Mon
             del expected_message["content"]
         assert result["choices"] == [{"finish_reason": "tool_calls", "message": expected_message}]
     else:
-        with pytest.raises(ModelFailure, match="invalid_model_response"):
+        reasons = {
+            "nonstring": "message_structure", "role": "message_structure",
+            "missing_id": "tool_structure", "duplicate_id": "tool_structure",
+            "bad_json": "tool_arguments", "array_json": "tool_arguments",
+            "missing_calls": "tool_structure", "refusal": "unsupported_delta",
+            "length": "finish_reason", "stop_tools": "tool_structure",
+            "truncated": "sse_framing", "nul": "unsafe_text",
+        }
+        with pytest.raises(ModelFailure, match="^invalid_model_response$") as failure:
             asyncio.run(complete(settings, request["messages"], tools=request["tools"]))
+        assert failure.value.diagnostics["parse_reason"] == reasons[variant]
+        assert failure.value.diagnostics["failure_stage"] == "sse_assembly"
     assert received == [request]
+
+
+def test_evaluator_final_report_wire_overhead_uses_separate_bounded_limit(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """SSE framing can exceed the ordinary byte cap even with small report arguments."""
+    import json
+
+    from faultlens.investigations import SUBMIT_REPORT_TOOL
+
+    messages = [{"role": "user", "content": "Submit the final evaluation report."}]
+    tools = [SUBMIT_REPORT_TOOL]
+    choice = {"type": "function", "function": {"name": "submit_report"}}
+    report = {
+        "coverage": "stub", "certainty": "inconclusive", "conclusion": "x" * 5000,
+        "evidence": [], "alternatives": ["unknown"], "gaps": ["stub"],
+        "recommendations": ["none"], "risks": ["not validated"], "recovery_status": "unknown",
+    }
+    arguments = json.dumps(report, separators=(",", ":"))
+    chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+        "index": 0, "id": "call-report", "type": "function",
+        "function": {"name": "submit_report", "arguments": ""},
+    }]}, "finish_reason": None}]}]
+    chunks.extend({"choices": [{"index": 0, "delta": {"tool_calls": [{
+        "index": 0, "function": {"arguments": char},
+    }]}, "finish_reason": None}]} for char in arguments)
+    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+    wire = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
+            + "data: [DONE]\n\n").encode()
+    oversized_wire = ("data: " + json.dumps({"choices": [{"index": 0, "delta": {
+        "reasoning_content": "x" * 1_050_000}, "finish_reason": None}]}) + "\n\n"
+        + wire.decode()).encode()
+    assert len(arguments.encode()) < 32768 < len(wire) < 1_048_576 < len(oversized_wire)
+    settings = Settings(
+        dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
+        thinking="disabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
+        max_input=16384, max_context=65536, max_response=32768, max_input_tokens=8192,
+        max_output_tokens=4096, model_context_tokens=16384, token_reserve=32,
+        token_counter=load_tokenizer(DATA), conversation_concurrency=1,
+        sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
+    )
+
+    responses = [wire, wire, oversized_wire]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = responses.pop(0)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(payload))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(handler), **kwargs))
+    with pytest.raises(ModelFailure, match="^response_limit$"):
+        asyncio.run(complete(settings, messages, tools=tools))
+    result = asyncio.run(complete(settings, messages, tools=tools, tool_choice=choice,
+                                  evaluator_budget_final=True))
+    parsed = json.loads(result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+    assert parsed == report
+    with pytest.raises(ModelFailure, match="^response_limit$"):
+        asyncio.run(complete(settings, messages, tools=tools, tool_choice=choice,
+                             evaluator_budget_final=True))
+    final_failure = [record for record in caplog.records
+                     if getattr(record, "error_code", None) == "response_limit"][-1]
+    assert final_failure.response_bytes_observed > final_failure.response_limit_bytes == 1_048_576
+    assert "x" * 5000 not in final_failure.getMessage()
+    with pytest.raises(ModelFailure, match="^invalid_model_request$"):
+        asyncio.run(complete(settings, messages, tools=tools, evaluator_budget_final=True))
+
+
+@pytest.mark.parametrize("repeat,capture_is_complete", [(2000, True), (200000, False)])
+def test_response_limit_can_capture_bounded_raw_body_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    repeat: int, capture_is_complete: bool,
+) -> None:
+    import json
+
+    settings = Settings(
+        dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
+        thinking="disabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
+        max_input=16384, max_context=65536, max_response=32768, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=16384, token_reserve=32,
+        token_counter=load_tokenizer(DATA), conversation_concurrency=1,
+        sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
+    )
+    body = b"data: " + b"SYNTHETIC_PRIVATE_RESPONSE" * repeat
+    capture = tmp_path / "response.sse"
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body))), **kwargs))
+
+    with pytest.raises(ModelFailure, match="^response_limit$"):
+        asyncio.run(complete(settings, [{"role": "user", "content": "probe"}], response_capture_path=capture))
+
+    assert capture.read_bytes() == body[:4 * 1024 * 1024]
+    metadata = json.loads(capture.with_name(capture.name + ".json").read_text(encoding="utf-8"))
+    assert metadata["captured_bytes"] == len(body[:4 * 1024 * 1024])
+    assert metadata["complete"] is capture_is_complete
+    assert metadata["observed_bytes"] == len(body)
+    assert metadata["response_limit_bytes"] == 32768
+    assert metadata["capture_limit_bytes"] == 4 * 1024 * 1024
+    assert metadata["http_status"] == 200
+    assert "SYNTHETIC_PRIVATE_RESPONSE" not in str(metadata)
+    assert "SYNTHETIC_PRIVATE_RESPONSE" not in caplog.text
+    with pytest.raises(FileExistsError):
+        asyncio.run(complete(settings, [{"role": "user", "content": "probe"}], response_capture_path=capture))
 
 
 def test_stream_parser_preserves_agent_tool_call() -> None:

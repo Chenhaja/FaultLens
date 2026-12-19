@@ -31,7 +31,14 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
             or any(not isinstance(case_id, str)
                    or re.fullmatch(r"re2-ob-[0-9a-f]{32}", case_id) is None for case_id in case_ids)):
         raise ValueError("baseline requires exactly six distinct anonymous development case IDs")
-    by_case = {record.get("case_id"): record for record in records}
+    selected_cases = set(case_ids)
+    by_case: dict[str, dict[str, Any]] = {}
+    for record in records:
+        case_id = record.get("case_id")
+        if case_id in selected_cases:
+            if case_id in by_case:
+                raise ValueError("duplicate case result")
+            by_case[case_id] = record
     rows = [by_case.get(case_id, {"case_id": case_id, "result": {}}) for case_id in case_ids]
     results: list[dict[str, Any]] = [
         result if isinstance((result := row.get("result")), dict) else {} for row in rows
@@ -62,6 +69,7 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
         "case_ids": list(case_ids),
         "official_scores": scores,
         "delivery": {"delivered": delivered, "undelivered": 6 - delivered,
+                      "delivery_rate": delivered / 6,
                       "missing_results": missing_results,
                       "missing_predictions": 6 - int(official_score.get("n_predicted", 0)),
                       "undelivered_reasons": reasons},
@@ -76,6 +84,7 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
                     "tool_failures": _sum(results, "tool_failures"),
                     "decision_rounds": _sum(results, "decision_rounds"),
                     "model_calls": _sum(results, "model_calls"),
+                    "total_api_calls": _sum(results, "total_api_calls"),
                     "submit_calls": _sum(results, "submit_calls"),
                     "termination_reasons": {reason: sum(r.get("termination_reason") == reason for r in results)
                                              for reason in sorted({str(r.get("termination_reason")) for r in results
@@ -106,21 +115,22 @@ def anonymous_report(report: dict[str, Any]) -> str:
     return json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
-def _load_official_score(answers_path: Path, prediction_rows: list[dict[str, Any]], case_ids: list[str]) -> dict[str, Any]:
+def _load_official_score(answers_path: Path, prediction_rows: list[dict[str, Any]], case_ids: list[str], *, temporary_dir: Path) -> dict[str, Any]:
     answers = [json.loads(line) for line in answers_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     selected = [answer for answer in answers if answer.get("case_id") in set(case_ids)]
     if len(selected) != 6 or {row.get("case_id") for row in selected} != set(case_ids):
         raise ValueError("official answer set does not match the fixed smoke selection")
+    import importlib
     try:
-        from RCAEval.agent.predictions import evaluate, load_predictions  # type: ignore[import-not-found]
+        scorer = importlib.import_module("RCAEval.agent.predictions")
     except ImportError as exc:
         raise RuntimeError("pinned RCAEval scorer is unavailable in this interpreter") from exc
-    with tempfile.TemporaryDirectory(prefix="faultlens-rcaeval-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="faultlens-rcaeval-", dir=temporary_dir) as temporary:
         predictions_path = Path(temporary) / "predictions.jsonl"
         predictions_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n"
                                                 for row in prediction_rows), encoding="utf-8")
-        validated = load_predictions(str(predictions_path), case_ids)
-    score, _private_rows = evaluate(selected, validated)
+        validated = scorer.load_predictions(str(predictions_path), case_ids)
+    score, _private_rows = scorer.evaluate(selected, validated)
     if not isinstance(score, dict):
         raise ValueError("official scorer returned an invalid score")
     return score
@@ -156,16 +166,22 @@ def run_baseline(*, dsn: str, split_path: Path, answers_path: Path, output_path:
             "WHERE result->>'case_id'=ANY(%s)", (case_ids,)).fetchall()
     records: dict[str, dict[str, Any]] = {}
     predictions = []
+    seen_predictions: set[str] = set()
     for row in prediction_rows:
         cid = row["case_id"]
+        if cid in seen_predictions:
+            raise ValueError("multiple predictions exist for a smoke case")
+        seen_predictions.add(cid)
         prediction = row["prediction"]
         if isinstance(prediction, dict) and isinstance(prediction.get("ranks"), list):
             predictions.append({"case_id": cid, "ranks": prediction["ranks"]})
     for row in result_rows:
         cid = row["case_id"]
         if cid:
+            if cid in records:
+                raise ValueError("multiple case results exist for a smoke case")
             records[cid] = {"case_id": cid, "result": row["result"]}
-    score = _load_official_score(answers_path, predictions, case_ids)
+    score = _load_official_score(answers_path, predictions, case_ids, temporary_dir=output_path.parent)
     sample_result: dict[str, Any] = next((row["result"] for row in records.values()), {})
     report = aggregate_baseline(case_ids, records.values(), score, metadata={
         "code_revision": metadata.get("code_revision", sample_result.get("code_revision", os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"))),

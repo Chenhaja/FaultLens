@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Any, cast
@@ -332,6 +333,9 @@ async def run() -> None:
         started = time.monotonic()
         draft: Any = None
         evaluator_metrics: dict[str, Any] = {}
+        last_request_view: list[dict[str, Any]] | None = None
+        last_context_snapshot: list[dict[str, Any]] | None = None
+        last_context_diagnostics: dict[str, Any] = {}
 
         def settle_investigation_cancel() -> bool:
             """Settle only an actual cancellation still owned by this live attempt."""
@@ -351,7 +355,9 @@ async def run() -> None:
                 evaluator_metrics["case_id"] = evaluator_run.case_id
                 evaluator_metrics.update({
                     "decision_rounds": 0, "submit_calls": 0, "compaction_calls": 0,
+                    "budget_model_calls": 0, "context_summary_calls": 0,
                     "model_calls": 0, "total_api_calls": 0, "total_model_api_calls": 0,
+                    "model_call_events": [],
                     "tool_calls": 0, "tool_failures": 0, "evidence_count": 0,
                     "evidence_complete_count": 0, "evidence_partial_count": 0,
                     "evidence_failed_count": 0, "elapsed_seconds": 0.0,
@@ -380,8 +386,19 @@ async def run() -> None:
                 safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the six read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
                 toolset = [*BENCHMARK_TOOLS, investigations.SUBMIT_REPORT_TOOL]
                 input_count = 0
-                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, use historical context, infer unavailable modalities as empty, or claim live observations. Make at most one tool call in each assistant response; never issue parallel tool calls. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]
+                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, use historical context, infer unavailable modalities as empty, or claim live observations. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]
                 evaluator_metrics["prompt_sha256"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+                last_context_snapshot = messages
+                last_request_view = protocol_messages(messages)
+                last_context_diagnostics = {
+                    "stage": "initial_context", "durable_message_count": len(messages),
+                    "request_message_count": len(last_request_view),
+                    "max_input_tokens": settings.max_input_tokens,
+                    "token_reserve": settings.token_reserve,
+                    "model_context_tokens": settings.model_context_tokens,
+                    "tool_names": [item["function"]["name"] for item in toolset],
+                    "compaction_completed": False,
+                }
             else:
                 safe_context, input_count = policy.process(claimed["model_context"])
                 toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_REPORT_TOOL]
@@ -444,9 +461,10 @@ async def run() -> None:
             if evaluator_run is None and READ_CONTEXT_TOOL not in toolset:
                 toolset.append(READ_CONTEXT_TOOL)
 
-            async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, compaction: bool = False, final_submission: bool = False) -> dict[str, Any]:
+            async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, compaction: bool = False, final_submission: bool = False, evaluator_budget_final: bool = False) -> dict[str, Any]:
                 """Admit under the cancellation gate; stop the local HTTP task promptly."""
                 calling: asyncio.Task[dict[str, Any]] | None = None
+                model_call_event: dict[str, Any] | None = None
                 try:
                     with pool.connection() as conn:
                         state = conn.execute(
@@ -479,17 +497,37 @@ async def run() -> None:
                                 evaluator_metrics["termination_reason"] = "case_timeout"
                                 evaluator_metrics["budget_trigger"] = "timeout"
                                 raise ModelFailure("rcaeval_case_timeout")
+                            if not compaction and evaluator_metrics["budget_model_calls"] >= 31:
+                                evaluator_metrics["termination_reason"] = "model_call_limit"
+                                raise ModelFailure("rcaeval_model_call_limit")
                             evaluator_metrics["total_api_calls"] += 1
+                            if not compaction:
+                                evaluator_metrics["budget_model_calls"] += 1
                             evaluator_metrics["model_calls"] += 1
                             evaluator_metrics["total_model_api_calls"] += 1
+                            model_call_event = {
+                                "call_index": evaluator_metrics["total_api_calls"],
+                                "advertised_tool_names": [item["function"]["name"] for item in tools or []],
+                                "tool_choice": tool_choice,
+                            }
+                            evaluator_metrics["model_call_events"].append(model_call_event)
                             if compaction:
                                 evaluator_metrics["compaction_calls"] += 1
+                                evaluator_metrics["context_summary_calls"] += 1
                             elif not final_submission:
                                 evaluator_metrics["decision_rounds"] += 1
                             if evaluator_metrics["decision_rounds"] > 30:
                                 raise ModelFailure("rcaeval_budget_exceeded")
+                            model_call_event["decision_round"] = evaluator_metrics["decision_rounds"]
+                            model_call_event["estimated_input_tokens"] = estimated_tokens
+                            model_call_event["compaction"] = compaction
+                            model_call_event["final_submission"] = final_submission
                             calling = asyncio.create_task(asyncio.wait_for(
-                                complete(settings, candidate, tools=tools, tool_choice=tool_choice), timeout=remaining))
+                                complete(settings, candidate, tools=tools, tool_choice=tool_choice,
+                                         evaluator_budget_final=evaluator_budget_final,
+                                         response_capture_path=Path(os.environ["FAULTLENS_MODEL_RESPONSE_CAPTURE_PATH"])
+                                         if evaluator_run is not None and os.environ.get("FAULTLENS_MODEL_RESPONSE_CAPTURE_PATH") else None),
+                                timeout=remaining))
                         else:
                             calling = asyncio.create_task(complete(settings, candidate, tools=tools))
                     while True:
@@ -498,7 +536,29 @@ async def run() -> None:
                             raise ModelFailure("investigation_cancelled")
                         if done:
                             try:
-                                return await calling
+                                result = await calling
+                                if model_call_event is not None:
+                                    choice = result["choices"][0]
+                                    message = choice["message"]
+                                    calls = message.get("tool_calls") or []
+                                    response_names = [item["function"]["name"] for item in calls]
+                                    advertised_names = set(model_call_event["advertised_tool_names"])
+                                    model_call_event.update({
+                                        "response_finish_reason": choice.get("finish_reason"),
+                                        "response_content_bytes": len((message.get("content") or "").encode("utf-8")),
+                                        "tool_call_count": len(calls),
+                                        "response_tool_names": [name for name in response_names if name in advertised_names],
+                                        "response_tool_name_diagnostics": [
+                                            {"sha256": hashlib.sha256(name.encode("utf-8")).hexdigest(),
+                                             "length": len(name)}
+                                            for name in response_names if name not in advertised_names
+                                        ],
+                                    })
+                                return result
+                            except ModelFailure as exc:
+                                if model_call_event is not None:
+                                    model_call_event.update({"error_code": exc.code, **exc.diagnostics})
+                                raise
                             except TimeoutError as exc:
                                 if evaluator_run is not None:
                                     evaluator_metrics["termination_reason"] = "case_timeout"
@@ -526,31 +586,74 @@ async def run() -> None:
                 except SensitiveFailure as exc:
                     raise ModelFailure("sensitive_processing_failed") from exc
 
+            def request_token_estimate(request_messages: list[dict[str, Any]]) -> int:
+                payload: dict[str, Any] = {
+                    "model": settings.model_name, "messages": request_messages,
+                    "tools": toolset, "stream": True,
+                    "thinking": {"type": settings.thinking},
+                    "max_tokens": settings.max_output_tokens,
+                }
+                if toolset:
+                    payload["tool_choice"] = (
+                        {"type": "function", "function": {"name": "submit_report"}}
+                        if evaluator_run is not None and toolset == [investigations.SUBMIT_REPORT_TOOL]
+                        else "auto"
+                    )
+                return settings.token_counter.estimate(payload) + settings.token_reserve
+
             async def fit_context(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                nonlocal messages
-                if evaluator_run is not None:
-                    return protocol_messages(messages)
+                nonlocal messages, last_request_view, last_context_snapshot, last_context_diagnostics
                 messages = identify_context(messages)
-                prepared, _ = await prepare_context(
-                    messages, settings=settings, generate=summarize_investigation,
-                    tools=toolset, anchor_message_id=anchor_message_id,
-                    request_local_messages=snapshots,
-                )
+                original_messages = messages
+                try:
+                    prepared, summary = await prepare_context(
+                        messages, settings=settings, generate=summarize_investigation,
+                        tools=toolset, anchor_message_id=anchor_message_id,
+                        request_local_messages=snapshots,
+                        preserve_historical_tool_results=evaluator_run is not None,
+                    )
+                except ModelFailure as exc:
+                    if evaluator_run is not None:
+                        last_context_snapshot = original_messages
+                        last_request_view = protocol_messages([*original_messages[:1], *snapshots, *original_messages[1:]])
+                        last_context_diagnostics = {
+                            "stage": "context_preparation", "failure_code": exc.code,
+                            "durable_message_count": len(original_messages),
+                            "request_message_count": len(last_request_view),
+                            "estimated_input_tokens": request_token_estimate(last_request_view),
+                            "max_input_tokens": settings.max_input_tokens,
+                            "token_reserve": settings.token_reserve,
+                            "model_context_tokens": settings.model_context_tokens,
+                            "tool_names": [item["function"]["name"] for item in toolset],
+                            "compaction_completed": False,
+                        }
+                    raise
                 request_view = protocol_messages([prepared[0], *snapshots, *prepared[1:]])
-                # Restore durable payloads by stable message ID, never by list position.
-                originals = {item["id"]: item for item in messages if item["role"] == "tool"}
-                prepared = [originals[item["id"]] if item["role"] == "tool" else item for item in prepared]
-                if prepared == messages:
-                    return request_view
-                with pool.connection() as conn:
-                    with conn.transaction():
-                        row = conn.execute(
-                            "UPDATE investigations SET model_context=%s WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL RETURNING id",
-                            (Jsonb(prepared), identifier, job_id),
-                        ).fetchone()
-                        if row is None:
-                            raise ModelFailure("context_checkpoint_rejected")
-                        investigations.archive_context(conn, identifier, messages)
+                originals = {item["id"]: item for item in original_messages if item.get("role") == "tool"}
+                prepared = [originals[item["id"]] if item.get("role") == "tool" and item.get("id") in originals else item for item in prepared]
+                last_request_view = request_view
+                last_context_snapshot = prepared
+                last_context_diagnostics = {
+                    "stage": "model_request", "durable_message_count": len(prepared),
+                    "request_message_count": len(request_view),
+                    "estimated_input_tokens": request_token_estimate(request_view),
+                    "max_input_tokens": settings.max_input_tokens,
+                    "token_reserve": settings.token_reserve,
+                    "model_context_tokens": settings.model_context_tokens,
+                    "tool_names": [item["function"]["name"] for item in toolset],
+                    "compaction_completed": summary is not None or protocol_messages(prepared) != protocol_messages(original_messages),
+                    "summary_present": summary is not None,
+                }
+                if prepared != original_messages:
+                    with pool.connection() as conn:
+                        with conn.transaction():
+                            row = conn.execute(
+                                "UPDATE investigations SET model_context=%s WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL RETURNING id",
+                                (Jsonb(prepared), identifier, job_id),
+                            ).fetchone()
+                            if row is None:
+                                raise ModelFailure("context_checkpoint_rejected")
+                            investigations.archive_context(conn, identifier, original_messages)
                 messages = prepared
                 return request_view
 
@@ -586,6 +689,7 @@ async def run() -> None:
                     response = await call_investigation_model(
                         request_view, tools=toolset,
                         final_submission=evaluator_run is not None and toolset == [investigations.SUBMIT_REPORT_TOOL],
+                        evaluator_budget_final=evaluator_run is not None and evaluator_metrics["decision_rounds"] >= 30 and toolset == [investigations.SUBMIT_REPORT_TOOL],
                     )
                     response, output_count = policy.process(response)
                     response = validate_response(response)
@@ -624,19 +728,30 @@ async def run() -> None:
                 calls = response["choices"][0]["message"]["tool_calls"]
                 if evaluator_run is not None:
                     from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
-                    if len(calls) != 1 or calls[0]["function"]["name"] not in BENCHMARK_TOOL_NAMES | {"submit_report"}:
+                    allowed_calls = [call for call in calls
+                                     if call["function"]["name"] in BENCHMARK_TOOL_NAMES | {"submit_report"}]
+                    denied_calls = [call for call in calls if call not in allowed_calls]
+                    if denied_calls:
                         evaluator_metrics["termination_reason"] = "evaluator_tool_denied"
                         evaluator_metrics["denied_tool_call_count"] = len(calls)
+                        evaluator_metrics["denied_tool_call_reason"] = "tool_not_allowed"
+                        evaluator_metrics["denied_allowed_tool_names"] = [call["function"]["name"] for call in allowed_calls]
                         evaluator_metrics["denied_tool_name_diagnostics"] = [
                             {
                                 "sha256": hashlib.sha256(call["function"]["name"].encode("utf-8")).hexdigest(),
                                 "length": len(call["function"]["name"]),
                             }
-                            for call in calls
+                            for call in denied_calls
                         ]
                         raise ModelFailure("evaluator_tool_denied")
+                    if len(calls) > 1 and any(call["function"]["name"] == "submit_report" for call in calls):
+                        evaluator_metrics["termination_reason"] = "evaluator_tool_denied"
+                        evaluator_metrics["denied_tool_call_count"] = len(calls)
+                        evaluator_metrics["denied_tool_call_reason"] = "mixed_submission_batch"
+                        evaluator_metrics["denied_allowed_tool_names"] = [call["function"]["name"] for call in calls]
+                        raise ModelFailure("evaluator_tool_denied")
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
-                if len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
+                if evaluator_run is None and len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
                     raise ModelFailure("unsupported_investigation_tool")
                 agent_message = response["choices"][0]["message"]
                 agent_message.setdefault("content", None)
@@ -649,25 +764,43 @@ async def run() -> None:
                     arguments = json.loads(call["function"]["arguments"])
                 except ValueError as exc:
                     raise ModelFailure("invalid_investigation_tool_arguments") from exc
-                if evaluator_run is not None and name != "submit_report":
+                if evaluator_run is not None and all(call["function"]["name"] in BENCHMARK_TOOL_NAMES for call in calls):
                     if not observations_allowed:
                         evaluator_metrics["termination_reason"] = "observation_not_allowed"
                         raise ModelFailure("observation_not_allowed")
-                    tool_result = await asyncio.to_thread(evaluator_reader.dispatch, name, arguments)
-                    tool_result, _ = policy.process(tool_result)
-                    tool_result = await asyncio.to_thread(rcaeval_run.record_result, pool, identifier, job_id, worker_run_id, call["id"], name, arguments, tool_result, model_round, evaluator_run.case_id)
-                    evaluator_metrics["tool_calls"] += 1
-                    evaluator_metrics["evidence_count"] += 1
-                    status = tool_result.get("status")
-                    if status in {"unavailable", "failed"} or "error" in tool_result:
-                        evaluator_metrics["tool_failures"] += 1
-                        evaluator_metrics["evidence_failed_count"] += 1
-                    elif tool_result.get("partial") or tool_result.get("truncated") or tool_result.get("warnings"):
-                        evaluator_metrics["evidence_partial_count"] += 1
-                    else:
-                        evaluator_metrics["evidence_complete_count"] += 1
-                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    messages.append(agent_message)
+                    batch_call_ids: list[str] = []
+                    for batch_call in calls:
+                        batch_name = batch_call["function"]["name"]
+                        try:
+                            batch_arguments = json.loads(batch_call["function"]["arguments"])
+                        except ValueError as exc:
+                            raise ModelFailure("invalid_investigation_tool_arguments") from exc
+                        tool_result = await asyncio.to_thread(
+                            evaluator_reader.dispatch, batch_name, batch_arguments)
+                        tool_result, _ = policy.process(tool_result)
+                        tool_result = await asyncio.to_thread(
+                            rcaeval_run.record_result, pool, identifier, job_id, worker_run_id,
+                            batch_call["id"], batch_name, batch_arguments, tool_result,
+                            model_round, evaluator_run.case_id,
+                        )
+                        evaluator_metrics["tool_calls"] += 1
+                        evaluator_metrics["evidence_count"] += 1
+                        status = tool_result.get("status")
+                        if status in {"unavailable", "failed"} or "error" in tool_result:
+                            evaluator_metrics["tool_failures"] += 1
+                            evaluator_metrics["evidence_failed_count"] += 1
+                        elif tool_result.get("partial") or tool_result.get("truncated") or tool_result.get("warnings"):
+                            evaluator_metrics["evidence_partial_count"] += 1
+                        else:
+                            evaluator_metrics["evidence_complete_count"] += 1
+                        batch_call_ids.append(batch_call["id"])
+                        messages.append({
+                            "role": "tool", "tool_call_id": batch_call["id"],
+                            "content": json.dumps(tool_result, ensure_ascii=False),
+                        })
+                    investigations.save_tool_batch_transition(
+                        pool, identifier, job_id, messages, batch_call_ids, supplement_seq)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -878,7 +1011,7 @@ async def run() -> None:
                     investigations.validate_report(draft, investigations.evidence_ids(pool, identifier))
                     if evaluator_run is not None:
                         rcaeval_run.official_prediction_row(evaluator_run.case_id, draft)
-                except ValueError:
+                except ValueError as exc:
                     if repair_attempts or (evaluator_run is not None and evaluator_metrics.get("budget_trigger") == "decision_round_limit"):
                         if evaluator_run is not None:
                             evaluator_metrics["delivery_status"] = "no_report"
@@ -894,9 +1027,28 @@ async def run() -> None:
                         evaluator_metrics["termination_reason"] = "invalid_report"
                         toolset = [investigations.SUBMIT_REPORT_TOOL]
                     investigations.save_draft(pool, identifier, job_id, draft)
+                    validation_detail = "报告格式校验失败。请提交完整报告；检查所有必填章节、列表类型、允许枚举值，以及 evidence 只能引用已有 evidence_id。"
+                    if isinstance(exc, investigations.ReportValidationError):
+                        labels = {
+                            "missing_field": "缺少必填字段",
+                            "unexpected_field": "包含未声明字段",
+                            "invalid_section": "必需章节为空或类型错误",
+                            "invalid_enum": "枚举值无效",
+                            "empty_evidence": "有结论时必须提供 evidence",
+                            "invalid_list": "列表字段类型或内容无效",
+                            "foreign_evidence": "evidence_id 不属于当前调查",
+                            "duplicate_values": "列表不得包含重复值",
+                            "invalid_structure": "嵌套结构无效",
+                            "missing_section": "嵌套必需字段缺失",
+                            "missing_evidence": "恢复判定必须引用证据",
+                        }
+                        validation_detail = "报告格式校验失败：" + labels.get(exc.reason, "格式无效")
+                        if exc.field is not None:
+                            validation_detail += f"：{exc.field}。"
+                        validation_detail += "请重新提交完整报告，不要只提交字段补丁。"
                     messages.extend([
                         agent_message,
-                        {"role": "tool", "tool_call_id": call["id"], "content": "报告结构或引用校验失败。请只修正报告字段和已有 evidence_id；不允许新增观测或材料。"},
+                        {"role": "tool", "tool_call_id": call["id"], "content": validation_detail + " 只允许使用已有 evidence_id，不允许新增观测或材料。"},
                     ])
                     supplements = unrepresented_supplements(messages)
                     if supplements:
@@ -958,6 +1110,11 @@ async def run() -> None:
                     evaluator_metrics["delivery_status"] = "no_report"
                     evaluator_metrics["outcome"] = "timeout" if code == "rcaeval_case_timeout" else "undelivered"
                     evaluator_metrics["termination_reason"] = "case_timeout" if code == "rcaeval_case_timeout" else evaluator_metrics.get("termination_reason") or code
+                    evaluator_metrics["failure_context_snapshot"] = {
+                        "durable_messages": last_context_snapshot,
+                        "model_request_messages": last_request_view,
+                        "diagnostics": last_context_diagnostics,
+                    }
                 investigations.fail(
                     pool, identifier, job_id, code, draft,
                     evaluation_result=evaluator_metrics if evaluator_run is not None else None,
@@ -976,6 +1133,11 @@ async def run() -> None:
                     evaluator_metrics["delivery_status"] = "no_report"
                     evaluator_metrics["outcome"] = "undelivered"
                     evaluator_metrics["termination_reason"] = evaluator_metrics.get("termination_reason") or "investigation_execution_failed"
+                    evaluator_metrics["failure_context_snapshot"] = {
+                        "durable_messages": last_context_snapshot,
+                        "model_request_messages": last_request_view,
+                        "diagnostics": last_context_diagnostics,
+                    }
                 investigations.fail(
                     pool, identifier, job_id, "investigation_execution_failed", draft,
                     evaluation_result=evaluator_metrics if evaluator_authorization is not None else None,

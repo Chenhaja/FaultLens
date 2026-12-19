@@ -34,15 +34,26 @@ def test_report_keeps_misses_in_official_denominator_and_omits_private_details()
     report = aggregate_baseline(selected, records, score, metadata={"model": "stub", "tokenizer_path": "PRIVATE_PATH"})
     assert report["official_scores"] == {"n_cases": 6, "n_predicted": 1, "service": {"n": 6, "AC@1": 1 / 6, "AC@3": 1 / 6}}
     assert report["delivery"]["delivered"] == 1
+    assert report["delivery"]["delivery_rate"] == 1 / 6
     assert report["delivery"]["undelivered"] == 5
     assert report["delivery"]["missing_results"] == 5
     assert report["delivery"]["missing_predictions"] == 5
     assert report["process"]["tool_calls"] == 2
+    assert report["process"]["total_api_calls"] == 3
+    assert report["process"]["model_calls"] == 3
+    assert report["process"]["submit_calls"] == 1
     assert report["evidence"]["complete"] == 2
     assert report["context"]["tokens_before_compaction"] == 1200
     text = anonymous_report(report)
     for private in ("checkoutservice_cpu", "PRIVATE_PATH", "inventory.private", "source_case"):
         assert private not in text
+
+
+def test_baseline_refuses_duplicate_results_for_a_case():
+    selected = [f"re2-ob-{index:032x}" for index in range(6)]
+    duplicate = {"case_id": selected[0], "result": {"delivery_status": "failed"}}
+    with pytest.raises(ValueError, match="duplicate case result"):
+        aggregate_baseline(selected, [duplicate, duplicate], {}, metadata={})
 
 
 def test_baseline_refuses_non_six_and_non_development_selection():

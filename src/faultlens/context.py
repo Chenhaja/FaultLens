@@ -53,6 +53,7 @@ async def prepare_context(
     tools: list[dict[str, Any]] | None = None,
     anchor_message_id: str | None = None,
     request_local_messages: list[dict[str, Any]] | None = None,
+    preserve_historical_tool_results: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Prepare bounded model context while retaining full source records.
 
@@ -167,7 +168,10 @@ async def prepare_context(
         prompt = summarization_input(retired)
         if estimate_request_tokens(prompt, []) > settings.max_input_tokens:
             break
-        cards = compact_messages(original, anchor_message_id=anchor_message_id, recent_limit=len(original) - cut)["messages"]
+        cards = compact_messages(
+            original, anchor_message_id=anchor_message_id, recent_limit=len(original) - cut,
+            card_historical_tool_results=not preserve_historical_tool_results,
+        )["messages"]
         attempts = 1 if count <= settings.max_input_tokens else 2
         advance_cut = False
         for _ in range(attempts):

@@ -9,13 +9,38 @@ from uuid import uuid4
 import pytest
 
 from test_conversation_http import Harness, app
-from faultlens.rcaeval_baseline import aggregate_baseline
+from faultlens.rcaeval_baseline import run_baseline
 from faultlens.rcaeval_execute import execute_cases, validate_inputs
 
 
-FREEZE_DIR = Path("D:/FaultLens-eval-cache/re2ob-freeze-v3")
-EXPORT_DIR = Path("D:/FaultLens-eval-cache/re2ob-blind-v3")
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / ".local" / "rcaeval-v3"
+FREEZE_DIR = FIXTURE_DIR
+EXPORT_DIR = FIXTURE_DIR / "exports"
 SPLIT_PATH = FREEZE_DIR / "split.json"
+_PRIVATE_FIXTURES_AVAILABLE = (
+    SPLIT_PATH.is_file()
+    and (FREEZE_DIR / "inventory.private.json").is_file()
+    and (FREEZE_DIR / "answers.smoke.private.jsonl").is_file()
+    and len(list(EXPORT_DIR.glob("case-*"))) == 6
+)
+pytestmark = pytest.mark.skipif(
+    not _PRIVATE_FIXTURES_AVAILABLE,
+    reason="private frozen six-case evaluator fixtures are not installed",
+)
+
+
+def test_frozen_smoke_covers_every_development_fault_category() -> None:
+    split = json.loads(SPLIT_PATH.read_text(encoding="utf-8"))
+    inventory = json.loads((FREEZE_DIR / "inventory.private.json").read_text(encoding="utf-8"))
+    smoke = set(split["smoke"])
+    development = set(split["splits"]["development"])
+    cases = inventory["cases"]
+    available = {case["fault"] for case in cases if case["case_id"] in development}
+    selected = {case["fault"] for case in cases if case["case_id"] in smoke}
+    assert len(smoke) == 6
+    assert smoke <= development
+    assert len(available) == 6
+    assert selected == available
 
 
 def tool_call(name: str, arguments: dict[str, object]) -> dict[str, object]:
@@ -140,7 +165,7 @@ def test_evaluator_runner_stops_after_denied_tool_without_repeating_calls(app: H
     assert len(diagnostic["sha256"]) == 64
 
 
-def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness) -> None:
+def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness, tmp_path: Path) -> None:
     """Exercise the CLI, authenticated API, native Worker and isolated DB with stub model calls."""
     app.env.update(
         FAULTLENS_API_USERNAME="test-user", FAULTLENS_API_PASSWORD="test-password-secret",
@@ -201,15 +226,51 @@ def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_result
     assert evidence_count >= 12
     assert all(row[1]["delivery_status"] == "delivered" for row in records)
     assert sum(row[1]["total_api_calls"] for row in records) == len(app.calls)
-    case_ids = [case_id for case_id, _ in cases]
-    aggregate = aggregate_baseline(
-        case_ids,
-        [{"case_id": case_id, "result": result} for case_id, result in records],
-        {"n_cases": 6, "n_predicted": len(predictions),
-         "service": {"n": 6, "AC@1": None, "AC@3": None}},
-        metadata={"model": "stub-only"},
+    output_path = tmp_path / "baseline.stub.test.json"
+    report = run_baseline(
+        dsn=app.env["FAULTLENS_DATABASE_DSN"], split_path=SPLIT_PATH,
+        answers_path=FIXTURE_DIR / "answers.smoke.private.jsonl", output_path=output_path,
+        metadata={"model": "stub-only", "code_revision": "offline-test"},
     )
-    assert aggregate["delivery"]["delivered"] == 6
-    assert aggregate["delivery"]["missing_predictions"] == 0
-    assert aggregate["official_scores"]["service"]["n"] == 6
-    assert "case-01" not in json.dumps(aggregate)
+    assert report["official_scores"]["n_cases"] == 6
+    assert report["official_scores"]["service"]["n"] == 6
+    assert isinstance(report["official_scores"]["service"]["AC@1"], (int, float))
+    assert isinstance(report["official_scores"]["service"]["AC@3"], (int, float))
+    assert report["delivery"] == {
+        "delivered": 6, "undelivered": 0, "delivery_rate": 1.0, "missing_results": 0,
+        "missing_predictions": 0, "undelivered_reasons": {},
+    }
+    assert report["metadata"]["model"] == "stub-only"
+    assert output_path.is_file()
+    assert "checkoutservice_cpu" not in output_path.read_text(encoding="utf-8")
+    output_path.unlink()
+
+    import psycopg
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("DELETE FROM rcaeval_predictions WHERE case_id=%s", (cases[0][0],))
+    missing_output = tmp_path / "baseline.stub.missing.test.json"
+    missing_report = run_baseline(
+        dsn=app.env["FAULTLENS_DATABASE_DSN"], split_path=SPLIT_PATH,
+        answers_path=FIXTURE_DIR / "answers.smoke.private.jsonl", output_path=missing_output,
+        metadata={"model": "stub-only", "code_revision": "offline-test"},
+    )
+    assert missing_report["official_scores"]["n_cases"] == 6
+    assert missing_report["official_scores"]["service"]["n"] == 6
+    assert missing_report["official_scores"]["service"]["AC@1"] <= report["official_scores"]["service"]["AC@1"]
+    assert missing_report["official_scores"]["service"]["AC@3"] <= report["official_scores"]["service"]["AC@3"]
+    assert missing_report["delivery"]["missing_predictions"] == 1
+    missing_output.unlink()
+
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(
+            "UPDATE rcaeval_case_results SET result=jsonb_set(result,'{case_id}',to_jsonb(%s::text)) "
+            "WHERE result->>'case_id'=%s",
+            (cases[0][0], cases[1][0]),
+        )
+    duplicate_output = tmp_path / "baseline.stub.duplicate.test.json"
+    with pytest.raises(ValueError, match="multiple case results"):
+        run_baseline(
+            dsn=app.env["FAULTLENS_DATABASE_DSN"], split_path=SPLIT_PATH,
+            answers_path=FIXTURE_DIR / "answers.smoke.private.jsonl", output_path=duplicate_output,
+            metadata={"model": "stub-only", "code_revision": "offline-test"},
+        )

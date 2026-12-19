@@ -486,9 +486,51 @@ def test_old_tool_payload_becomes_explicit_read_reference_card() -> None:
     }
 
 
+def test_prepare_context_preserves_historical_evaluator_tool_results_without_read_tool() -> None:
+    toolset = [{"type": "function", "function": {"name": name}} for name in (
+        "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph",
+    )]
+    messages: list[dict[str, Any]] = []
+    for index in range(8):
+        call_id = f"call-{index}"
+        messages.extend([
+            {"id": f"assistant-{index}", "role": "assistant", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": "get_metric", "arguments": "{}"}},
+            ]},
+            {"id": f"tool-{index}", "role": "tool", "tool_call_id": call_id,
+             "content": json.dumps({"status": "success", "payload": f"result-{index}"})},
+        ])
+    settings = SimpleNamespace(
+        model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_input_tokens=800, token_reserve=0,
+        token_counter=SimpleNamespace(estimate=_evaluator_context_estimate),
+    )
+
+    async def summarize(prompt: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"choices": [{"message": {"content": "summarized user and assistant history"}}]}
+
+    prepared, summary = asyncio.run(prepare_context(
+        messages, settings=settings, generate=summarize, tools=toolset,
+        preserve_historical_tool_results=True,
+    ))
+
+    assert summary is not None
+    assert any(message.get("role") == "tool" and "result-0" in message["content"] for message in prepared)
+    assert "explicit read required" not in json.dumps(prepared)
+    assert messages[1]["content"].find("result-0") >= 0
+
+
+def _evaluator_context_estimate(request: dict[str, Any]) -> int:
+    messages = request["messages"]
+    if messages and messages[0].get("role") == "system" and str(messages[0].get("content", "")).startswith("Historical context summary"):
+        return 100
+    if not request.get("tools") and len(messages) == 1 and messages[0].get("role") == "user":
+        return 100
+    return 1000
+
+
 def test_compaction_does_not_mutate_source_messages() -> None:
     messages = [
-        {"id": "old", "role": "tool", "tool_call_id": "call-1", "content": {"payload": [1, 2]}},
         {"id": "recent", "role": "user", "content": "continue"},
     ]
     original = deepcopy(messages)

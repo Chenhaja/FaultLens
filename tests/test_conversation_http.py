@@ -11,7 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import UUID, uuid4
 
 import httpx
@@ -21,7 +21,7 @@ from psycopg.conninfo import conninfo_to_dict
 import pytest
 from faultlens.context import READ_CONTEXT_TOOL
 from faultlens.http_health import HTTP_HEALTH_TOOL
-from faultlens.investigations import ASK_USER_TOOL, CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, TCP_TLS_TOOL, validate_report
+from faultlens.investigations import ASK_USER_TOOL, CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, TCP_TLS_TOOL, ReportValidationError, validate_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("FAULTLENS_TEST_DSN", "host=localhost dbname=faultlens_test user=postgres")
@@ -85,7 +85,7 @@ class Harness:
         self.active_calls = 0
         self.peak_calls = 0
         self.call_lock = threading.Lock()
-        self.raw_reply: bytes | None = None
+        self.raw_reply: bytes | Callable[[dict[str, Any]], bytes | None] | None = None
         self.chunk_delay = 0.0
         self.model_status = 200
         self.response_type = "text/event-stream"
@@ -119,7 +119,12 @@ class Harness:
                         payload = b'data: {"error":{"message":"unexpected model call"}}\\n\\ndata: [DONE]\\n\\n'
                         status = 500
                     else:
-                        payload = owner.raw_reply if owner.raw_reply is not None else stream_reply(selected_reply)
+                        if owner.raw_reply is None:
+                            payload = stream_reply(selected_reply)
+                        elif callable(owner.raw_reply):
+                            payload = owner.raw_reply(json.loads(body)) or stream_reply(selected_reply)
+                        else:
+                            payload = owner.raw_reply
                         status = owner.model_status
                     self.send_response(status)
                     self.send_header("Content-Type", owner.response_type)
@@ -1620,7 +1625,8 @@ def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair
             break
         threading.Event().wait(0.05)
     assert len(app.calls) == 3
-    assert app.calls[2]["body"]["messages"][-1]["content"].startswith("报告结构或引用校验失败")
+    assert "格式校验失败" in app.calls[2]["body"]["messages"][-1]["content"]
+    assert "完整报告" in app.calls[2]["body"]["messages"][-1]["content"]
     if repair_valid:
         assert detail["status"] == "completed_inconclusive"
         assert detail["report"]["conclusion"] == good["conclusion"]
@@ -1747,8 +1753,40 @@ def test_report_certainty_wrong_type_fails_validation() -> None:
         "evidence": [], "alternatives": ["存在其他解释"], "gaps": ["没有现场材料"],
         "recommendations": ["补充观测"], "risks": ["误判"], "recovery_status": "未验证",
     }
-    with pytest.raises(ValueError, match="确定程度"):
+    with pytest.raises(ReportValidationError) as error:
         validate_report(report, set())
+    assert (error.value.reason, error.value.field) == ("invalid_enum", "certainty")
+    assert str(error.value) == "报告格式无效"
+
+
+def test_report_tool_explains_required_alternatives_section() -> None:
+    description = SUBMIT_REPORT_TOOL["function"]["description"]
+    assert "alternatives" in description
+    assert "非空字符串数组" in description
+    assert "以下字段全部必填" in description
+
+
+    report = {
+        "coverage": "coverage", "certainty": "inconclusive", "conclusion": "conclusion",
+        "evidence": [], "gaps": ["gap"], "recommendations": ["recommendation"],
+        "risks": ["risk"], "recovery_status": "unknown",
+    }
+    with pytest.raises(ReportValidationError) as error:
+        validate_report(report, set())
+    assert (error.value.reason, error.value.field) == ("missing_field", "alternatives")
+
+
+def test_report_validation_classifies_foreign_evidence_without_echoing_reference() -> None:
+    report = {
+        "coverage": "coverage", "certainty": "inconclusive", "conclusion": "conclusion",
+        "evidence": ["private-evidence-id"], "alternatives": ["alternative"],
+        "gaps": ["gap"], "recommendations": ["recommendation"], "risks": ["risk"],
+        "recovery_status": "unknown",
+    }
+    with pytest.raises(ReportValidationError) as error:
+        validate_report(report, set())
+    assert (error.value.reason, error.value.field) == ("foreign_evidence", "evidence")
+    assert "private-evidence-id" not in str(error.value)
 
 
 @pytest.mark.parametrize("status", ["met", "not_met", "insufficient"])
@@ -1762,5 +1800,6 @@ def test_recovery_judgment_requires_authored_basis_and_known_status(status: str)
     }
     assert validate_report(report, {"evidence-a"})["recovery_judgment"]["status"] == status
     report["recovery_judgment"]["status"] = "threshold_invented"
-    with pytest.raises(ValueError, match="恢复判定无效"):
+    with pytest.raises(ReportValidationError) as error:
         validate_report(report, {"evidence-a"})
+    assert (error.value.reason, error.value.field) == ("invalid_enum", "recovery_judgment.status")

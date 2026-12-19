@@ -208,7 +208,7 @@ SUBMIT_REPORT_TOOL = {
     "type": "function",
     "function": {
         "name": "submit_report",
-        "description": "提交一份包含结论、不确定性、依据、缺口和建议风险的完整调查报告。",
+        "description": "提交完整报告。以下字段全部必填：coverage、certainty、conclusion、evidence、alternatives、gaps、recommendations、risks、recovery_status；alternatives 必须为非空字符串数组，即使没有可信替代原因也应说明已考虑但无法确认的替代解释。certainty 只能为 conclusive 或 inconclusive；evidence 仅引用已有 evidence_id。service_ranking 与 recovery_judgment 可选。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -387,6 +387,13 @@ def _fingerprint(value: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+class ReportValidationError(ValueError):
+    def __init__(self, reason: str, field: str | None = None) -> None:
+        self.reason = reason
+        self.field = field
+        super().__init__("报告格式无效")
+
+
 def validate_report(report: Any, material_ids: set[str]) -> dict[str, Any]:
     """机械验证 Agent 报告的必需内容及材料归属。
 
@@ -402,42 +409,48 @@ def validate_report(report: Any, material_ids: set[str]) -> dict[str, Any]:
     """
     fields = {"coverage", "certainty", "conclusion", "evidence", "alternatives", "gaps", "recommendations", "risks", "recovery_status"}
     optional = {"recovery_judgment", "service_ranking"}
-    if not isinstance(report, dict) or not fields.issubset(report) or set(report) - fields - optional:
-        raise ValueError("报告结构不完整")
+    if not isinstance(report, dict):
+        raise ReportValidationError("structure")
+    missing = fields - set(report)
+    extra = set(report) - fields - optional
+    if missing:
+        raise ReportValidationError("missing_field", sorted(missing)[0])
+    if extra:
+        raise ReportValidationError("unexpected_field", sorted(extra)[0])
     for name in ("coverage", "conclusion", "recovery_status"):
         if not isinstance(report[name], str) or not report[name].strip():
-            raise ValueError("报告必需章节缺失")
+            raise ReportValidationError("invalid_section", name)
     if not isinstance(report["certainty"], str) or report["certainty"] not in {"conclusive", "inconclusive"}:
-        raise ValueError("报告确定程度无效")
+        raise ReportValidationError("invalid_enum", "certainty")
     if report["certainty"] == "conclusive" and not report["evidence"]:
-        raise ValueError("有结论的报告必须引用实际材料")
+        raise ReportValidationError("empty_evidence", "evidence")
     for name in ("evidence", "alternatives", "gaps", "recommendations", "risks"):
         values = report[name]
         if not isinstance(values, list) or (name != "evidence" and not values) or any(not isinstance(value, str) or not value.strip() for value in values):
-            raise ValueError("报告列表章节无效")
+            raise ReportValidationError("invalid_list", name)
     if any(reference not in material_ids for reference in report["evidence"]):
-        raise ValueError("报告引用不属于当前调查")
+        raise ReportValidationError("foreign_evidence", "evidence")
     if "service_ranking" in report:
         ranking = report["service_ranking"]
         if not isinstance(ranking, list) or any(not isinstance(service, str) or not service.strip() for service in ranking):
-            raise ValueError("服务排名必须为非空服务标识的列表")
+            raise ReportValidationError("invalid_list", "service_ranking")
         if len(set(ranking)) != len(ranking):
-            raise ValueError("服务排名不得包含重复服务")
+            raise ReportValidationError("duplicate_values", "service_ranking")
     judgment = report.get("recovery_judgment")
     if judgment is not None:
         expected = {"criterion_source", "scope", "status", "evidence"}
         if not isinstance(judgment, dict) or set(judgment) != expected:
-            raise ValueError("恢复判据结构无效")
+            raise ReportValidationError("invalid_structure", "recovery_judgment")
         if any(not isinstance(judgment[key], str) or not judgment[key].strip() for key in ("criterion_source", "scope")):
-            raise ValueError("恢复判据来源或范围缺失")
+            raise ReportValidationError("missing_section", "recovery_judgment")
         if judgment["status"] not in {"met", "not_met", "insufficient"}:
-            raise ValueError("恢复判定无效")
+            raise ReportValidationError("invalid_enum", "recovery_judgment.status")
         if not isinstance(judgment["evidence"], list) or any(not isinstance(item, str) or not item.strip() for item in judgment["evidence"]):
-            raise ValueError("恢复判据证据无效")
+            raise ReportValidationError("invalid_list", "recovery_judgment.evidence")
         if judgment["status"] != "insufficient" and not judgment["evidence"]:
-            raise ValueError("恢复判定必须引用证据")
+            raise ReportValidationError("missing_evidence", "recovery_judgment.evidence")
         if any(reference not in material_ids for reference in judgment["evidence"]):
-            raise ValueError("恢复判据引用不属于当前调查")
+            raise ReportValidationError("foreign_evidence", "recovery_judgment.evidence")
     return report
 def _parse_time(value: Any) -> datetime | None:
     if value is None:
@@ -1154,6 +1167,33 @@ def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_
             if row is None:
                 raise ValueError("调查工具结果检查点身份不匹配")
 
+
+
+def save_tool_batch_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int,
+                               messages: list[dict[str, Any]], call_ids: list[str],
+                               supplement_seq: int = 0) -> None:
+    """Commit one complete assistant tool batch and its ordered results."""
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT pending_tool_call FROM investigations "
+                "WHERE id=%s AND job_id=%s AND status='running' FOR UPDATE",
+                (investigation_id, job_id),
+            ).fetchone()
+            pending = row["pending_tool_call"] if row is not None else None
+            pending_ids = ([item.get("id") for item in pending.get("tool_calls", [])]
+                           if isinstance(pending, dict) else [])
+            if pending_ids != call_ids:
+                raise ValueError("调查工具批次检查点身份不匹配")
+            updated = conn.execute(
+                "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,"
+                "model_round=model_round+1,supplement_seq=GREATEST(supplement_seq,%s) "
+                "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NOT NULL "
+                "RETURNING id",
+                (Jsonb(messages), supplement_seq, investigation_id, job_id),
+            ).fetchone()
+            if updated is None:
+                raise ValueError("调查工具批次检查点身份不匹配")
 
 
 def save_draft(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, draft: Any) -> None:

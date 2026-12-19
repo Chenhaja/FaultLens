@@ -7,9 +7,10 @@ from uuid import uuid4
 import pytest
 
 from test_conversation_http import Harness, app
+from faultlens.investigations import SUBMIT_REPORT_TOOL
 
 
-def run_case(app, tmp_path, responses):
+def run_case(app, tmp_path, responses, *, max_input_tokens=8192):
     case = tmp_path / "case"
     case.mkdir()
     cid = "re2-ob-" + "4" * 32
@@ -19,8 +20,9 @@ def run_case(app, tmp_path, responses):
     split = tmp_path / "split.json"
     split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.replies = responses
-    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192",
-        FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS=str(max_input_tokens),
+        FAULTLENS_MAX_OUTPUT_TOKENS="128", FAULTLENS_MODEL_CONTEXT_TOKENS=str(max_input_tokens + 128),
+        FAULTLENS_TOKEN_RESERVE="1", FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
     created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
     iid = created.json()["id"]
@@ -45,6 +47,18 @@ def report_reply():
         evidence=[], alternatives=["未知"], gaps=["缺日志"], recommendations=["补充数据"], risks=["未验证"], recovery_status="未知")
 
 
+def report_with_fragmented_sse(report):
+    arguments = report["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+    call = {"index": 0, "id": "call-report-large", "type": "function",
+            "function": {"name": "submit_report", "arguments": ""}}
+    chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": None}]}]
+    chunks.extend({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": char}}]}, "finish_reason": None}]}
+                 for char in arguments)
+    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+    return ("".join("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n" for chunk in chunks)
+            + "data: [DONE]\n\n").encode()
+
+
 def test_invalid_report_repair_is_submit_only(app: Harness, tmp_path: Path):
     detail, result = run_case(app, tmp_path, [reply("submit_report"), reply("describe_case")])
     assert detail["status"] == "failed"
@@ -53,6 +67,27 @@ def test_invalid_report_repair_is_submit_only(app: Harness, tmp_path: Path):
     assert result["total_api_calls"] == len(app.calls) == 2
     assert [tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]] == ["submit_report"]
     assert not app.reply_overflow
+
+
+def test_input_token_limit_failure_persists_context_before_model_request(app: Harness, tmp_path: Path):
+    detail, result = run_case(app, tmp_path, [], max_input_tokens=100)
+
+    assert detail["status"] == "failed"
+    assert result["termination_reason"] == "input_token_limit"
+    assert app.calls == []
+    snapshot = result["failure_context_snapshot"]
+    assert snapshot["diagnostics"]["stage"] == "context_preparation"
+    assert snapshot["diagnostics"]["failure_code"] == "input_token_limit"
+    assert snapshot["diagnostics"]["durable_message_count"] == 2
+    assert snapshot["diagnostics"]["request_message_count"] == 2
+    assert snapshot["diagnostics"]["estimated_input_tokens"] > snapshot["diagnostics"]["max_input_tokens"]
+    assert snapshot["diagnostics"]["token_reserve"] == 1
+    assert snapshot["diagnostics"]["compaction_completed"] is False
+    assert [(item["role"], item.get("content")) for item in snapshot["durable_messages"]] == [
+        (item["role"], item.get("content")) for item in snapshot["model_request_messages"]
+    ]
+    assert any("anonymous offline evaluator case" in message.get("content", "")
+               for message in snapshot["model_request_messages"])
 
 
 def test_denied_evaluator_tool_persists_only_hashed_diagnostic(app: Harness, tmp_path: Path):
@@ -64,6 +99,51 @@ def test_denied_evaluator_tool_persists_only_hashed_diagnostic(app: Harness, tmp
         "sha256": hashlib.sha256(denied_name.encode()).hexdigest(),
         "length": len(denied_name),
     }]
+    assert denied_name not in json.dumps(result)
+    snapshot = result["failure_context_snapshot"]
+    assert snapshot["diagnostics"]["stage"] == "model_request"
+    assert snapshot["diagnostics"]["request_message_count"] == len(snapshot["model_request_messages"])
+    assert any("anonymous offline evaluator case" in message.get("content", "")
+               for message in snapshot["model_request_messages"])
+    assert denied_name not in json.dumps(snapshot)
+
+
+def test_parallel_allowed_evaluator_tools_execute_as_one_decision_round(app: Harness, tmp_path: Path):
+    batch = reply("list_metrics")
+    batch["choices"][0]["message"]["tool_calls"].append({
+        "id": "call-call-graph", "type": "function",
+        "function": {"name": "call_graph", "arguments": "{}"},
+    })
+
+    def submit_report(body: dict[str, object]) -> dict[str, object]:
+        evidence_ids = [
+            evidence_id
+            for message in body["messages"]
+            if message.get("role") == "tool"
+            for evidence_id in json.loads(message["content"]).get("evidence_ids", [])
+        ]
+        return reply("submit_report", coverage="匿名案例", certainty="inconclusive",
+            conclusion="固定案例的批量只读工具结果已检查，但不能确认根因。",
+            evidence=evidence_ids, alternatives=["其他原因未知"], gaps=["stub 数据不代表真实诊断"],
+            recommendations=["检查现场观测"], risks=["不构成根因确认"], recovery_status="未验证")
+
+    detail, result = run_case(app, tmp_path, [batch, submit_report])
+    assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
+    assert len(app.calls) == 2 and not app.reply_overflow
+    assert result["termination_reason"] == "report_submitted"
+    assert result["decision_rounds"] == 2
+    assert result["total_api_calls"] == 2
+    assert result["tool_calls"] == 2
+    assert result["evidence_count"] == 2
+    assert result["model_call_events"][0]["decision_round"] == 1
+    assert result["model_call_events"][0]["response_tool_names"] == ["list_metrics", "call_graph"]
+    assert result["model_call_events"][0]["tool_call_count"] == 2
+    assert result["model_call_events"][1]["final_submission"] is False
+    first_results = [message for message in app.calls[1]["body"]["messages"]
+                     if message.get("role") == "tool"]
+    assert [message["tool_call_id"] for message in first_results] == ["call-list_metrics", "call-call-graph"]
+    assert len(detail["report"]["evidence"]) == 2
+    assert not result.get("denied_tool_call_reason")
 
 
 def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_path: Path):
@@ -150,7 +230,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     for call in app.calls:
         assert {t['function']['name'] for t in call['body']['tools']} == {'describe_case', 'list_metrics', 'get_metric', 'search_logs', 'trace_summary', 'call_graph', 'submit_report'}
         assert 'PRIVATE_' not in json.dumps(call['body'])
-    assert "at most one tool call in each assistant response" in app.calls[0]["body"]["messages"][0]["content"]
+    assert "at most one tool call in each assistant response" not in app.calls[0]["body"]["messages"][0]["content"]
     assert detail['status'] == 'completed_inconclusive', detail
     assert 'unavailable' in json.dumps(app.calls[2]['body']['messages'])
     assert 'rcaeval' in app.client.get(url + '/evidence').text
@@ -240,7 +320,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     cid = "re2-ob-" + "3" * 32
     (case / "task.json").write_text(json.dumps({"case_id": cid, "dataset": "re2-ob", "schema_version": 1,
         "system": "Online Boutique", "inject_time": 1700000000, "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
-    report = reply("submit_report", coverage="描述受限", certainty="inconclusive", conclusion="无法确定",
+    report = reply("submit_report", coverage="描述受限", certainty="inconclusive", conclusion="无法确定 " + "x" * 5000,
         evidence=[], alternatives=["未知"], gaps=["缺日志"], recommendations=["补充数据"], risks=["未验证"], recovery_status="未知")
     app.replies = []
     for index in range(30):
@@ -248,6 +328,10 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
         observation["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-describe-{index}"
         app.replies.append(observation)
     app.replies.append(report)
+    final_wire = report_with_fragmented_sse(report)
+    report_arguments = report["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+    assert len(report_arguments.encode()) < 32768 < len(final_wire) < 1_048_576
+    app.raw_reply = lambda request_body: final_wire if request_body["tools"] == [SUBMIT_REPORT_TOOL] else None
     app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
         FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
@@ -276,4 +360,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     assert result["decision_rounds"] == 30
     assert result["submit_calls"] == 1
     assert result["total_api_calls"] == 31
+    assert len(result["model_call_events"]) == 31
+    assert result["model_call_events"][-1]["final_submission"] is True
+    assert result["model_call_events"][-1]["response_tool_names"] == ["submit_report"]
     assert result["budget_trigger"] == "decision_round_limit"

@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, TypedDict
 from uuid import uuid4
 
 import httpx
@@ -20,6 +20,14 @@ _REQUIRED_ENV = (
     "FAULTLENS_API_USERNAME", "FAULTLENS_API_PASSWORD",
 )
 _TERMINAL = {"completed", "completed_inconclusive", "failed", "cancelled"}
+
+
+class CaseExecutionResult(TypedDict):
+    case_id: str
+    investigation_id: str
+    status: str
+    failure_code: str | None
+    worker_exit_code: int
 
 
 def validate_inputs(split_path: Path, export_dir: Path, env: dict[str, str]) -> list[tuple[str, Path]]:
@@ -94,10 +102,11 @@ def _assert_exclusive_case(dsn: str, investigation_id: str | None) -> None:
 
 
 def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Path,
-                  env: dict[str, str], timeout: float = 930.0) -> None:
-    """Submit and execute one anonymous case at a time using a native Worker child."""
+                  env: dict[str, str], timeout: float = 930.0) -> list[CaseExecutionResult]:
+    """Submit and execute anonymous cases sequentially using native Worker children."""
     url = _safe_url(api_url)
     auth = (env["FAULTLENS_API_USERNAME"], env["FAULTLENS_API_PASSWORD"])
+    results: list[CaseExecutionResult] = []
     with httpx.Client(base_url=url, auth=auth, headers={"Origin": url.split("/", 3)[0] + "//" + url.split("/", 3)[2]}, timeout=20.0) as client:
         for case_id, case_dir in cases:
             _assert_exclusive_case(env["FAULTLENS_DATABASE_DSN"], None)
@@ -140,10 +149,18 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
                 exit_code = process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 raise TimeoutError("terminal case was saved but supervised Worker did not finish cleanly") from None
-            if exit_code != 0:
-                raise RuntimeError("supervised native Worker exited unsuccessfully")
+            if exit_code != 0 and detail.get("status") not in _TERMINAL:
+                raise RuntimeError("supervised native Worker exited without a terminal investigation")
+            results.append({
+                "case_id": case_id,
+                "investigation_id": investigation_id,
+                "status": str(detail.get("status")),
+                "failure_code": detail.get("failure_code") if isinstance(detail.get("failure_code"), str) else None,
+                "worker_exit_code": exit_code,
+            })
             if detail.get("failure_code") == "evaluator_tool_denied":
                 raise RuntimeError("evaluator_tool_denied: stopping before launching further cases")
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:
