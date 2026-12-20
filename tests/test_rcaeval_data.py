@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from faultlens.rcaeval_data import freeze_archive
+from faultlens.rcaeval_preflight import preflight_three_system_protocol
 
 
 def make_archive(path: Path, *, reverse: bool = False) -> str:
@@ -149,6 +150,60 @@ def test_huggingface_directory_freezes_verified_files_and_blind_exports(tmp_path
     assert task["standard_window"] == {"start": 400, "end": 1600}
     assert "candidate_services" not in task and "candidate_indicators" not in task
     assert "re2ob_" not in task_text and "cpu" not in task_text
+
+
+def test_three_system_preflight_selects_oldest_history_and_two_later_cases():
+    cases = [
+        {"case_id": f"re2-{system}-{index:032x}", "source_key": f"{system}/case-{index}",
+         "system": system, "observation_start": index * 100,
+         "observation_end": index * 100 + 50, "integrity_verified": True,
+         "topology_available": system != "ss", "within_reader_limits": True}
+        for system in ("ob", "ss", "tt") for index in range(3)
+    ]
+
+    report = preflight_three_system_protocol(cases, protected_source_keys={"ob/stale-id"})
+
+    assert report["execution_ready"] is False
+    assert report["assignments"] == {
+        "ob": {"history": f"re2-ob-{0:032x}", "evaluation": [f"re2-ob-{1:032x}", f"re2-ob-{2:032x}"]},
+        "ss": {"history": f"re2-ss-{0:032x}", "evaluation": [f"re2-ss-{1:032x}", f"re2-ss-{2:032x}"]},
+        "tt": {"history": f"re2-tt-{0:032x}", "evaluation": [f"re2-tt-{1:032x}", f"re2-tt-{2:032x}"]},
+    }
+    assert report["topology_unavailable_systems"] == ["ss"]
+
+
+def test_three_system_preflight_excludes_protected_cases_and_blocks_overlapping_observations():
+    cases = [
+        {"case_id": f"re2-{system}-{index:032x}", "source_key": f"{system}/case-{index}",
+         "system": system, "observation_start": index * 100,
+         "observation_end": index * 100 + 150, "integrity_verified": True,
+         "topology_available": system != "ss", "within_reader_limits": True}
+        for system in ("ob", "ss", "tt") for index in range(3)
+    ]
+
+    report = preflight_three_system_protocol(cases, protected_source_keys={"ob/case-1"})
+    assert "ob" not in report["assignments"]
+    assert report["blocked_systems"]["ob"] == ["fewer than three candidate cases"]
+    report = preflight_three_system_protocol(cases, protected_source_keys=set())
+    assert report["blocked_systems"] == {
+        system: ["history/evaluation observation windows overlap",
+                 "evaluation observation windows overlap"]
+        for system in ("ob", "ss", "tt")
+    }
+
+
+def test_three_system_preflight_blocks_unverified_or_oversized_cases():
+    cases = [
+        {"case_id": f"re2-{system}-{index:032x}", "source_key": f"{system}/case-{index}",
+         "system": system, "observation_start": index * 100,
+         "observation_end": index * 100 + 50, "integrity_verified": True,
+         "topology_available": system != "ss", "within_reader_limits": True}
+        for system in ("ob", "ss", "tt") for index in range(3)
+    ]
+    cases[0]["within_reader_limits"] = False
+    report = preflight_three_system_protocol(cases, protected_source_keys=set())
+    assert report["blocked_systems"] == {"ob": ["selected candidate is outside reader limits"]}
+    assert report["execution_ready"] is False
 
 
 def test_huggingface_directory_rejects_changed_cached_file(tmp_path):
