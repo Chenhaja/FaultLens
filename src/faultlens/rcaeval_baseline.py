@@ -82,6 +82,8 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
                      "pages_failed": _sum(results, "evidence_pages_failed")},
         "process": {"tool_calls": _sum(results, "tool_calls"),
                     "tool_failures": _sum(results, "tool_failures"),
+                    "discovery_calls": _sum(results, "discovery_calls"),
+                    "scope_expansion_count": _sum(results, "scope_expansion_count"),
                     "decision_rounds": _sum(results, "decision_rounds"),
                     "model_calls": _sum(results, "model_calls"),
                     "total_api_calls": _sum(results, "total_api_calls"),
@@ -108,6 +110,61 @@ def aggregate_baseline(case_ids: list[str], records: Iterable[dict[str, Any]],
                      "case_timeout_seconds": 900, "max_decision_rounds": 30,
                      "final_submit_round": 1, "auto_extend_cases": False},
     }
+
+
+def aggregate_paired_baseline(
+    case_ids: list[str], cold_records: Iterable[dict[str, Any]], cold_score: dict[str, Any],
+    warm_records: Iterable[dict[str, Any]], warm_score: dict[str, Any], *, metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Report matched cold/warm evaluator outcomes without a composite score."""
+    def index(records: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        by_case: dict[str, dict[str, Any]] = {}
+        for record in records:
+            case_id = record.get("case_id")
+            if case_id in case_ids:
+                if case_id in by_case:
+                    raise ValueError("duplicate case result")
+                by_case[case_id] = record
+        if set(by_case) != set(case_ids):
+            raise ValueError("paired baseline requires complete six-case pairs")
+        return by_case
+
+    cold_by_case, warm_by_case = index(cold_records), index(warm_records)
+    cold = aggregate_baseline(case_ids, cold_by_case.values(), cold_score, metadata=metadata)
+    warm = aggregate_baseline(case_ids, warm_by_case.values(), warm_score, metadata=metadata)
+    metric_keys = ("discovery_calls", "tool_calls", "scope_expansion_count", "elapsed_seconds")
+    deltas: dict[str, Any] = {}
+    for key in metric_keys:
+        cold_values = [cold_by_case[case_id]["result"].get(key) for case_id in case_ids]
+        warm_values = [warm_by_case[case_id]["result"].get(key) for case_id in case_ids]
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool)
+               for value in (*cold_values, *warm_values)):
+            deltas[key] = {
+                "cold_total": sum(cold_values), "warm_total": sum(warm_values),
+                "warm_minus_cold": sum(warm_values) - sum(cold_values),
+            }
+        else:
+            deltas[key] = None
+    cold_pressure = cold["context"]["peak_context_pressure"]
+    warm_pressure = warm["context"]["peak_context_pressure"]
+    deltas["peak_context_pressure"] = (
+        {"cold_max": cold_pressure, "warm_max": warm_pressure,
+         "warm_minus_cold": warm_pressure - cold_pressure}
+        if isinstance(cold_pressure, (int, float)) and isinstance(warm_pressure, (int, float))
+        else None
+    )
+    deltas["report_delivery_rate"] = {
+        "cold": cold["delivery"]["delivery_rate"],
+        "warm": warm["delivery"]["delivery_rate"],
+        "warm_minus_cold": warm["delivery"]["delivery_rate"] - cold["delivery"]["delivery_rate"],
+    }
+    return {"schema_version": 1, "case_ids": list(case_ids),
+            "conditions": {"cold": cold, "warm": warm}, "paired_deltas": deltas,
+            "metric_boundary": {
+                "inject_time_is_evaluator_only": True,
+                "historical_topology_is_not_current_evidence": True,
+                "composite_score": None,
+            }}
 
 
 def anonymous_report(report: dict[str, Any]) -> str:

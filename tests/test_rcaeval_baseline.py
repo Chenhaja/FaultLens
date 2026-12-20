@@ -49,6 +49,54 @@ def test_report_keeps_misses_in_official_denominator_and_omits_private_details()
         assert private not in text
 
 
+def test_paired_baseline_reports_conditions_and_per_case_deltas_separately():
+    from faultlens.rcaeval_baseline import aggregate_paired_baseline
+
+    selected = [f"re2-ob-{index:032x}" for index in range(6)]
+    cold = [
+        {"case_id": case_id, "result": {
+            "discovery_calls": 2, "tool_calls": 6, "scope_expansion_count": 1,
+            "delivery_status": "delivered", "elapsed_seconds": 20,
+            "peak_context_pressure": 0.2,
+        }}
+        for case_id in selected
+    ]
+    warm = [
+        {"case_id": case_id, "result": {
+            "discovery_calls": 1, "tool_calls": 4, "scope_expansion_count": 1,
+            "delivery_status": "delivered", "elapsed_seconds": 15,
+            "peak_context_pressure": 0.15,
+        }}
+        for case_id in selected
+    ]
+    cold_score = {"n_cases": 6, "n_predicted": 6, "service": {"n": 6, "AC@1": 0.5, "AC@3": 2 / 3}}
+    warm_score = {"n_cases": 6, "n_predicted": 5, "service": {"n": 6, "AC@1": 1 / 3, "AC@3": 0.5}}
+
+    report = aggregate_paired_baseline(
+        selected, cold, cold_score, warm, warm_score, metadata={"model": "stub"},
+    )
+
+    assert report["conditions"]["cold"]["official_scores"]["service"]["AC@1"] == 0.5
+    assert report["conditions"]["warm"]["official_scores"]["service"]["AC@3"] == 0.5
+    assert report["conditions"]["cold"]["process"]["discovery_calls"] == 12
+    assert report["conditions"]["warm"]["delivery"]["missing_predictions"] == 1
+    assert report["paired_deltas"]["discovery_calls"]["warm_minus_cold"] == -6
+    assert report["paired_deltas"]["tool_calls"]["warm_minus_cold"] == -12
+    assert report["paired_deltas"]["scope_expansion_count"]["warm_minus_cold"] == 0
+    assert report["paired_deltas"]["elapsed_seconds"]["warm_minus_cold"] == -30
+    assert report["paired_deltas"]["peak_context_pressure"]["warm_minus_cold"] == pytest.approx(-0.05)
+    assert "composite_score" not in report
+
+
+def test_paired_baseline_rejects_unmatched_or_duplicate_case_records():
+    from faultlens.rcaeval_baseline import aggregate_paired_baseline
+
+    selected = [f"re2-ob-{index:032x}" for index in range(6)]
+    record = {"case_id": selected[0], "result": {}}
+    with pytest.raises(ValueError, match="complete six-case pairs"):
+        aggregate_paired_baseline(selected, [record], {}, [record], {}, metadata={})
+
+
 def test_baseline_refuses_duplicate_results_for_a_case():
     selected = [f"re2-ob-{index:032x}" for index in range(6)]
     duplicate = {"case_id": selected[0], "result": {"delivery_status": "failed"}}
