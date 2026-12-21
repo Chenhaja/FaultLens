@@ -1,15 +1,75 @@
 """复用产品测试环境运行浏览器，不替换 HTTP、业务或 Worker。"""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import psycopg
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from test_conversation_http import Harness  # noqa: E402
+from test_prometheus_http import PrometheusFixture  # noqa: E402
+
+
+def run_large_answer(app: Harness, env: dict[str, str], cli: Path, config: Path, expired_sequence: int | None = None) -> None:
+    """通过浏览器确认临时正文完整或显式失效后才释放正式成功事务。
+
+    Args:
+        app: 已启动的隔离产品环境，响应字节限额须允许大正文。
+        env: 浏览器进程环境。
+        cli: 现有 Playwright 入口。
+        config: 浏览器配置路径。
+        expired_sequence: 可选过期编号，以真实 PG 写入故障模拟 TTL 缺口。
+
+    Returns:
+        无返回值；断线重播与正式接续不得额外调用模型替身。
+
+    Raises:
+        subprocess.CalledProcessError: 浏览器未按约定展示临时或正式正文。
+        AssertionError: 模型调用数量不符合单次约束。
+    """
+    app.reply = {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": '\u0001"\\\n中🙂' * 7000}}]}
+    marker = app.tmp / f"release-large-answer-{expired_sequence}"
+    calls_before = len(app.calls)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], autocommit=True) as gate:
+        gate.execute("SELECT pg_advisory_lock(20201206)")
+        gate.execute("CREATE FUNCTION pause_large_answer() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.role='assistant' THEN PERFORM pg_advisory_xact_lock(20201206); END IF; RETURN NEW; END $$")
+        gate.execute("CREATE TRIGGER pause_large_answer BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION pause_large_answer()")
+        if expired_sequence is not None:
+            gate.execute("CREATE FUNCTION expire_fragment() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.sequence=TG_ARGV[0]::integer THEN NEW.expires_at=clock_timestamp()-interval '1 second'; END IF; RETURN NEW; END $$")
+            gate.execute(psycopg.sql.SQL("CREATE TRIGGER expire_fragment BEFORE INSERT ON temporary_fragments FOR EACH ROW EXECUTE FUNCTION expire_fragment({})").format(psycopg.sql.Literal(str(expired_sequence))))
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(subprocess.run, ["node", str(cli), "test", "--config", str(config),
+                    "--grep", "实时大正文" if expired_sequence is None else "实时过期片段"], cwd=ROOT / "frontend",
+                    env=dict(env, FAULTLENS_BROWSER_RELEASE_FILE=str(marker),
+                             FAULTLENS_BROWSER_EXPIRED_SEQUENCE=str(expired_sequence)), check=True)
+                try:
+                    deadline = time.monotonic() + 45
+                    while not pending.done() and not marker.exists() and time.monotonic() < deadline:
+                        threading.Event().wait(0.02)
+                    if marker.exists():
+                        assert gate.execute("SELECT count(*) FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE 'INSERT INTO messages%'").fetchone()[0] == 1
+                finally:
+                    gate.execute("SELECT pg_advisory_unlock(20201206)")
+                pending.result(timeout=45)
+        finally:
+            if expired_sequence is not None:
+                gate.execute("DROP TRIGGER expire_fragment ON temporary_fragments")
+                gate.execute("DROP FUNCTION expire_fragment()")
+            gate.execute("DROP TRIGGER pause_large_answer ON messages")
+            gate.execute("DROP FUNCTION pause_large_answer()")
+            gate.execute("SELECT pg_advisory_unlock_all()")
+    assert len(app.calls) == calls_before + 1, "大正文接续不得重复调用模型"
 
 
 def run() -> None:
@@ -22,13 +82,58 @@ def run() -> None:
     os.environ.setdefault("PGPASSFILE", str(Path.home() / ".pgpass"))
     with tempfile.TemporaryDirectory(prefix="faultlens-browser-") as directory:
         app = Harness(Path(directory))
+        prometheus = PrometheusFixture()
         try:
+            context_only = os.environ.get("FAULTLENS_BROWSER_CONTEXT_ONLY") == "1"
+            app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "262144"
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1800" if context_only else "8192"
+            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "2400" if context_only else "8320"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "100000" if context_only else "32768"
+            if not context_only:
+                app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
+                app.env["FAULTLENS_LOKI_URL"] = prometheus.url
+            if context_only:
+                app.env.pop("FAULTLENS_PROMETHEUS_URL", None)
+                app.env.pop("FAULTLENS_LOKI_URL", None)
+                def context_reply(request: dict[str, Any]) -> dict[str, Any]:
+                    if not request.get("tools"):
+                        content = "User statements: release 1.2 was corrected to release 1.3; not observed evidence."
+                    else:
+                        content = "Acknowledged. " + "ordinary background detail " * 40
+                    return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+                app.reply = context_reply
             app.start(worker=True)
             env = dict(os.environ, FAULTLENS_BROWSER_URL=app.origin,
                        FAULTLENS_AUTH_USER=app.env["FAULTLENS_AUTH_USER"],
                        FAULTLENS_AUTH_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"])
             cli = ROOT / "frontend/node_modules/@playwright/test/cli.js"
             config = ROOT / "frontend/playwright.config.ts"
+            if os.environ.get("FAULTLENS_BROWSER_HTTP_HEALTH_ONLY") == "1":
+                subprocess.run(["node", str(cli), "test", "--config", str(config),
+                                "--grep", "HTTP health approval binds"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                assert app.calls == [], "HTTP health authorization UI must not call the model"
+                return
+            if os.environ.get("FAULTLENS_BROWSER_UI_ONLY") == "1":
+                subprocess.run(["node", str(cli), "test", "--config", str(config),
+                                "--grep", "持久纳入回执|等待问题显示|取消调查显示取消进度"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                return
+            if context_only:
+                subprocess.run(["node", str(cli), "test", "--config", str(config),
+                                "--grep", "长普通会话压缩"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                assert len([call for call in app.calls if not call["body"].get("tools")]) > 0
+                assert any(
+                    message.get("role") == "user" and str(message.get("content", "")).startswith("Summarize historical context,")
+                    for call in app.calls for message in call["body"]["messages"]
+                ), "Long ordinary conversation must use the summary generation path"
+                assert not app.reply_overflow
+                return
+            if os.environ.get("FAULTLENS_BROWSER_EXPIRED_ONLY") == "1":
+                for sequence in (1, 2, 3):
+                    run_large_answer(app, env, cli, config, expired_sequence=sequence)
+                return
+            if os.environ.get("FAULTLENS_BROWSER_LARGE_ONLY") == "1":
+                run_large_answer(app, env, cli, config)
+                return
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "刷新后读取"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == 1, "刷新或页面交互导致重复模型请求"
@@ -38,14 +143,116 @@ def run() -> None:
                             "--grep", "缺失必要回答"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == 2, "失败被隐式重试或刷新重新调用了模型"
             subprocess.run(["node", str(cli), "test", "--config", str(config),
-                            "--grep", "保留草稿"], cwd=ROOT / "frontend", env=env, check=True)
+                            "--grep", "网络断开时保留草稿"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == 2, "断网后出现自动补发"
             app.reply = {"choices": [{"finish_reason": "stop", "message": {
                 "role": "assistant", "content": '<script>window.faultlensInjected = true</script>\n' + "历史长材料\n" * 70}}]}
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "窄矮视口"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == 3
+            app.reply = {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "模型审计回答"}}]}
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "实时双标签"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == 4, "实时订阅不得重复调用模型"
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "实时收到变化|实时游标失效|实时切换视图|实时解析|实时半帧|实时认证"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == 5, "读取失败或切换视图不得新增模型调用"
+            app.delay = 1.2
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "实时临时进展"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == 6, "临时展示不得启动新的模型尝试"
+            app.delay = 0
+            app.reply = {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "历史长材料\n" * 70}}]}
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "实时离底"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == 8, "阅读交互不得重复生成"
+            run_large_answer(app, env, cli, config)
+            for sequence in (1, 2, 3):
+                run_large_answer(app, env, cli, config, expired_sequence=sequence)
+            assert len(app.calls) == 12, "20号实时场景计数发生变化"
+            realtime_calls = len(app.calls)
+            app.reply = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "模型审计回答"}}]}
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "断网重发"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == 16, "结果不明主动重传重复执行了模型"
+            app.delay = 1
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "双标签服务端拒收"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == 17, "拒收后出现自动补发"
+            app.reply = {}
+            app.delay = 0.7
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "主动重试"], cwd=ROOT / "frontend", env=env, check=True)
+            assert 19 <= len(app.calls) <= 20, "重试或取消产生了额外模型调用"
+            before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "敏感正文不残留"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == before, "拒收或结果不明后出现自动补发"
+            issue21_calls = len(app.calls)
+            app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "browser-independent-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                    "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
+                    "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
+                    "risks": ["不构成根因确认"], "recovery_status": "未验证",
+                })},
+            }]}}]}]
+            investigation_calls_before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "用户可直接创建独立调查"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == investigation_calls_before + 1
+            app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+            app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+            app.replies = [
+                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "browser-prom-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+                }]}}]},
+                lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "browser-prom-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                        "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断", "evidence": [json.loads(body["messages"][-1]["content"])["evidence_ids"][0]],
+                        "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
+                    })},
+                }]}}]},
+            ]
+            prometheus_calls_before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "Prometheus证据报告"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == prometheus_calls_before + 2
+            assert len(prometheus.calls) == 1
+            app.replies = [
+                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "browser-create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "未提供现场观测"})},
+                }]}}]},
+                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "browser-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                        "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
+                        "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
+                        "risks": ["不构成根因确认"], "recovery_status": "未验证",
+                    })},
+                }]}}]},
+            ]
+            investigation_calls_before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "自然语言问题可交接调查"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == investigation_calls_before + 2
+            loki_calls_before = len(app.calls)
+            subprocess.run(["node", str(cli), "test", "--config", str(config),
+                            "--grep", "Loki connection capabilities"], cwd=ROOT / "frontend", env=env, check=True)
+            assert len(app.calls) == loki_calls_before, "Loki capability UI must not trigger model calls"
+            assert not app.reply_overflow
+            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 40,
+                              "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "issue24_scenarios": 1, "issue25_scenarios": 3, "shared_scenarios": 4,
+                              "model_stub_calls": len(app.calls), "shared_baseline_stub_calls": 3,
+                              "issue20_additional_stub_calls": realtime_calls - 3,
+                              "issue21_additional_stub_calls": issue21_calls - realtime_calls,
+                              "issue23_additional_stub_calls": len(app.calls) - issue21_calls,
+                              "paid_model_calls": 0}, ensure_ascii=False), flush=True)
         finally:
+            prometheus.close()
             app.close()
 
 

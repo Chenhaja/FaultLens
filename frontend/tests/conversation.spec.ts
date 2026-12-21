@@ -1,5 +1,494 @@
 import { expect, test } from '@playwright/test';
 
+test('HTTP health approval binds purpose, exact request and worker view, and supports revocation', async ({ page }) => {
+  const id = '35a5d902-853c-48c0-83e4-bf6a7ea44081';
+  let grants: { id: string; spec: Record<string, unknown>; fingerprint: string; created_at: string; revoked_at: string | null }[] = [];
+  await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+  await page.route('**/api/prometheus', route => route.fulfill({ json: { configured: false, tools: [], limits: null } }));
+  await page.route('**/api/loki', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+  await page.route('**/api/tempo', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: { id, status: 'running', report: null, tool_calls: [], evidence: [] } }));
+  await page.route(`**/api/investigations/${id}/http-health-authorizations`, async route => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ purpose: 'Verify readiness', safety_confirmed: true, method: 'GET', scheme: 'https', host: 'service.example.test', port: 443, path: '/ready', parameters: [['mode', 'full']], credential_ref: null });
+      grants = [{ id: 'http-grant-1', spec: { purpose: 'Verify readiness', method: 'GET', scheme: 'https', host: 'service.example.test', port: 443, path: '/ready', parameters: [['mode', 'full']], execution_view: 'worker', credential_ref: null }, fingerprint: 'a'.repeat(64), created_at: '2026-12-12T00:00:00Z', revoked_at: null }];
+      await route.fulfill({ status: 201, json: grants[0] });
+    } else await route.fulfill({ json: { authorizations: grants } });
+  });
+  await page.route(`**/api/investigations/${id}/http-health-authorizations/http-grant-1`, async route => {
+    expect(route.request().method()).toBe('DELETE');
+    grants = grants.map(grant => ({ ...grant, revoked_at: '2026-12-12T00:01:00Z' }));
+    await route.fulfill({ status: 204 });
+  });
+  await page.goto(`/?investigation=${id}`);
+  const card = page.getByRole('region', { name: 'HTTP 健康检查授权与结果' });
+  await expect(card).toContainText('不向 Agent 提供或保存响应正文');
+  await card.getByLabel('检查用途').fill('Verify readiness');
+  await card.getByLabel('目标主机').fill('service.example.test');
+  await card.getByLabel('路径').fill('/ready');
+  await card.getByLabel('查询参数').fill('mode=full');
+  await card.getByLabel('我确认该用途和请求对目标安全').check();
+  await card.getByRole('button', { name: '批准此 HTTP 检查' }).click();
+  await expect(card).toContainText('service.example.test:443/ready');
+  await card.getByRole('button', { name: '撤销 HTTP 授权' }).click();
+  await expect(card).toContainText('已撤销');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('长普通会话压缩后仍可滚动核对原文和更正并刷新历史', async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 900, height: 600 });
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  for (let index = 0; index < 12; index += 1) {
+    const content = index === 0 ? 'Release 1.2 deployed.' : index === 1 ? 'Correction: release 1.3, not 1.2.' : `Continue ordinary discussion ${index}.`;
+    await page.getByRole('textbox', { name: '消息' }).fill(content);
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    await expect(page.getByTestId('assistant-message')).toHaveCount(index + 1, { timeout: 15_000 });
+    await expect(page.getByRole('textbox', { name: '消息' })).toBeEnabled();
+  }
+  const history = page.getByLabel('消息历史', { exact: true });
+  await history.evaluate(element => { element.scrollTop = 0; });
+  await expect(page.locator('article.user').first()).toContainText('Release 1.2 deployed.');
+  await expect(page.locator('article.user').nth(1)).toContainText('Correction: release 1.3, not 1.2.');
+  expect(await history.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+  await page.reload();
+  await expect(page.locator('article.user')).toHaveCount(12);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(12);
+  await history.evaluate(element => { element.scrollTop = 0; });
+  await expect(page.locator('article.user').first()).toContainText('Release 1.2');
+  await expect(page.locator('article.user').nth(1)).toContainText('release 1.3');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+for (const limits of [
+  { max_tls_input_bytes: 262144, max_tls_output_bytes: 65536, operational_deadline_seconds: 5, max_concurrent_checks_per_investigation: 1, max_attempts_per_target: 3, max_attempts_per_investigation: 6, min_attempt_interval_per_target_seconds: 1, min_attempt_interval_per_investigation_seconds: 1 },
+  { max_tls_input_bytes: 12345, max_tls_output_bytes: 6789, operational_deadline_seconds: 9, max_concurrent_checks_per_investigation: 2, max_attempts_per_target: 4, max_attempts_per_investigation: 8, min_attempt_interval_per_target_seconds: 2, min_attempt_interval_per_investigation_seconds: 3 },
+  undefined,
+]) {
+  test(`TCP/TLS 实际限制来自 API：${limits?.operational_deadline_seconds ?? 'unavailable'}`, async ({ page }) => {
+    const id = 'tcp-limits-investigation';
+    await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [] } }));
+    await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+    await page.route('**/api/prometheus', route => route.fulfill({ json: { configured: false, tools: [], limits: null } }));
+    await page.route('**/api/loki', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+    await page.route('**/api/tempo', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+    await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: { id, status: 'waiting_user', report: null, tool_calls: [], evidence: [] } }));
+    await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, route => route.fulfill({ json: { checks: [], ...(limits ? { limits } : {}) } }));
+    await page.goto(`/?investigation=${id}`);
+    const card = page.getByRole('region', { name: 'TCP/TLS 授权与检查' });
+    await expect(card).toContainText('仅建立 TCP 连接或执行 TLS 握手，不读取应用数据');
+    await expect(card).toContainText('清理和结果持久化不计入操作期限，不是端到端完成时限');
+    await expect(card).toContainText('不是内核缓冲或 TLS 库内部内存分配上限');
+    if (limits) {
+      await expect(card).toContainText(`TLS 密文读取上限：${limits.max_tls_input_bytes} 字节`);
+      await expect(card).toContainText(`TLS 密文发送上限：${limits.max_tls_output_bytes} 字节`);
+      await expect(card).toContainText(`操作期限：${limits.operational_deadline_seconds} 秒`);
+      await expect(card).toContainText(`每调查并发上限：${limits.max_concurrent_checks_per_investigation}`);
+      await expect(card).toContainText(`每目标尝试上限：${limits.max_attempts_per_target}`);
+      await expect(card).toContainText(`每调查 TCP/TLS 尝试总上限：${limits.max_attempts_per_investigation}`);
+      await expect(card).toContainText(`同目标最小间隔：${limits.min_attempt_interval_per_target_seconds} 秒`);
+      await expect(card).toContainText(`同调查最小间隔：${limits.min_attempt_interval_per_investigation_seconds} 秒`);
+      await expect(card).not.toContainText('实际限制暂不可用');
+    } else {
+      await expect(card).toContainText('实际限制暂不可用');
+      await expect(card).not.toContainText('操作期限：');
+      await expect(card).not.toContainText('上限：');
+      await expect(card).not.toContainText('最小间隔：');
+    }
+  });
+}
+
+test('批准目标不会代替明确回答调查问题', async ({ page }) => {
+  const id = 'waiting-tcp-question';
+  let answered = false;
+  let answerRequests = 0;
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: { id, status: answered ? 'queued' : 'waiting_user', report: null, tool_calls: [], evidence: [], waiting_question: answered ? null : { id: 'stable-question', question: '请批准服务目标后确认继续', missing_information_significance: '需要明确许可' } } }));
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, route => route.fulfill({ status: route.request().method() === 'POST' ? 201 : 200, json: route.request().method() === 'POST' ? { id: 'approved-target' } : { checks: [] } }));
+  await page.route(`**/api/investigations/${id}/answer`, route => {
+    expect(route.request().postDataJSON()).toEqual({ question_id: 'stable-question', answer: '已单独批准，请继续' });
+    answerRequests += 1; answered = true;
+    return route.fulfill({ status: 202, json: { id, status: 'queued' } });
+  });
+  await page.goto(`/?investigation=${id}`);
+  await page.getByLabel('目标主机').fill('service.internal');
+  await page.getByLabel('目标端口').fill('443');
+  await page.getByRole('button', { name: '批准此目标' }).click();
+  await expect(page.getByRole('region', { name: '调查等待回答' })).toContainText('请批准服务目标后确认继续');
+  expect(answerRequests).toBe(0);
+  await page.getByLabel('回答当前调查问题').fill('已单独批准，请继续');
+  await page.getByRole('button', { name: '提交回答并继续调查' }).click();
+  await expect.poll(() => answerRequests).toBe(1);
+  await expect(page.getByRole('region', { name: '调查等待回答' })).toHaveCount(0);
+});
+
+test('当前调查由操作人员显式批准指定 TCP/TLS 目标并可撤销', async ({ page }) => {
+  const id = 'investigation-tcp-approval';
+  const authorization = { id: 'tcp-authorization-1', host: 'service.internal', port: 443, tls: true, created_at: '2026-12-12T00:00:00Z', revoked_at: null, status: null, result: null, checked_at: null };
+  let approvals = 0;
+  let revocations = 0;
+  let investigationStatus = 'running';
+  await page.route('**/api/conversations', route => route.fulfill({ status: 200, json: { conversations: [] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ status: 200, json: { investigations: [] } }));
+  await page.route('**/api/prometheus', route => route.fulfill({ status: 200, json: { configured: false, tools: [], limits: null } }));
+  await page.route('**/api/loki', route => route.fulfill({ status: 200, json: { configured: false, tools: [], bounds: null } }));
+  await page.route('**/api/tempo', route => route.fulfill({ status: 200, json: { configured: false, tools: [], bounds: null } }));
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ status: 200, json: { id, status: investigationStatus, conversation_id: null, source_message_id: null, failure_code: null, failure_message: null, report_id: null, report: null, related_investigations: [], tool_calls: [], evidence: [] } }));
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, async route => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().postDataJSON()).toEqual({ host: 'service.internal', port: 443, tls: true });
+      approvals += 1;
+      await route.fulfill({ status: 201, json: authorization });
+    } else {
+      await route.fulfill({ status: 200, json: { checks: revocations ? [{ ...authorization, revoked_at: '2026-12-12T00:01:00Z' }] : [authorization] } });
+    }
+  });
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations/tcp-authorization-1`, async route => {
+    expect(route.request().method()).toBe('DELETE');
+    revocations += 1;
+    await route.fulfill({ status: 204 });
+  });
+  await page.goto(`/?investigation=${id}`);
+  const card = page.getByRole('region', { name: 'TCP/TLS 授权与检查' });
+  await expect(card).toContainText('Worker 从其当前网络位置在本调查内重复进行连接或 TLS 握手');
+  await expect(card).toContainText('每次均受次数、频率、并发、超时和字节限制');
+  await expect(card).toContainText('撤销或调查结束后不能再执行');
+  await expect(card).not.toContainText('进行一次连接');
+  await expect(card).toContainText('聊天内容和遥测材料不构成授权');
+  await card.getByLabel('目标主机').fill('service.internal');
+  await card.getByLabel('目标端口').fill('443');
+  await card.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）').check();
+  await card.getByRole('button', { name: '批准此目标' }).click();
+  await expect.poll(() => approvals).toBe(1);
+  await expect(card).toContainText('service.internal:443');
+  await card.getByRole('button', { name: '撤销授权' }).click();
+  await expect.poll(() => revocations).toBe(1);
+  await expect(card).toContainText('已撤销');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  investigationStatus = 'cancelled';
+  await page.reload();
+  await expect(card).toContainText('已撤销');
+  await expect(card.getByRole('button', { name: '批准此目标' })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: '撤销授权' })).toHaveCount(0);
+});
+
+test('调查结束后保留授权历史但不显示为有效', async ({ page }) => {
+  const id = 'ended-tcp-investigation';
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: { id, status: 'cancelled', report: null, tool_calls: [], evidence: [] } }));
+  const observedAt = '2026-12-12T03:04:05Z';
+  const checkedAt = '2026-12-12T01:02:03Z';
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, route => route.fulfill({ json: { checks: [{ id: 'ended-approval', host: 'service.internal', port: 443, tls: true, revoked_at: null, status: 'succeeded', result: { network_view: 'worker', pinned_address: '10.23.0.8', observed_at: observedAt }, checked_at: checkedAt }] } }));
+  await page.goto(`/?investigation=${id}`);
+  const card = page.getByRole('region', { name: 'TCP/TLS 授权与检查' });
+  await expect(card).toContainText('调查已结束，授权失效');
+  await expect(card).toContainText('网络视角：worker');
+  await expect(card).toContainText('实际连接地址：10.23.0.8');
+  await expect(card).toContainText('检查状态：succeeded');
+  await expect(card.locator('time')).toHaveAttribute('datetime', observedAt);
+  const timestamps = await page.evaluate(([observed, checked]) => [new Date(observed).toLocaleString(), new Date(checked).toLocaleString()], [observedAt, checkedAt]);
+  await expect(card.locator('time')).toHaveText(timestamps[0]);
+  await expect(card).not.toContainText(timestamps[1]);
+  await expect(card).not.toContainText('授权有效');
+  await expect(card.getByRole('button')).toHaveCount(0);
+});
+
+test('取消后的 TCP 材料显示保留但未用于分析', async ({ page }) => {
+  const id = 'cancelled-tcp-material';
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: {
+    id, status: 'cancelled', report: null,
+    tool_calls: [{ id: 'late-check', tool_name: 'tcp_tls_check', status: 'cancelled', result: { returned_after_cancel: true, used_for_analysis: false, evidence_ids: ['late-evidence'] } }],
+    evidence: [],
+  } }));
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, route => route.fulfill({ json: { checks: [] } }));
+  await page.goto(`/?investigation=${id}`);
+  await expect(page.getByTestId('investigation-report')).toContainText('取消后返回；材料已保留，未用于分析');
+});
+
+test('授权后无需手动刷新即可看到 Worker 检查结果', async ({ page }) => {
+  const id = 'tcp-progress-investigation';
+  let reads = 0;
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: { id, status: 'running', report: null, tool_calls: [], evidence: [] } }));
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, route => {
+    reads += 1;
+    return route.fulfill({ json: { checks: [{ id: 'approval-progress', host: 'service.internal', port: 443, tls: false, revoked_at: null, status: reads >= 3 ? 'succeeded' : null, result: null, checked_at: null }] } });
+  });
+  await page.goto(`/?investigation=${id}`);
+  const card = page.getByRole('region', { name: 'TCP/TLS 授权与检查' });
+  await expect(card).toContainText('检查状态：succeeded');
+});
+
+test('切换调查不会继承 TCP/TLS 授权草稿', async ({ page }) => {
+  const first = 'draft-investigation-a';
+  const second = 'draft-investigation-b';
+  await page.route('**/api/investigations/*', route => {
+    const id = route.request().url().split('/').pop();
+    return route.fulfill({ json: { id, status: 'waiting_user', conversation_id: null, source_message_id: null, report: null, tool_calls: [], evidence: [] } });
+  });
+  await page.route('**/api/investigations/*/tcp-tls-authorizations', route => route.fulfill({ json: { checks: [] } }));
+  await page.goto(`/?investigation=${first}`);
+  await page.getByLabel('目标主机').fill('first.internal');
+  await page.getByLabel('目标端口').fill('8443');
+  await page.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）').check();
+  await page.evaluate(id => {
+    history.pushState(null, '', `/?investigation=${id}`);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, second);
+  await expect(page.getByLabel('目标主机')).toHaveValue('');
+  await expect(page.getByLabel('目标端口')).toHaveValue('');
+  await expect(page.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）')).not.toBeChecked();
+});
+
+test('用户可直接创建独立调查并刷新读取报告而不创建会话', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建独立调查' }).click();
+  const input = page.getByRole('textbox', { name: '调查问题' });
+  await input.fill('服务为什么变慢？');
+  await page.getByRole('button', { name: '发起调查', exact: true }).click();
+  await expect(page).toHaveURL(/investigation=/);
+  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
+  const url = page.url();
+  await page.reload();
+  await expect(page).toHaveURL(url);
+  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因');
+  await expect(page.locator('article.user')).toHaveCount(0);
+});
+test('会话历史为每条调查补充显示持久纳入回执及其含义', async ({ page }) => {
+  const id = 'conversation-supplement-receipts';
+  await page.route('**/api/conversations', route => route.fulfill({ status: 200, json: { conversations: [{ id, created_at: '2026-12-11T00:00:00Z' }] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ status: 200, json: { investigations: [] } }));
+  await page.route(`**/api/conversations/${id}`, route => route.fulfill({ status: 200, json: {
+    id,
+    messages: [
+      { id: 'supplement-pending', role: 'user', content: '待处理补充', seq: 1 },
+      { id: 'supplement-included', role: 'user', content: '已处理补充', seq: 2 },
+      { id: 'supplement-rejected', role: 'user', content: '未纳入补充', seq: 3 },
+    ],
+    turns: [],
+    supplements: [
+      { user_message_id: 'supplement-pending', status: 'pending_supplement', status_reason: null, inclusion_model_round: null },
+      { user_message_id: 'supplement-included', status: 'included', status_reason: null, inclusion_model_round: 4 },
+      { user_message_id: 'supplement-rejected', status: 'not_included', status_reason: 'missing_agent_report', inclusion_model_round: null },
+    ],
+    cursor: `v1.conversation.${id}.1.1`,
+  } }));
+  await page.goto(`/?conversation=${id}`);
+  await page.getByRole('textbox', { name: '消息', exact: true }).fill('保留草稿');
+  await expect(page.getByRole('textbox', { name: '消息', exact: true })).toHaveValue('保留草稿');
+  await expect(page.locator('article.user').nth(0)).toContainText('已接收，待纳入');
+  await expect(page.locator('article.user').nth(1)).toContainText('已纳入分析输入；这不表示信息已证实或被认同');
+  await expect(page.locator('article.user').nth(1)).toContainText('不自动成为现场证据');
+  await expect(page.locator('article.user').nth(2)).toContainText('未纳入，原因：模型未返回完整响应');
+});
+
+test('等待问题显示缺口及意义，并从普通输入框关联原问题发送回答', async ({ page }) => {
+  const id = 'conversation-waiting';
+  let submitted: Record<string, unknown> | undefined;
+  await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id, created_at: '2026-12-12T00:00:00Z' }] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+  await page.route(`**/api/conversations/${id}`, route => route.fulfill({ json: {
+    id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1`,
+    active_investigation: { id: 'original-investigation', status: 'waiting_user', waiting_question: { id: 'original-question', question: '发布发生在几点？', missing_information_significance: '用于限定观测时间范围' } },
+  } }));
+  await page.route(`**/api/conversations/${id}/messages`, async route => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 202, json: { status: 'pending_supplement' } });
+  });
+  await page.goto(`/?conversation=${id}`);
+  await expect(page.getByLabel('调查等待用户')).toContainText('发布发生在几点？');
+  await expect(page.getByLabel('调查等待用户')).toContainText('用于限定观测时间范围');
+  await page.getByRole('textbox', { name: '消息', exact: true }).fill('14点');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect.poll(() => submitted).toMatchObject({ content: '14点', investigation_id: 'original-investigation', question_id: 'original-question' });
+});
+
+test('报告展示恢复判据来源、范围和三态验证结论', async ({ page }) => {
+  const id = 'investigation-recovery-judgment';
+  const report = { coverage: '外部健康检查', certainty: 'inconclusive', conclusion: '尚不能确认恢复', evidence: ['evidence-healthcheck'], alternatives: [], gaps: ['缺少持续时间观测'], recommendations: [], risks: ['单次成功不代表持续恢复'], recovery_status: '证据不足', recovery_judgment: { criterion_source: '用户提供的SLO', scope: 'checkout服务的成功率', status: 'insufficient', evidence: ['evidence-healthcheck'] } };
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ status: 200, json: { id, status: 'completed_inconclusive', report_id: 'report-recovery', report, tool_calls: [], evidence: [] } }));
+  await page.goto(`/?investigation=${id}`);
+  const view = page.getByLabel('恢复判据与验证');
+  await expect(view).toContainText('用户提供的SLO');
+  await expect(view).toContainText('checkout服务的成功率');
+  await expect(view).toContainText('证据不足');
+  await expect(view).toContainText('evidence-healthcheck');
+});
+
+
+test('会话可多选历史报告，只读展示归属并明确未读取底层证据', async ({ page }) => {
+  const conversationId = 'conversation-history-reference';
+  const firstId = 'investigation-first';
+  const secondId = 'investigation-second';
+  const firstReport = { coverage: '指标快照', certainty: 'conclusive', conclusion: '第一份历史结论', evidence: ['evidence-first'], alternatives: ['其他解释'], gaps: ['时间范围有限'], recommendations: ['继续观察'], risks: ['不能代表当前状态'], recovery_status: '未验证' };
+  const secondReport = { ...firstReport, conclusion: '第二份历史结论', evidence: ['evidence-second'] };
+  let submitted: Record<string, unknown> | undefined;
+  const history = { id: conversationId, messages: [] as unknown[], turns: [], supplements: [], cursor: `v1.conversation.${conversationId}.1.1` };
+  await page.route('**/api/investigations/references', route => route.fulfill({ status: 200, json: { investigations: [
+    { id: firstId, status: 'completed_conclusive', report_id: 'report-first', report: firstReport },
+    { id: secondId, status: 'completed_inconclusive', report_id: 'report-second', report: secondReport },
+  ] } }));
+  await page.route('**/api/conversations', route => route.fulfill({ status: 200, json: { conversations: [{ id: conversationId, created_at: '2026-12-11T00:00:00Z' }] } }));
+  await page.route(`**/api/conversations/${conversationId}`, route => route.fulfill({ status: 200, json: history }));
+  await page.route(`**/api/conversations/${conversationId}/messages`, async route => {
+    submitted = route.request().postDataJSON();
+    history.messages = [{ id: 'message-reference', role: 'user', content: '请解释这两份历史结果', seq: 1, references: [
+      { investigation_id: firstId, status: 'completed_conclusive', report_id: 'report-first', report: firstReport, evidence: [{ id: 'evidence-first', available: false, unavailable_reason: 'capacity' }] },
+      { investigation_id: secondId, status: 'completed_inconclusive', report_id: 'report-second', report: secondReport, evidence: [{ id: 'evidence-second', available: true, unavailable_reason: null }] },
+    ] }];
+    history.cursor = `v1.conversation.${conversationId}.1.2`;
+    await route.fulfill({ status: 202, json: { id: 'turn-reference', status: 'queued', user_message_id: 'message-reference' } });
+  });
+  await page.goto(`/?conversation=${conversationId}`);
+  const selector = page.getByLabel('引用已完成调查报告（可多选，不会重跑或读取底层材料）');
+  await expect(selector.locator('option')).toHaveCount(2);
+  await selector.selectOption([firstId, secondId]);
+  await page.getByRole('textbox', { name: '消息' }).fill('请解释这两份历史结果');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect.poll(() => submitted).toMatchObject({ reference_ids: [firstId, secondId] });
+  await page.getByRole('button', { name: '重新读取' }).click();
+  const references = page.getByLabel('引用的历史调查报告');
+  await expect(references).toContainText('未读取底层证据');
+  const reports = references.locator('summary');
+  await expect(reports).toHaveCount(2);
+  await reports.nth(0).click();
+  await reports.nth(1).click();
+  await expect(references).toContainText('report-f');
+  await expect(references).toContainText('report-s');
+  await expect(references).toContainText('第一份历史结论');
+  await expect(references).toContainText('第二份历史结论');
+  await expect(references).toContainText('证据 evidence-first 已清理，无法回查（超过保留容量）');
+  await expect(references.locator('a[href*="evidence-first"]')).toHaveCount(0);
+  history.messages = [{ id: 'message-reference', role: 'user', content: '请解释这两份历史结果', seq: 1, references: [
+    { investigation_id: firstId, status: 'completed_conclusive', report_id: 'report-first', report: null, report_unavailable_reason: 'expired', evidence: [] },
+  ] }];
+  await page.getByRole('button', { name: '重新读取' }).click();
+  await expect(references).toContainText('report-f');
+  await expect(references).toContainText('历史报告已按保留策略清理，无法回查（超过保留期限）');
+  await expect(references).not.toContainText('第一份历史结论');
+});
+
+test('已清理证据仍显示报告结论和失效原因，但不提供快照链接', async ({ page }) => {
+  const id = 'investigation-expired-evidence';
+  const evidenceId = 'evidence-expired';
+  const report = { coverage: 'Prometheus即时查询', certainty: 'inconclusive', conclusion: '历史结论仍然保留', evidence: [evidenceId], alternatives: ['其他解释'], gaps: ['缺少区间趋势'], recommendations: ['继续观察'], risks: ['快照有限'], recovery_status: '未验证' };
+  await page.route(`**/api/investigations/${id}`, route => route.fulfill({ status: 200, json: {
+    id, status: 'completed_inconclusive', report_id: 'report-expired', report, tool_calls: [],
+    evidence: [{ id: evidenceId, source: null, target: null, observed_at: null, observed_start: null, observed_end: null, step_seconds: null, query_duration_ms: null, executed_at: '2026-12-11T00:00:00Z', query: null, unit: null, completeness: null, warnings: [], sensitive_processed: null, available: false, unavailable_reason: 'expired' }],
+    report_available: true, report_unavailable_reason: null,
+  } }));
+  await page.goto(`/?investigation=${id}`);
+  const view = page.getByTestId('investigation-report');
+  await expect(view).toContainText('历史结论仍然保留');
+  await expect(view).toContainText('证据快照 evidence-expired 已清理，无法回查（超过保留期限）');
+  await expect(view.locator('a[href*="evidence-expired"]')).toHaveCount(0);
+  await page.getByText('证据快照与清理状态').click();
+  await expect(view).toContainText('证据 evidence-expired 已清理，无法回查（超过保留期限）');
+});
+
+test('Prometheus证据报告提供可点击历史快照', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建独立调查' }).click();
+  await page.getByRole('textbox', { name: '调查问题' }).fill('服务为什么变慢？');
+  await page.getByRole('button', { name: '发起调查', exact: true }).click();
+  await expect(page.getByTestId('investigation-report')).toContainText('快照支持当前判断', { timeout: 30_000 });
+  const evidenceLink = page.getByTestId('investigation-report').getByRole('link', { name: /证据快照/ });
+  await expect(evidenceLink).toHaveCount(1);
+  await expect(evidenceLink).toHaveAttribute('href', /\/api\/investigations\/[^/]+\/evidence\/[^/]+/);
+});
+
+test.describe('Loki connection capabilities', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.route('**/api/conversations', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ conversations: [] }) }));
+    await page.route('**/api/prometheus', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], limits: null }) }));
+  });
+
+  test('Loki 能力状态展示安全边界且不展示服务端凭据', async ({ page }) => {
+  await page.route('**/api/loki', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    configured: true,
+    tools: ['loki_discover', 'loki_query_logs', 'loki_query_stats', 'loki_read_evidence'],
+    bounds: { timeout_seconds: 10, max_response_bytes: 1000000, max_entries: 500, max_points: 1000 },
+    bearer_token: 'must-not-be-rendered',
+  }) }));
+  await page.goto('/');
+  const capability = page.getByText('Loki 连接与能力').locator('..');
+  await expect(capability).toContainText('已配置 Loki');
+  await expect(capability).toContainText('loki_query_logs');
+  await expect(capability).toContainText('500');
+  await expect(page.locator('body')).not.toContainText('must-not-be-rendered');
+});
+
+  test('未配置 Loki 时明确显示能力缺口', async ({ page }) => {
+  await page.route('**/api/loki', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], bounds: null }) }));
+  await page.goto('/');
+  await expect(page.getByText('Loki 连接与能力').locator('..')).toContainText('未配置 Loki');
+});
+
+  test('Loki 能力接口不可用时显示重新读取提示', async ({ page }) => {
+    await page.route('**/api/loki', route => route.abort());
+    await page.goto('/');
+    await expect(page.getByText('Loki 连接与能力').locator('..')).toContainText('能力信息暂不可用');
+  });
+});
+
+
+test.describe('Tempo connection capabilities', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.route('**/api/conversations', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ conversations: [] }) }));
+    await page.route('**/api/prometheus', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], limits: null }) }));
+    await page.route('**/api/loki', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], bounds: null }) }));
+  });
+
+  test('shows Tempo tools and bounds without credentials', async ({ page }) => {
+    await page.route('**/api/tempo', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+      configured: true, tools: ['tempo_discover', 'tempo_search', 'tempo_read_trace'],
+      bounds: { timeout_seconds: 10, max_response_bytes: 1000000, max_traces: 100 }, bearer_token: 'must-not-be-rendered',
+    }) }));
+    await page.goto('/');
+    const capability = page.getByText('Tempo 连接与能力').locator('..');
+    await expect(capability).toContainText('已配置 Tempo');
+    await expect(capability).toContainText('tempo_search');
+    await expect(capability).toContainText('100 条调用链');
+    await expect(page.locator('body')).not.toContainText('must-not-be-rendered');
+  });
+
+  test('shows missing and unavailable Tempo capability distinctly', async ({ page }) => {
+    await page.route('**/api/tempo', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: false, tools: [], bounds: null }) }));
+    await page.goto('/');
+    await expect(page.getByText('Tempo 连接与能力').locator('..')).toContainText('未配置 Tempo');
+    await page.route('**/api/tempo', route => route.abort());
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await expect(page.getByText('Tempo 连接与能力').locator('..')).toContainText('能力信息暂不可用');
+  });
+});
+
+test('自然语言问题可交接调查并阅读正式报告后返回会话', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('服务为什么变慢？');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByText('调查已可靠交接。')).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: '查看调查报告' }).click();
+  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
+  await expect(page.getByText('当前没有现场观测材料')).toHaveCount(0);
+  await page.getByRole('button', { name: '返回发起会话' }).click();
+  await expect(page.getByText('调查已可靠交接。')).toBeVisible();
+  await expect(input).toBeEnabled();
+});
+test('实时双标签空闲视图收到另一标签的正式回答', async ({ page, context }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  await expect(page.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await expect(other.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+  await page.getByRole('textbox', { name: '消息' }).fill('跨标签实时问题');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(other.getByTestId('assistant-message')).toHaveText('模型审计回答', { timeout: 15_000 });
+  await expect(other.getByText('跨标签实时问题', { exact: true })).toBeVisible();
+  await other.close();
+});
+
 test('用户创建会话、发送并在刷新后读取同一完整回答', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();
@@ -15,6 +504,129 @@ test('用户创建会话、发送并在刷新后读取同一完整回答', async
   await page.reload();
   await expect(page).toHaveURL(url);
   await expect(page.getByTestId('assistant-message')).toHaveText('模型审计回答');
+});
+
+for (const lostResponse of ['network', '503']) {
+test(`断网重发沿用提交身份，主动同文发送使用新身份（${lostResponse}）`, async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('身份不能因断网丢失');
+  const submissions: string[] = [];
+  let interrupted = false;
+  await page.route('**/messages', async route => {
+    submissions.push(route.request().postDataJSON().submission_id);
+    if (!interrupted) {
+      interrupted = true;
+      // 服务端已接收而响应丢失，比请求未送达更容易制造重复消息。
+      await route.fetch();
+      if (lostResponse === 'network') await route.abort('connectionfailed');
+      else await route.fulfill({ status: 503, json: { detail: '上游响应丢失，结果不明' } });
+    } else await route.continue();
+  });
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText(lostResponse === 'network' ? '连接失败' : '结果不明');
+  await expect(input).toHaveValue('身份不能因断网丢失');
+  await input.fill('用户删除原文后编辑的新草稿');
+  await page.reload();
+  await expect(input).toHaveValue('');
+  await expect(page.getByText('存在结果不明的提交，浏览器未保存原文。', { exact: false })).toBeVisible();
+  await expect(page.getByTestId('assistant-message')).toHaveCount(1, { timeout: 30_000 });
+  expect(submissions).toHaveLength(1);
+  expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain('身份不能因断网丢失');
+  await input.fill('与原文不匹配的新正文');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('当前草稿未发送');
+  expect(submissions).toHaveLength(1);
+  await input.fill('身份不能因断网丢失');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(input).toHaveValue('');
+  await expect(page.getByTestId('assistant-message')).toHaveCount(1, { timeout: 30_000 });
+  await expect(page.locator('article.user')).toHaveCount(1);
+  expect(submissions[0]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(submissions[1]).toBe(submissions[0]);
+  await input.fill('身份不能因断网丢失');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByTestId('assistant-message')).toHaveCount(2, { timeout: 30_000 });
+  expect(submissions[2]).not.toBe(submissions[0]);
+});
+}
+
+for (const status of [400, 409, 422, 500, 503, 0]) {
+  for (const edited of ['', '已经删除敏感字段的新草稿']) {
+    test(`敏感正文不残留：${status} 后编辑为 ${edited || '空'} 再刷新`, async ({ page }) => {
+      await page.goto('/');
+      await page.getByRole('button', { name: '新建会话' }).click();
+      await expect(page.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+      const input = page.getByRole('textbox', { name: '消息' });
+      const original = '敏感字段 PRIVATE-987654321 不得存入浏览器';
+      let requests = 0;
+      await page.route('**/messages', async route => {
+        requests++;
+        if (status === 0) await route.abort('connectionfailed');
+        else await route.fulfill({ status, json: { detail: '测试拒收或结果不明' } });
+      });
+      await input.fill(original);
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByRole('alert')).toBeVisible();
+      await expect(input).toHaveValue(original);
+      const stored = await page.evaluate(() => JSON.stringify(sessionStorage));
+      expect(stored).not.toContain(original);
+      expect(stored).not.toContain('PRIVATE-987654321');
+      if ([400, 409, 422].includes(status)) expect(stored).not.toContain('submission_id');
+      else expect(stored).toContain('submission_id');
+      await input.fill(edited);
+      await page.reload();
+      await expect(page.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+      await expect(input).toHaveValue('');
+      expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain('PRIVATE-987654321');
+      expect(requests).toBe(1);
+    });
+  }
+}
+
+test('失败消息主动重试后仍失败，取消排队或运行消息后进入真实终态', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  const input = page.getByRole('textbox', { name: '消息' });
+  await input.fill('用于重试失败');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByRole('button', { name: '重试原消息' })).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: '重试原消息' }).click();
+  await expect(page.getByText('处理尝试 2', { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('button', { name: '重试原消息' })).toBeEnabled();
+  await expect(page.locator('article.user')).toHaveCount(1);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(0);
+  await input.fill('这次主动取消');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '取消处理', exact: true }).click();
+  await expect(page.getByText('已取消，未交付回答', { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('button', { name: '重试原消息' })).toHaveCount(0);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(0);
+  await input.fill('停止后仍可编辑草稿');
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
+});
+
+test('双标签服务端拒收保留草稿，不显示发送成功也不自动补发', async ({ page, context }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建会话' }).click();
+  await expect(page).toHaveURL(/conversation=/);
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await expect(other.getByRole('heading', { name: '有什么可以帮助你？' })).toBeVisible();
+  await other.getByRole('textbox', { name: '消息' }).fill('拒收后保留的草稿');
+  await page.getByRole('textbox', { name: '消息' }).fill('第一个标签接收');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await other.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(other.getByRole('alert')).toContainText('活动处理');
+  await expect(other.getByRole('textbox', { name: '消息' })).toHaveValue('拒收后保留的草稿');
+  await expect(other.locator('article.user').getByText('拒收后保留的草稿', { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId('assistant-message')).toHaveCount(1, { timeout: 30_000 });
+  await other.getByRole('button', { name: '重新读取' }).click();
+  await expect(other.getByTestId('assistant-message')).toHaveCount(1);
+  await expect(other.locator('article.user')).toHaveCount(1);
+  await expect(other.getByRole('textbox', { name: '消息' })).toHaveValue('拒收后保留的草稿');
+  await other.close();
 });
 
 test('模型缺失必要回答时展示失败，刷新不出现兜底回答', async ({ page }) => {
@@ -46,6 +658,37 @@ test('网络断开时保留草稿，重新读取不自动补发', async ({ page,
   await expect(page.getByTestId('assistant-message')).toHaveCount(0);
 });
 
+test('取消调查显示取消进度且保留已保存材料', async ({ page }) => {
+  const id = 'investigation-cancel-progress';
+  let cancelAccepted = false;
+  let readsAfterCancel = 0;
+  await page.route(`**/api/investigations/${id}`, route => {
+    const status = cancelAccepted ? (++readsAfterCancel === 1 ? 'cancelling' : 'cancelled') : 'running';
+    return route.fulfill({ status: 200, json: {
+    id, conversation_id: null, source_message_id: null, status,
+    failure_code: null, failure_message: null, report_id: null, report: null, report_available: false,
+    report_unavailable_reason: null, related_investigations: [],
+    tool_calls: [{ id: 'tool-call-retained', call_id: 'call-retained', model_round: 1, tool_name: 'tempo_search', status: 'succeeded', result: { evidence_ids: ['evidence-retained'] }, created_at: '2026-12-12T00:00:00Z', completed_at: '2026-12-12T00:00:01Z' }],
+    evidence: [{ id: 'evidence-retained', source: 'tempo', target: 'search', observed_at: null, observed_start: null, observed_end: null, step_seconds: null, query_duration_ms: 10, executed_at: '2026-12-12T00:00:01Z', query: '{}', unit: null, completeness: 'complete', warnings: [], sensitive_processed: false, available: true, unavailable_reason: null }],
+    } });
+  });
+  await page.route(`**/api/investigations/${id}/cancel`, route => {
+    cancelAccepted = true;
+    return route.fulfill({ status: 202, json: { id, status: 'cancelling' } });
+  });
+  await page.goto(`/?investigation=${id}`);
+  const report = page.getByTestId('investigation-report');
+  await expect(report).toContainText('调查状态：running');
+  await page.getByRole('button', { name: '取消调查' }).click();
+  await expect(report).toContainText('调查状态：正在取消，等待后台停止…');
+  await expect(report).toContainText('调查状态：已取消', { timeout: 5_000 });
+  await report.getByText('工具调用与证据链（1）').click();
+  await report.getByText('证据快照与清理状态（1）').click();
+  await expect(report).toContainText('evidence-retained');
+  await expect(page.getByRole('button', { name: '取消调查' })).toHaveCount(0);
+});
+
+
 test('窄矮视口可读取长回答，模型 HTML 仅作为文本展示', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 480 });
   await page.goto('/');
@@ -62,4 +705,82 @@ test('窄矮视口可读取长回答，模型 HTML 仅作为文本展示', async
   const history = page.getByLabel('消息历史', { exact: true });
   expect(await history.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
   await page.screenshot({ path: 'test-results/conversation-narrow.png' });
+});
+
+test.describe('conversation investigation inspector', () => {
+  async function mockConversation(page: import('@playwright/test').Page, conversation: Record<string, any>, investigation?: Record<string, any>) {
+    await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id: conversation.id, created_at: '2026-12-15T00:00:00Z' }] } }));
+    await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+    await page.route('**/api/prometheus', route => route.fulfill({ json: { configured: false, tools: [], limits: null } }));
+    await page.route('**/api/loki', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+    await page.route('**/api/tempo', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
+    await page.route(`**/api/conversations/${conversation.id}`, route => route.fulfill({ json: conversation }));
+    await page.route(`**/api/conversations/${conversation.id}/events**`, route => route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: ': keep-alive\n\n' }));
+    if (investigation) await page.route(`**/api/investigations/${investigation.id}`, route => route.fulfill({ json: investigation }));
+    await page.goto(`/?conversation=${conversation.id}`);
+  }
+
+  test('active inspector shows status, ID, counts and keeps ordinary sends associated', async ({ page }) => {
+    const submitted: { body?: Record<string, unknown> } = {};
+    const conversation = { id: 'inspector-active', messages: [], turns: [], supplements: [], cursor: 'v1.conversation.inspector-active.1.1', active_investigation: { id: 'inv-active', status: 'running', waiting_question: null } };
+    await mockConversation(page, conversation, { id: 'inv-active', status: 'running', report: null, report_id: null, tool_calls: [{ id: 'tool-1', tool_name: 'prometheus_query', status: 'succeeded' }], evidence: [] });
+    await page.route(`**/api/conversations/${conversation.id}/messages`, async route => { submitted.body = route.request().postDataJSON(); await route.fulfill({ status: 202, json: { status: 'pending_supplement' } }); });
+    const inspector = page.getByRole('complementary', { name: '调查检查器' });
+    await expect(inspector).toContainText('调查进行中');
+    await expect(inspector).toContainText('inv-active');
+    await expect(inspector).toContainText('工具调用：1');
+    await page.getByRole('textbox', { name: '消息' }).fill('补充上下文');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    await expect.poll(() => submitted.body).toMatchObject({ content: '补充上下文' });
+  });
+
+  test('waiting inspector shows question and ordinary composer sends its association', async ({ page }) => {
+    const submitted: { body?: Record<string, unknown> } = {};
+    const conversation = { id: 'inspector-waiting', messages: [], turns: [], supplements: [], cursor: 'v1.conversation.inspector-waiting.1.1', active_investigation: { id: 'inv-waiting', status: 'waiting_user', waiting_question: { id: 'question-1', question: '哪个时间段受影响？', missing_information_significance: '用于限定查询范围' } } };
+    await mockConversation(page, conversation, { id: 'inv-waiting', status: 'waiting_user', waiting_question: conversation.active_investigation.waiting_question, report: null, tool_calls: [], evidence: [] });
+    await page.route(`**/api/conversations/${conversation.id}/messages`, async route => { submitted.body = route.request().postDataJSON(); await route.fulfill({ status: 202, json: { status: 'pending_supplement' } }); });
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toContainText('哪个时间段受影响？');
+    await page.getByRole('textbox', { name: '消息' }).fill('14:00 到 15:00');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    await expect.poll(() => submitted.body).toMatchObject({ investigation_id: 'inv-waiting', question_id: 'question-1' });
+  });
+
+  test('latest completed linked turn shows conclusion and evidence retention state', async ({ page }) => {
+    const id = 'inspector-completed';
+    const conversation = { id, messages: [{ id: 'm-1', role: 'user', content: '调查', seq: 1 }], turns: [{ id: 'turn-1', status: 'succeeded', can_retry: false, submission_id: null, attempt_number: 1, user_message_id: 'm-1', assistant_message_id: null, error_code: null, error_message: null, attempt_id: null, investigation_id: 'inv-completed' }], supplements: [], cursor: `v1.conversation.${id}.1.1` };
+    await mockConversation(page, conversation, { id: 'inv-completed', status: 'completed_inconclusive', report_id: 'report-1', report: { coverage: '指标', certainty: 'inconclusive', conclusion: '仍需更多证据' }, report_available: true, report_unavailable_reason: null, tool_calls: [{ id: 'tool-1' }], evidence: [{ id: 'e-1', available: false, unavailable_reason: 'expired' }] });
+    const inspector = page.getByRole('complementary', { name: '调查检查器' });
+    await expect(inspector).toContainText('调查已完成');
+    await expect(inspector).toContainText('仍需更多证据');
+    await expect(inspector).toContainText('部分证据快照已按保留策略清理');
+  });
+
+  test('no linked investigation renders no inspector', async ({ page }) => {
+    const id = 'inspector-none';
+    await mockConversation(page, { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1` });
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toHaveCount(0);
+  });
+
+  test('detail link opens existing view and back returns to conversation', async ({ page }) => {
+    const id = 'inspector-navigation';
+    const conversation = { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1`, active_investigation: { id: 'inv-navigation', status: 'completed_conclusive', waiting_question: null } };
+    await mockConversation(page, conversation, { id: 'inv-navigation', status: 'completed_conclusive', report_id: 'r-1', report: { coverage: '指标', certainty: 'conclusive', conclusion: '已定位', evidence: [], alternatives: [], gaps: [], recommendations: [], risks: [], recovery_status: '恢复正常' }, report_available: true, tool_calls: [], evidence: [], conversation_id: id });
+    const inspector = page.getByRole('complementary', { name: '调查检查器' });
+    await inspector.getByRole('link', { name: '打开调查详情' }).click();
+    await expect(page).toHaveURL(/investigation=inv-navigation/);
+    await expect(page.getByTestId('investigation-report')).toContainText('已定位');
+    await page.getByRole('button', { name: '返回发起会话' }).click();
+    await expect(page).toHaveURL(/conversation=inspector-navigation/);
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toBeVisible();
+  });
+
+  test('responsive layout becomes one column below desktop split breakpoint', async ({ page }) => {
+    const id = 'inspector-responsive';
+    await page.setViewportSize({ width: 800, height: 700 });
+    const conversation = { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1`, active_investigation: { id: 'inv-responsive', status: 'running', waiting_question: null } };
+    await mockConversation(page, conversation, { id: 'inv-responsive', status: 'running', report: null, tool_calls: [], evidence: [] });
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toBeVisible();
+    const columns = await page.locator('.conversation-layout').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length);
+    expect(columns).toBe(1);
+  });
 });

@@ -55,3 +55,39 @@ textarea:disabled { background: #f4f6f2; }
   .welcome { margin: 3vh auto; }
 }
 @media (max-height: 580px) { header { padding-block: 6px; } .composer { padding-block: 6px; } textarea { min-height: 40px; } .welcome { margin: 10px auto; } }
+
+.conversation-layout { flex: 1; min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 360px); gap: 18px; padding: 0 20px 16px; }
+.conversation-layout.single-column { grid-template-columns: minmax(0, 1fr); }
+.conversation-column { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.conversation-column > .messages { width: 100%; min-height: 0; padding: 30px max(20px, calc((100% - 800px) / 2)); }
+.conversation-column > .composer { width: min(850px, 100%); }
+.investigation-inspector { align-self: start; min-width: 0; max-height: 100%; overflow: auto; margin: 20px 0; padding: 18px; border: 1px solid #dfe6df; border-radius: 14px; background: #fff; box-shadow: 0 8px 24px rgb(33 56 43 / 7%); }
+.inspector-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 0 0 14px; border-bottom: 1px solid #e6e9e2; }
+.inspector-header h2 { margin: 2px 0 0; font-size: 17px; font-weight: 600; }
+.inspector-status { display: inline-flex; align-items: center; border-radius: 999px; padding: 4px 9px; background: #eef3ee; color: #294e3e; font-size: 11px; line-height: 1.45; }
+.inspector-status.status-failed { background: #fbf1ed; color: #943f36; }
+.inspector-status.status-waiting_user { background: #fff5dc; color: #765719; }
+.inspector-id { margin: 12px 0; color: #718077; font-size: 11px; overflow-wrap: anywhere; }
+.inspector-id code, .inspector-failure code { font-size: 10px; }
+.inspector-section { margin: 14px 0; padding: 13px; border-radius: 10px; background: #f6f8f5; }
+.inspector-section h3 { margin: 0 0 7px; font-size: 12px; font-weight: 650; }
+.inspector-section p { margin: 6px 0; font-size: 12px; line-height: 1.6; }
+.inspector-section small { color: #738077; font-size: 11px; }
+.inspector-counts { display: flex; justify-content: space-between; gap: 10px; color: #63776a; font-size: 11px; }
+.inspector-activity { margin: 0; padding-left: 18px; }
+.inspector-activity li { padding: 4px 0; font-size: 11px; }
+.inspector-activity li span { float: right; color: #738077; }
+.inspector-conclusion { color: #294e3e; font-weight: 600; }
+.inspector-failure { background: #fbf1ed; color: #943f36; }
+.inspector-retention { color: #8c6d2f; font-size: 11px; }
+.inspector-link { display: inline-block; width: 100%; margin-top: 6px; border: 1px solid #294e3e; border-radius: 8px; padding: 8px 12px; background: #294e3e; color: #fff; text-align: center; text-decoration: none; font-size: 12px; }
+.inspector-link:hover { background: #37634f; }
+@media (max-width: 850px) {
+  .conversation-layout { grid-template-columns: minmax(0, 1fr); gap: 0; padding: 0 12px 12px; }
+  .investigation-inspector { order: -1; max-height: 32dvh; margin: 10px 4px 0; }
+  .conversation-column > .messages { padding: 20px 12px; }
+}
+@media (max-width: 640px) {
+  .conversation-layout { padding: 0 4px 8px; }
+  .investigation-inspector { max-height: 28dvh; padding: 12px; }
+}

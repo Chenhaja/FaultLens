@@ -1,0 +1,835 @@
+"""真实产品边界上的本机退出证明与普通会话中断恢复。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from test_conversation_http import Harness, ROOT, app
+from test_realtime_http import read_changes
+
+
+ONCE = '''
+from procrastinate import App
+from faultlens import worker
+original_run_worker = App.run_worker_async
+async def once(self, **kwargs):
+    """保留原生 Worker，只使用其公开的队列排空退出选项。"""
+    return await original_run_worker(self, **dict(kwargs, wait=False))
+App.run_worker_async = once
+'''
+
+
+def supervised(app: Harness, child_code: str) -> subprocess.Popen[bytes]:
+    """由产品监督入口持有测试授权子进程的退出句柄。
+
+    Args:
+        app: 隔离产品测试环境。
+        child_code: 只在本测试子进程运行的故障注入代码。
+
+    Returns:
+        本测试启动的监督进程句柄。
+    """
+    app.spawn("supervisor", ["-c", "from faultlens.supervisor import supervise; import sys; raise SystemExit(supervise([sys.executable, '-s', '-c', " + repr(child_code) + "]))"])
+    return app.processes[-1]
+
+
+def investigation_job_id(app: Harness, investigation_id: str) -> int:
+    """读取业务记录保存的原生 job identity。"""
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        row = conn.execute("SELECT job_id FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def queue_jobs(app: Harness, queue_name: str = "conversations", job_id: int | None = None) -> list[dict[str, Any]]:
+    """经 Procrastinate 官方公开列表接口检查原生任务身份及状态。
+
+    Args:
+        app: 隔离部署及其本地模型替身配置。
+
+    Returns:
+        原生队列任务身份和状态，不读取内部表猜测状态。
+    """
+    result = subprocess.run([sys.executable, "-s", "-c", '''
+import asyncio, json, sys
+from faultlens.config import Settings
+from faultlens.queue import create_queue
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+async def inspect_queue():
+    """读取指定原生任务，不读取业务结果。"""
+    queue, _, _ = create_queue(Settings.load())
+    async with queue.open_async():
+        filters = {"id": int(sys.argv[2])} if sys.argv[2] != "" else {"queue": sys.argv[1]}
+        print(json.dumps([{"id": job.id, "status": job.status} for job in await queue.job_manager.list_jobs_async(**filters)]))
+asyncio.run(inspect_queue())
+''', queue_name, str(job_id) if job_id is not None else ""], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    return json.loads(result.stdout)
+
+
+def wait_marker(marker: Path) -> None:
+    """等待本测试进程的有界故障屏障。
+
+    Args:
+        marker: 测试临时目录中的屏障文件。
+
+    Raises:
+        AssertionError: 测试进程未到达指定窗口。
+    """
+    deadline = time.monotonic() + 15
+    while not marker.exists() and time.monotonic() < deadline:
+        threading.Event().wait(0.02)
+    assert marker.exists(), "未到达故障屏障"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process exit statuses are unsigned 32-bit values")
+def test_supervisor_persists_unsigned_windows_exit_code_and_reconciles(app: Harness) -> None:
+    """A Windows 32-bit process status remains persistable as PostgreSQL integer."""
+    app.start()
+    process = supervised(app, "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC000013A)")
+    process.wait(timeout=20)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        row = conn.execute(
+            "SELECT exit_code,reconciled_at IS NOT NULL FROM worker_runs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    assert row[0] is not None and row[0] != 0
+    assert row[1] is True
+
+
+def test_cancelled_queued_investigation_survives_supervisor_exit_without_model_call(app: Harness) -> None:
+    """取消仍可运行的 todo 调查后，监督恢复不得重新准入或调用模型。"""
+    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.start()
+    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
+    assert accepted.status_code == 202, accepted.text
+    investigation_id = accepted.json()["id"]
+    crash = '''
+import os
+from procrastinate.manager import JobManager
+from faultlens import worker
+async def crash_before_fetch(self, *args, **kwargs):
+    """在受监督 Worker 首次取任务前故障退出。"""
+    os._exit(82)
+JobManager.fetch_job = crash_before_fetch
+worker.main()
+'''
+    assert supervised(app, crash).wait(timeout=20) == 82, app.log_text()
+    before = app.client.get(f"/api/investigations/{investigation_id}").json()
+    assert before["status"] == "queued", before
+    job_id = investigation_job_id(app, investigation_id)
+    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+    cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
+    assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelled", cancelled.text
+    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    assert replacement.wait(timeout=20) == 0, app.log_text()
+    final = app.client.get(f"/api/investigations/{investigation_id}").json()
+    jobs = queue_jobs(app, job_id=job_id)
+    assert final["status"] == "cancelled", final
+    assert len(app.calls) == 0, app.calls
+    assert len(jobs) == 1 and jobs[0]["status"] == "succeeded"
+
+
+def test_cancel_queued_investigation_while_supervised_child_waits_before_fetch(app: Harness) -> None:
+    """API 取消发生在 Worker 首次 fetch 前，退出证明后不复活调查。"""
+    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.start()
+    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
+    assert accepted.status_code == 202, accepted.text
+    investigation_id = accepted.json()["id"]
+    ready, release = app.tmp / "cancel-fetch-ready", app.tmp / "cancel-fetch-release"
+    child = '''
+import os, time
+from pathlib import Path
+from faultlens import worker
+from procrastinate.manager import JobManager
+async def barrier(self, *args, **kwargs):
+    """在首次原生任务领取前保持 Worker 存活。"""
+    Path(READY).touch()
+    while not Path(RELEASE).exists():
+        time.sleep(0.02)
+    os._exit(83)
+JobManager.fetch_job = barrier
+worker.main()
+'''.replace("READY", repr(str(ready))).replace("RELEASE", repr(str(release)))
+    job_id = investigation_job_id(app, investigation_id)
+    process = supervised(app, child)
+    try:
+        wait_marker(ready)
+        assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+        cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelled", cancelled.text
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "cancelled"
+    finally:
+        release.touch()
+    assert process.wait(timeout=20) == 83, app.log_text()
+    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    assert replacement.wait(timeout=20) == 0, app.log_text()
+    final = app.client.get(f"/api/investigations/{investigation_id}").json()
+    jobs = queue_jobs(app, job_id=job_id)
+    assert final["status"] == "cancelled", final
+    assert len(app.calls) == 0, app.calls
+    assert len(jobs) == 1 and jobs[0]["status"] == "succeeded", jobs
+
+
+def test_confirmed_worker_exit_resumes_investigation_and_reuses_committed_tool_result(app: Harness) -> None:
+    """真实 PG/原生队列确认 Worker 退出后，接回调查并复用已提交工具材料。"""
+    from test_prometheus_http import PrometheusFixture
+
+    fixture = PrometheusFixture()
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
+    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
+    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
+    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
+    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "recover-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+        }]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "recovered-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                "coverage": "已保存的 Prometheus 即时查询", "certainty": "inconclusive", "conclusion": "无法仅凭单次快照确定原因", "evidence": [],
+                "alternatives": ["其他原因未知"], "gaps": ["缺少趋势证据"], "recommendations": ["补充时间范围查询"],
+                "risks": ["单次快照不证明根因"], "recovery_status": "未验证",
+            })},
+        }]}}]},
+    ]
+    try:
+        app.start()
+        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
+        assert response.status_code == 202
+        investigation_id = response.json()["id"]
+        crash = '''
+import os
+from faultlens import worker
+original = worker.investigations.execute_prometheus_tool
+def save_then_crash(*args, **kwargs):
+    result = original(*args, **kwargs)
+    if args[3] == "prometheus_query":
+        os._exit(91)
+    return result
+worker.investigations.execute_prometheus_tool = save_then_crash
+worker.main()
+'''
+        process = supervised(app, crash)
+        assert process.wait(timeout=30) == 91, app.log_text()
+        recovering = app.client.get(f"/api/investigations/{investigation_id}").json()
+        assert recovering["status"] == "recovering"
+        assert len(recovering["evidence"]) == 1
+        assert len(fixture.calls) == 1
+        replacement = supervised(app, ONCE + "\nworker.main()\n")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
+            if detail["status"] in {"completed_inconclusive", "failed"}:
+                break
+            threading.Event().wait(0.05)
+        assert replacement.wait(timeout=20) == 0, app.log_text()
+        assert detail["status"] == "completed_inconclusive", json.dumps(detail)
+        assert len(detail["evidence"]) == 1
+        assert len([call for call in detail["tool_calls"] if call["tool_name"] == "prometheus_query"]) == 1
+        assert len(fixture.calls) == 1, "recovery must reuse the committed observation, not query again"
+        assert len(app.calls) == 2, "the pending tool call resumes without regenerating the tool decision"
+    finally:
+        fixture.close()
+
+
+def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement(app: Harness) -> None:
+    """真实进程退出两次后，未保存响应的补充不能永久待纳入或伪造纳入。"""
+    first_request = threading.Event()
+    second_request = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
+    def model_response(started: threading.Event, release: threading.Event) -> dict[str, Any]:
+        started.set()
+        release.wait(20)
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "未可靠保存的响应"}}]}
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768", FAULTLENS_MODEL_TIMEOUT_SECONDS="25")
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-crash-receipt", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务慢？", "scope": "用户背景"})}}]}}]},
+        lambda body: model_response(first_request, release_first),
+        lambda body: model_response(second_request, release_second),
+    ]
+    def crashable(marker: Path) -> subprocess.Popen[bytes]:
+        return supervised(app, "import os, threading, time\nfrom pathlib import Path\nfrom faultlens import worker\ndef fault():\n    while not Path(" + repr(str(marker)) + ").exists():\n        time.sleep(0.02)\n    os._exit(92)\nthreading.Thread(target=fault, daemon=True).start()\nworker.main()\n")
+    try:
+        app.start()
+        conversation = app.create()
+        assert app.send(conversation, "为何服务慢？").status_code == 202
+        marker_one = app.tmp / "exit-first"
+        first = crashable(marker_one)
+        investigation_id = app.history(conversation, "handed_off")["turns"][0]["investigation_id"]
+        assert first_request.wait(10)
+        assert app.send(conversation, "尚未纳入的用户背景").status_code == 202
+        marker_one.touch()
+        assert first.wait(timeout=15) == 92, app.log_text()
+        release_first.set()
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "recovering"
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
+        marker_two = app.tmp / "exit-second"
+        second = crashable(marker_two)
+        assert second_request.wait(15), app.log_text()
+        assert any(item.get("content") == "尚未纳入的用户背景" for item in app.calls[-1]["body"]["messages"])
+        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
+        marker_two.touch()
+        assert second.wait(timeout=15) == 92, app.log_text()
+        release_second.set()
+        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "failed"
+        receipt = app.history(conversation)["supplements"][0]
+        assert receipt["status"] == "not_included"
+        assert receipt["status_reason"] == "execution_interrupted"
+        assert receipt["inclusion_model_round"] is None
+        assert len(app.calls) == 3 and not app.reply_overflow
+    finally:
+        release_first.set()
+        release_second.set()
+
+
+def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:
+    """模型在途进程退出后保留原消息、失败原因并解锁，不重新生成。
+
+    Args:
+        app: 真实 PG、API 与本地 HTTP 模型替身。
+    """
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation).json()
+    app.spawn("supervisor", ["-c", '''
+from faultlens.supervisor import supervise
+import sys
+supervise([sys.executable, "-s", "-c", ''' + repr('''
+import os
+from faultlens import worker
+original = worker.complete
+async def crash(*args, **kwargs):
+    """只在本测试授权的进程完成真实替身调用后崩溃。"""
+    await original(*args, **kwargs)
+    os._exit(71)
+worker.complete = crash
+worker.main()
+''') + '''])
+'''])
+    failed = app.history(conversation, "failed")
+    assert failed["turns"][0]["id"] == accepted["id"]
+    assert failed["turns"][0]["error_code"] == "execution_interrupted"
+    assert len(failed["messages"]) == 1
+    assert len(app.calls) == 1
+    app.processes[-1].wait(timeout=15)
+    assert app.send(conversation, "中断后新消息").status_code == 202
+
+
+@pytest.mark.parametrize("window", ["before_fetch", "after_fetch", "claim_uncommitted"])
+def test_queued_window_reclaims_original_without_duplicate_model(app: Harness, window: str) -> None:
+    """领取前及领取事务未提交可在证明退出后处理同一消息，不增加生成。
+
+    Args:
+        app: 真实 PG/API 与模型替身。
+        window: 原生领取或业务领取提交前的崩溃位置。
+    """
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation).json()
+    before = app.history(conversation)
+    code = '''
+import os, psycopg
+from faultlens import worker
+from procrastinate.manager import JobManager
+'''
+    if window == "before_fetch":
+        code += '''
+original_fetch = JobManager.fetch_job
+async def crash(self, *args, **kwargs):
+    """只在测试授权的首次原生领取前退出。"""
+    os._exit(72)
+JobManager.fetch_job = crash
+'''
+    elif window == "after_fetch":
+        code += '''
+original_fetch = JobManager.fetch_job
+async def crash(self, *args, **kwargs):
+    """原生领取已提交，业务尚未执行时退出。"""
+    job = await original_fetch(self, *args, **kwargs)
+    if job is not None:
+        os._exit(72)
+    return job
+JobManager.fetch_job = crash
+'''
+    else:
+        code += '''
+original_execute = psycopg.Connection.execute
+def crash(self, query, params=None, **kwargs):
+    """业务领取 UPDATE 返回但事务尚未提交时退出。"""
+    result = original_execute(self, query, params, **kwargs)
+    if isinstance(query, str) and query.startswith("UPDATE turns SET status='running',attempt_id="):
+        os._exit(72)
+    return result
+psycopg.Connection.execute = crash
+'''
+    crashed = supervised(app, code + "\nworker.main()\n")
+    assert crashed.wait(timeout=20) == 72, app.log_text()
+    assert app.history(conversation)["messages"] == before["messages"]
+    assert app.history(conversation)["turns"][0]["status"] == "queued"
+    assert app.calls == []
+    assert [job["status"] for job in queue_jobs(app)] == ["todo"]
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    done = app.history(conversation, "succeeded")
+    assert replacement.wait(timeout=20) == 0, app.log_text()
+    assert done["turns"][0]["id"] == accepted["id"]
+    assert done["messages"][0]["id"] == accepted["user_message_id"]
+    assert len(done["messages"]) == 2 and len(app.calls) == 1
+    assert [job["status"] for job in queue_jobs(app)] == ["succeeded"]
+
+
+@pytest.mark.parametrize("window,expected,calls", [
+    ("claimed", "failed", 0), ("calling", "failed", 1),
+    ("validated_fragment", "failed", 1), ("success_uncommitted", "failed", 1),
+    ("before_ack", "succeeded", 1), ("after_ack", "succeeded", 1),
+])
+def test_exit_windows_preserve_formal_result_or_fail(app: Harness, window: str, expected: str, calls: int) -> None:
+    """跨可靠提交窗口只复用正式回答，临时片段不成为恢复依据。
+
+    Args:
+        app: 真实产品环境与本地模型 HTTP 替身。
+        window: 领取后至队列确认后的授权崩溃窗口。
+        expected: 对外可见的真实终态。
+        calls: 独立期望的模型请求数。
+    """
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation).json()
+    before = app.history(conversation)
+    code = '''
+import asyncio, os, psycopg
+from faultlens import worker
+from procrastinate.manager import JobManager
+'''
+    if window in {"claimed", "validated_fragment"}:
+        code += '''
+original_fragment = worker.save_fragment
+def crash(*args, **kwargs):
+    """真实临时片段提交后崩溃，不把片段当作正式回答。"""
+    result = original_fragment(*args, **kwargs)
+    if args[-1] == PHASE:
+        os._exit(73)
+    return result
+worker.save_fragment = crash
+'''.replace("PHASE", repr("generating" if window == "claimed" else "validated"))
+    elif window == "calling":
+        app.delay = 1
+        code += '''
+original_complete = worker.complete
+async def crash(*args, **kwargs):
+    """真实 HTTP 请求在途且未返回时只退出本测试进程。"""
+    async def exit_later():
+        """在本地替身接收窗口退出。"""
+        await asyncio.sleep(0.5)
+        os._exit(73)
+    asyncio.create_task(exit_later())
+    return await original_complete(*args, **kwargs)
+worker.complete = crash
+'''
+    elif window == "success_uncommitted":
+        code += '''
+original_execute = psycopg.Connection.execute
+def crash(self, query, params=None, **kwargs):
+    """成功 UPDATE 已执行但业务 COMMIT 未发生时退出。"""
+    result = original_execute(self, query, params, **kwargs)
+    if isinstance(query, str) and query.startswith("UPDATE turns SET response="):
+        os._exit(73)
+    return result
+psycopg.Connection.execute = crash
+'''
+    else:
+        code += '''
+original_finish = JobManager.finish_job
+async def crash(self, *args, **kwargs):
+    """业务已正式提交，仅在原生队列 ACK 前后注入进程退出。"""
+    if AFTER_ACK:
+        await original_finish(self, *args, **kwargs)
+    os._exit(73)
+JobManager.finish_job = crash
+'''.replace("AFTER_ACK", repr(window == "after_ack"))
+    crashed = supervised(app, code + "\nworker.main()\n")
+    assert crashed.wait(timeout=25) == 73, app.log_text()
+    after = app.history(conversation, expected)
+    assert after["messages"][0] == before["messages"][0]
+    assert after["turns"][0]["id"] == accepted["id"]
+    assert len(after["messages"]) == (2 if expected == "succeeded" else 1)
+    if expected == "succeeded":
+        assert after["messages"][1]["content"] == "模型审计回答"
+        assert after["turns"][0]["assistant_message_id"] == after["messages"][1]["id"]
+    else:
+        assert after["turns"][0]["error_code"] == "execution_interrupted"
+    events = read_changes(app, conversation, before["cursor"], 3 if expected == "succeeded" else 2)
+    assert events[-1]["id"] == after["cursor"]
+    assert all(job["status"] != "doing" for job in queue_jobs(app))
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    assert replacement.wait(timeout=20) == 0, app.log_text()
+    assert app.history(conversation) == after
+    assert len(app.calls) == calls
+    assert "model-secret-test" not in app.log_text()
+
+
+def test_queued_recovery_is_bounded_and_cancel_does_not_restart(app: Harness) -> None:
+    """同一排队任务两次领取前中断后明确失败，不无限重排。
+
+    Args:
+        app: 真实产品与可审计本地模型替身。
+    """
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    crash = '''
+import os
+from procrastinate.manager import JobManager
+from faultlens import worker
+original = JobManager.fetch_job
+async def fetched(self, *args, **kwargs):
+    """保留真实原生领取，仅在领取后退出。"""
+    job = await original(self, *args, **kwargs)
+    if job is not None:
+        os._exit(74)
+    return job
+JobManager.fetch_job = fetched
+worker.main()
+'''
+    assert supervised(app, crash).wait(timeout=20) == 74
+    assert app.history(conversation)["turns"][0]["status"] == "queued"
+    assert supervised(app, crash).wait(timeout=20) == 74
+    failed = app.history(conversation, "failed")
+    assert failed["turns"][0]["error_code"] == "execution_interrupted"
+    assert app.calls == []
+    assert all(job["status"] != "doing" for job in queue_jobs(app))
+
+
+@pytest.mark.parametrize("phase,calls", [("generating", 0), ("validated", 1)])
+def test_stale_attempt_cannot_admit_complete_or_fail_new_owner(app: Harness, phase: str, calls: int) -> None:
+    """领取代次变更后旧执行者不能调用或写成功失败，退出后才收敛。
+
+    Args:
+        app: 真实 PG/API/原生 Worker 与本地模型替身。
+        phase: 在模型准入前或完整产物验证后注入新代次。
+        calls: 合同允许的替身调用数。
+    """
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    successor = uuid4()
+    code = ONCE + '''
+import psycopg
+from uuid import UUID
+original_fragment = worker.save_fragment
+def change_attempt(*args, **kwargs):
+    """只在测试授权窗口注入新代次，观察旧领取不能再写正式产物。"""
+    result = original_fragment(*args, **kwargs)
+    if args[-1] == PHASE:
+        with psycopg.connect(worker.Settings.load().dsn) as conn:
+            conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (CONVERSATION,))
+            conn.execute("UPDATE turns SET attempt_id=%s WHERE id=%s", (UUID(SUCCESSOR), args[1]))
+    return result
+worker.save_fragment = change_attempt
+worker.main()
+'''.replace("PHASE", repr(phase)).replace("CONVERSATION", repr(conversation)).replace("SUCCESSOR", repr(str(successor)))
+    assert supervised(app, code).wait(timeout=20) == 0, app.log_text()
+    failed = app.history(conversation, "failed")
+    assert failed["turns"][0]["attempt_id"] == str(successor)
+    assert failed["turns"][0]["error_code"] == "execution_interrupted", "旧代次不能将新代次直接记为 internal_error"
+    assert len(failed["messages"]) == 1
+    assert len(app.calls) == calls
+
+
+def test_repeated_stale_jobs_cannot_claim_current_queued_turn(app: Harness) -> None:
+    """原生过期 job 比正式 job 先唤醒及终态重复唤醒，都不能重复生成。
+
+    Args:
+        app: 真实产品环境与可审计本地模型替身。
+    """
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation).json()
+    code = '''
+from faultlens.config import Settings
+from faultlens.queue import create_queue
+queue, task, _ = create_queue(Settings.load())
+with queue.open():
+    for priority in (100, 100, -100, -100):
+        task.configure(priority=priority).defer(turn_id=TURN)
+'''.replace("TURN", repr(accepted["id"]))
+    result = subprocess.run([sys.executable, "-s", "-c", code], env=app.env, cwd=ROOT, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert supervised(app, ONCE + "\nworker.main()\n").wait(timeout=20) == 0
+    done = app.history(conversation, "succeeded")
+    assert done["turns"][0]["id"] == accepted["id"] and len(done["turns"]) == 1
+    assert len(done["messages"]) == 2 and len(app.calls) == 1
+    assert all(job["status"] == "succeeded" for job in queue_jobs(app))
+
+
+def test_supervisor_lost_after_wait_without_persisted_proof_refuses_takeover(app: Harness) -> None:
+    """即便旧子进程实际已退出，缺少持久证明也不能凭锁释放接管。
+
+    Args:
+        app: 隔离产品与本地模型替身。
+    """
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    app.spawn("lost-supervisor", ["-c", '''
+import os, subprocess, sys
+from faultlens.supervisor import supervise
+original_wait = subprocess.Popen.wait
+def lost(self, *args, **kwargs):
+    """只终止测试监督者，先等待自己启动的子进程自然退出。"""
+    original_wait(self, *args, **kwargs)
+    os._exit(78)
+subprocess.Popen.wait = lost
+supervise([sys.executable, "-s", "-c", CHILD])
+'''.replace("CHILD", repr(ONCE + "\nworker.main()\n"))])
+    assert app.processes[-1].wait(timeout=20) == 78
+    done = app.history(conversation, "succeeded")
+    replacement = supervised(app, ONCE + "\nworker.main()\n")
+    assert replacement.wait(timeout=20) != 0
+    assert "无退出证明" in app.log_text()
+    assert app.history(conversation) == done and len(app.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["permission", "capacity"])
+def test_queued_resume_checks_current_permission_and_local_limits(app: Harness, change: str) -> None:
+    """可靠排队重领也须重新检查当前外发许可和单次容量，不沿用旧配置。
+
+    Args:
+        app: 真实产品运行环境。
+        change: 停止旧执行者后收紧的部署配置。
+    """
+    app.start()
+    conversation = app.create()
+    app.send(conversation, "不能绕过当前限制" * 10)
+    crash = '''
+import os
+from procrastinate.manager import JobManager
+from faultlens import worker
+original = JobManager.fetch_job
+async def fetched(self, *args, **kwargs):
+    """真实领取后、业务领取前退出。"""
+    job = await original(self, *args, **kwargs)
+    if job is not None:
+        os._exit(79)
+    return job
+JobManager.fetch_job = fetched
+worker.main()
+'''
+    assert supervised(app, crash).wait(timeout=20) == 79
+    app.env["FAULTLENS_MODEL_ALLOW_EGRESS" if change == "permission" else "FAULTLENS_MAX_CONTEXT_BYTES"] = "false" if change == "permission" else "100"
+    assert supervised(app, ONCE + "\nworker.main()\n").wait(timeout=20) == 0, app.log_text()
+    failed = app.history(conversation, "failed")
+    assert failed["turns"][0]["error_code"] == ("egress_denied" if change == "permission" else "context_limit")
+    assert len(failed["messages"]) == 1 and app.calls == []
+
+
+def test_cancelled_inflight_crash_settles_only_after_wait(app: Harness) -> None:
+    """已接受取消的调用在本地崩溃后，必须确认退出才收敛 cancelled。
+
+    Args:
+        app: 真实 PG/API/原生 Worker 与本地模型 HTTP 替身。
+    """
+    app.delay = 2
+    app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "5"
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    marker, release = app.tmp / "cancel-exit-ready", app.tmp / "allow-cancel-exit"
+    code = '''
+import asyncio, os
+from pathlib import Path
+from faultlens import worker
+original = worker.complete
+async def crash_on_cancel(*args, **kwargs):
+    """取消已到达本地调用，但退出证明前故意保留执行者。"""
+    try:
+        return await original(*args, **kwargs)
+    except asyncio.CancelledError:
+        Path(MARKER).touch()
+        while not Path(RELEASE).exists():
+            await asyncio.sleep(0.02)
+        os._exit(80)
+worker.complete = crash_on_cancel
+worker.main()
+'''.replace("MARKER", repr(str(marker))).replace("RELEASE", repr(str(release)))
+    process = supervised(app, code)
+    try:
+        deadline = time.monotonic() + 10
+        while not app.calls and time.monotonic() < deadline:
+            threading.Event().wait(0.02)
+        assert len(app.calls) == 1
+        cancelled = app.client.post(f"/api/conversations/{conversation}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling"
+        wait_marker(marker)
+        assert app.history(conversation)["turns"][0]["status"] == "cancelling"
+        assert app.send(conversation, "旧执行未退不能解锁").status_code == 409
+    finally:
+        release.touch()
+    assert process.wait(timeout=20) == 80, app.log_text()
+    done = app.history(conversation, "cancelled")
+    assert done["turns"][0]["error_code"] is None and not done["turns"][0]["can_retry"]
+    assert len(done["messages"]) == 1 and len(app.calls) == 1
+    assert all(job["status"] != "doing" for job in queue_jobs(app))
+    assert app.send(conversation, "停止后新消息").status_code == 202
+
+
+def test_lost_supervisor_with_live_child_refuses_takeover(app: Harness) -> None:
+    """监督者失联时子进程仍执行，释放会话锁也不能获得死亡证明。
+
+    Args:
+        app: 真实产品环境与可审计本地模型替身。
+    """
+    app.delay = 1
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    marker = app.tmp / "orphan-exited"
+    child = ONCE + '''
+from pathlib import Path
+try:
+    worker.main()
+finally:
+    Path(MARKER).touch()
+'''.replace("MARKER", repr(str(marker)))
+    app.spawn("lost-live-supervisor", ["-c", '''
+import os, subprocess, sys
+from faultlens.supervisor import supervise
+def lost(self, *args, **kwargs):
+    """故意丢失监督者，已启动子进程按原生排空选项自行退出。"""
+    os._exit(81)
+subprocess.Popen.wait = lost
+supervise([sys.executable, "-s", "-c", CHILD])
+'''.replace("CHILD", repr(child))])
+    assert app.processes[-1].wait(timeout=20) == 81
+    try:
+        replacement = supervised(app, ONCE + "\nworker.main()\n")
+        assert replacement.wait(timeout=15) != 0
+        assert "无退出证明" in app.log_text()
+        done = app.history(conversation, "succeeded")
+        assert len(done["messages"]) == 2 and len(app.calls) == 1
+    finally:
+        wait_marker(marker)
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_schema_five_upgrade_retains_formal_history(app: Harness, version: int) -> None:
+    """v1/v2/v3 显式升级为 schema5，既有正式历史不改写且重复升级幂等。
+
+    Args:
+        app: 随机隔离 schema 的产品环境。
+        version: 升级前业务版本。
+    """
+    from procrastinate.schema import SchemaManager
+
+    conversation, message = uuid4(), uuid4()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(SchemaManager.get_schema())
+        for number, name in ((1, "001_initial.sql"), (2, "002_realtime.sql"), (3, "003_conversation_control.sql")):
+            if number <= version:
+                conn.execute((ROOT / "migrations" / name).read_text(encoding="utf-8"))
+        conn.execute("CREATE TABLE faultlens_schema_version(version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES(%s)", (version,))
+        conn.execute("INSERT INTO conversations(id,next_seq) VALUES(%s,2)", (conversation,))
+        conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES(%s,%s,'user','升级前正式原文',1)", (message, conversation))
+    app.start()
+    before = app.history(str(conversation))
+    assert before["messages"][0]["id"] == str(message)
+    assert before["messages"][0]["content"] == "升级前正式原文"
+    result = subprocess.run([sys.executable, "-s", "-m", "faultlens.migrate"], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+    assert result.returncode == 0
+    assert app.history(str(conversation)) == before
+    accepted = app.send(str(conversation)).json()
+    assert supervised(app, ONCE + "\nworker.main()\n").wait(timeout=20) == 0
+    done = app.history(str(conversation), "succeeded")
+    assert done["turns"][0]["id"] == accepted["id"] and len(app.calls) == 1
+
+
+def test_postgres_guard_disconnect_and_heartbeat_loss_are_not_death(app: Harness) -> None:
+    """真实关闭监督者自身 PG 会话及清理心跳，活进程仍禁止接管。
+
+    Args:
+        app: 隔离 PG/API 与原生 Worker、本地模型替身。
+    """
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    started, release = app.tmp / "guard-disconnected", app.tmp / "release-guard-child"
+    child = ONCE + '''
+import asyncio
+from pathlib import Path
+original = worker.complete
+async def barrier(*args, **kwargs):
+    """模型调用前保持本任务执行者存活，直到测试释放。"""
+    Path(STARTED).touch()
+    while not Path(RELEASE).exists():
+        await asyncio.sleep(0.02)
+    return await original(*args, **kwargs)
+worker.complete = barrier
+worker.main()
+'''.replace("STARTED", repr(str(started))).replace("RELEASE", repr(str(release)))
+    app.spawn("guard-disconnect-supervisor", ["-c", '''
+import psycopg, subprocess, sys
+from faultlens.supervisor import supervise
+original_execute = psycopg.Connection.execute
+original_wait = subprocess.Popen.wait
+guard = None
+def remember(self, query, params=None, **kwargs):
+    """只记录本监督者自己取得的保护连接，不读取其他进程。"""
+    global guard
+    result = original_execute(self, query, params, **kwargs)
+    if isinstance(query, str) and query.startswith("SELECT pg_try_advisory_lock(1919022)"):
+        guard = self
+    return result
+def disconnected(self, *args, **kwargs):
+    """本监督者主动关闭自身 PG 连接，模拟断 PG 和锁自动释放。"""
+    guard.close()
+    return original_wait(self, *args, **kwargs)
+psycopg.Connection.execute = remember
+subprocess.Popen.wait = disconnected
+supervise([sys.executable, "-s", "-c", CHILD])
+'''.replace("CHILD", repr(child))])
+    supervisor = app.processes[-1]
+    try:
+        wait_marker(started)
+        prune = '''
+import asyncio, sys
+from faultlens.config import Settings
+from faultlens.queue import create_queue
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+async def prune():
+    """使用官方机制清理全部旧心跳，但不宣称其代表退出。"""
+    queue, _, _ = create_queue(Settings.load())
+    async with queue.open_async():
+        await queue.job_manager.prune_stalled_workers(0)
+asyncio.run(prune())
+'''
+        result = subprocess.run([sys.executable, "-s", "-c", prune], cwd=ROOT, env=app.env, capture_output=True, timeout=15)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        replacement = supervised(app, ONCE + "\nworker.main()\n")
+        assert replacement.wait(timeout=15) != 0
+        assert app.history(conversation)["turns"][0]["status"] == "running"
+        assert app.calls == []
+        assert app.send(conversation, "没有死亡证明不能解锁").status_code == 409
+    finally:
+        release.touch()
+        supervisor.wait(timeout=20)
+    done = app.history(conversation, "succeeded")
+    assert len(done["messages"]) == 2 and len(app.calls) == 1

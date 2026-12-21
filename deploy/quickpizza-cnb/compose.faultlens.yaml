@@ -1,0 +1,74 @@
+# Merge with the pinned QuickPizza official Compose file. Keep internal services private.
+services:
+  faultlens-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: faultlens
+      POSTGRES_USER: faultlens
+      POSTGRES_PASSWORD: "${FAULTLENS_DB_PASSWORD:?Set a dedicated random DB password}"
+    volumes:
+      - faultlens-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U faultlens -d faultlens"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  faultlens-migrate:
+    build:
+      context: "${FAULTLENS_SOURCE_DIR:?Source checkout must be pinned and verified}"
+      dockerfile: Dockerfile
+    command: ["python", "-s", "-m", "faultlens.migrate"]
+    environment: &faultlens-environment
+      FAULTLENS_DATABASE_DSN: "postgresql://faultlens:${FAULTLENS_DB_PASSWORD:?Set a dedicated random DB password}@faultlens-db:5432/faultlens"
+      FAULTLENS_AUTH_USER: "${FAULTLENS_AUTH_USER:?Set restricted preview credentials}"
+      FAULTLENS_AUTH_PASSWORD: "${FAULTLENS_AUTH_PASSWORD:?Set restricted preview credentials}"
+      FAULTLENS_MODEL_URL: "${FAULTLENS_MODEL_URL:?Set existing model service URL}"
+      FAULTLENS_MODEL_NAME: "${FAULTLENS_MODEL_NAME:?Set explicitly approved model name}"
+      FAULTLENS_MODEL_API_KEY: "${FAULTLENS_MODEL_API_KEY:?Inject existing model credential as a secret}"
+      FAULTLENS_MODEL_THINKING: "${FAULTLENS_MODEL_THINKING:?Set model thinking mode}"
+      FAULTLENS_MODEL_ALLOW_EGRESS: "${FAULTLENS_MODEL_ALLOW_EGRESS:?Set model egress permission}"
+      FAULTLENS_PUBLIC_ORIGINS: '${FAULTLENS_PUBLIC_ORIGINS:?Set exact origins as a JSON array, e.g. ["https://<preview-host>","http://<preview-host>"]}'
+      FAULTLENS_MAX_INPUT_TOKENS: "${FAULTLENS_MAX_INPUT_TOKENS:?Set model input budget}"
+      FAULTLENS_MAX_OUTPUT_TOKENS: "${FAULTLENS_MAX_OUTPUT_TOKENS:?Set model output budget}"
+      FAULTLENS_MODEL_CONTEXT_TOKENS: "${FAULTLENS_MODEL_CONTEXT_TOKENS:?Set model context budget}"
+      FAULTLENS_TOKEN_RESERVE: "${FAULTLENS_TOKEN_RESERVE:?Set protocol token reserve}"
+      FAULTLENS_PROMETHEUS_URL: http://prometheus:9090
+      FAULTLENS_LOKI_URL: http://loki:3100
+      FAULTLENS_TEMPO_URL: "${FAULTLENS_TEMPO_URL:-http://tempo:3200}"
+      FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP: "true"
+    depends_on:
+      faultlens-db:
+        condition: service_healthy
+    restart: "no"
+
+  faultlens-api:
+    build:
+      context: "${FAULTLENS_SOURCE_DIR:?Source checkout must be pinned and verified}"
+      dockerfile: Dockerfile
+    environment: *faultlens-environment
+    ports:
+      - "0.0.0.0:${FAULTLENS_PREVIEW_PORT:-8001}:8000"
+    depends_on:
+      faultlens-db:
+        condition: service_healthy
+      faultlens-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  faultlens-worker:
+    build:
+      context: "${FAULTLENS_SOURCE_DIR:?Source checkout must be pinned and verified}"
+      dockerfile: Dockerfile
+    command: ["python", "-s", "-m", "faultlens.supervisor"]
+    environment: *faultlens-environment
+    depends_on:
+      faultlens-db:
+        condition: service_healthy
+      faultlens-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  faultlens-db-data:
