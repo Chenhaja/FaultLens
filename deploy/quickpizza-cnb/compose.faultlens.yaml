@@ -15,6 +15,20 @@ services:
       retries: 20
     restart: unless-stopped
 
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    environment:
+      PGADMIN_DEFAULT_EMAIL: "${PGADMIN_DEFAULT_EMAIL:?Set pgAdmin email}"
+      PGADMIN_DEFAULT_PASSWORD: "${PGADMIN_DEFAULT_PASSWORD:?Set a separate pgAdmin password}"
+    ports:
+      - "0.0.0.0:${PGADMIN_PREVIEW_PORT:-5050}:8080"
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+    depends_on:
+      faultlens-db:
+        condition: service_healthy
+    restart: unless-stopped
+
   faultlens-migrate:
     build:
       context: "${FAULTLENS_SOURCE_DIR:?Source checkout must be pinned and verified}"
@@ -72,3 +86,4 @@ services:
 
 volumes:
   faultlens-db-data:
+  pgadmin-data:

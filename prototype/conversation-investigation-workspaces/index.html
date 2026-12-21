@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>FaultLens · 会话与调查</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#/conversations"><span class="brand-mark" aria-hidden="true">F</span>FaultLens <span class="prototype">原型</span></a>
+      <div class="workspace-label">工作空间 <span>DEMO</span></div>
+      <nav aria-label="工作区导航">
+        <a class="nav-item" data-nav="conversations" href="#/conversations"><span aria-hidden="true">☰</span>会话</a>
+        <a class="nav-item" data-nav="investigations" href="#/investigations"><span aria-hidden="true">⌁</span>调查</a>
+      </nav>
+      <div class="sidebar-note"><strong>从问题出发，也从调查出发。</strong><p>会话用于交流。<br>调查独立保留路线与依据。</p></div>
+      <div class="sidebar-foot">仅本页内存保存<br>刷新会清空草稿与本地消息</div>
+    </aside>
+    <main id="main">
+      <div class="simulation">固定模拟数据与执行记录 · 未连接真实系统，无后台任务</div>
+      <header id="page-header"></header>
+      <div id="viewport" tabindex="-1"></div>
+      <div id="composer-area" hidden>
+        <div id="conversation-actions" class="conversation-actions" aria-label="会话调查操作"></div>
+        <form id="composer">
+          <label id="input-label" for="message-input">继续提问</label>
+          <textarea id="message-input" rows="2" maxlength="2000" aria-describedby="input-note" placeholder="输入你的问题或背景信息…"></textarea>
+          <div class="composer-bottom"><span id="input-note"></span><button class="primary" type="submit" id="send">保存消息</button></div>
+        </form>
+        <button id="latest" class="latest" hidden>回到最新 ↓</button>
+      </div>
+    </main>
+  </div>
+  <dialog id="evidence-dialog" aria-labelledby="evidence-title">
+    <div class="dialog-head"><span class="eyebrow">证据快照 · 固定模拟</span><button id="close-evidence" class="quiet" aria-label="关闭证据">关闭 ×</button></div>
+    <h2 id="evidence-title"></h2>
+    <div id="evidence-body"></div>
+    <p class="dialog-note">只展示保存的固定片段；打开证据不会重新查询上游。</p>
+  </dialog>
+  <dialog id="investigation-dialog" aria-labelledby="investigation-dialog-title">
+    <div class="dialog-head"><span class="eyebrow">本地演示 · 无真实执行</span><button id="cancel-investigation" class="quiet" type="button">取消</button></div>
+    <h2 id="investigation-dialog-title"></h2>
+    <div id="investigation-dialog-body"></div>
+  </dialog>
+  <div id="announcement" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -5,6 +5,8 @@
 !.env.*.example
 *.pem
 *.key
+.scratch
+.claude
 
 # Local runtime, downloaded datasets and generated reports
 .runtime/

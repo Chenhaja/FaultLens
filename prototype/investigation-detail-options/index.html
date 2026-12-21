@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>FaultLens · 调查详情 IA 对比原型</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到调查内容</a>
+  <div class="prototype-banner" role="note">
+    <strong>可丢弃原型</strong>
+    <span>固定模拟数据</span>
+    <span>不连接后端</span>
+    <span class="banner-note">仅比较同一调查详情的两种信息架构 · 刷新后状态清空</span>
+  </div>
+  <header class="site-header">
+    <a class="wordmark" href="?variant=A" aria-label="FaultLens 原型首页">
+      <span class="wordmark-mark" aria-hidden="true">F</span>
+      <span>FaultLens</span>
+      <small>RESEARCH PROTOTYPE</small>
+    </a>
+    <span class="route-note">原型页面 / 不是正式产品路由</span>
+  </header>
+  <div id="announcement" class="sr-only" role="status" aria-live="polite"></div>
+  <div id="app"></div>
+  <nav class="variant-switcher" aria-label="调查详情方案切换">
+    <span class="switcher-label">信息架构对比</span>
+    <button type="button" data-variant="A" aria-label="切换到方案 A">A <span>只读详情</span></button>
+    <button type="button" data-variant="B" aria-label="切换到方案 B">B <span>详情加过程</span></button>
+  </nav>
+  <dialog id="evidence-dialog" aria-labelledby="evidence-dialog-title"></dialog>
+  <noscript>此原型需要启用 JavaScript；页面只展示固定的本地模拟材料。</noscript>
+</body>
+</html>

@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>故障透镜 · 调查详情原型</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --ink: #1f2937;
+      --muted: #687386;
+      --faint: #8a94a5;
+      --line: #e4e9f0;
+      --accent: #355f91;
+      --accent-soft: #edf4fb;
+      --green: #28745a;
+      --green-soft: #edf7f2;
+      --amber: #8b6420;
+      --amber-soft: #fbf5e8;
+      --shadow: 0 12px 36px rgba(27, 39, 58, .08);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; }
+    body { color: var(--ink); background: var(--bg); }
+    button, textarea { font: inherit; }
+    button { color: inherit; }
+    button:focus-visible, textarea:focus-visible, summary:focus-visible {
+      outline: 3px solid rgba(53, 95, 145, .25);
+      outline-offset: 2px;
+    }
+
+    .app-shell {
+      height: 100vh;
+      height: 100dvh;
+      min-height: 480px;
+      display: grid;
+      grid-template-rows: auto auto minmax(0, 1fr) auto;
+      overflow: hidden;
+    }
+    .topbar {
+      min-height: 62px;
+      padding: 0 26px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: rgba(255,255,255,.96);
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .brand-mark {
+      width: 31px; height: 31px; border-radius: 9px;
+      display: grid; place-items: center;
+      color: #fff; background: #345c88; font-size: 13px; font-weight: 750;
+      letter-spacing: -.04em;
+    }
+    .brand-name { font-weight: 680; font-size: 14px; letter-spacing: .01em; }
+    .prototype-tag {
+      padding: 6px 10px; border: 1px solid #eadfc5; border-radius: 999px;
+      background: #fcf8ef; color: #725b2c; font-size: 11px; white-space: nowrap;
+    }
+    .topbar-right { display:flex; align-items:center; gap:12px; }
+    .quiet-button, .primary-button, .subtle-button, .link-button {
+      border: 0; cursor: pointer; transition: background .15s ease, border-color .15s ease, transform .15s ease;
+    }
+    .quiet-button {
+      padding: 9px 13px; border: 1px solid var(--line); border-radius: 9px;
+      background: var(--surface); color: #344256; font-size: 12px; font-weight: 620;
+    }
+    .quiet-button:hover, .subtle-button:hover { background: #f3f6fa; border-color: #cbd5e1; }
+    .primary-button {
+      padding: 10px 16px; border-radius: 9px; color: #fff; background: #355f91;
+      font-size: 12px; font-weight: 650;
+    }
+    .primary-button:hover { background: #284d79; }
+    .subtle-button {
+      padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+      background: #fff; font-size: 11px; color: #435166;
+    }
+    .link-button { padding: 0; background: transparent; color: var(--accent); font-size: 12px; font-weight: 650; }
+    .link-button:hover { text-decoration: underline; }
+
+    .focus-panel {
+      padding: 15px 28px 14px;
+      display: flex; align-items: center; justify-content: space-between; gap: 20px;
+      background: #fbfcfe; border-bottom: 1px solid var(--line);
+    }
+    .focus-copy { min-width: 0; }
+    .eyebrow { margin: 0 0 4px; color: var(--faint); font-size: 10px; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; }
+    .focus-title { margin: 0; font-size: 15px; line-height: 1.35; font-weight: 680; }
+    .focus-subtitle { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+    .focus-meta { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; }
+    .meta-chip, .status-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px;
+      border-radius: 999px; border: 1px solid var(--line); background: #fff;
+      color: #556174; font-size: 10px; white-space: nowrap;
+    }
+    .status-chip { color: var(--green); background: var(--green-soft); border-color: #d9ebdf; }
+    .status-dot { width: 6px; height: 6px; background: #479575; border-radius: 50%; }
+
+    .workspace { min-height: 0; position: relative; }
+    .view { height: 100%; min-height: 0; }
+    [hidden] { display: none !important; }
+    .chat-view { display: flex; flex-direction: column; }
+    .thread-bar {
+      min-height: 43px; padding: 0 28px; display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; border-bottom: 1px solid rgba(228,233,240,.7);
+      background: rgba(255,255,255,.42);
+    }
+    .thread-label { color: #667286; font-size: 11px; }
+    .activity-state { display: flex; align-items: center; gap: 7px; color: #6c7787; font-size: 10px; }
+    .activity-state .status-dot { background: #92a0b1; }
+    .feed-wrap { min-height: 0; flex: 1; position: relative; }
+    .feed {
+      height: 100%; overflow-y: auto; overscroll-behavior: contain;
+      padding: 23px 20px 28px; scroll-behavior: smooth;
+    }
+    .feed-inner { width: min(760px, 100%); margin: 0 auto; }
+    .day-marker { margin: 0 auto 19px; text-align:center; color:#9aa3b0; font-size:10px; }
+    .message { display:flex; gap:11px; margin: 0 0 23px; align-items:flex-start; }
+    .message.user { flex-direction: row-reverse; }
+    .avatar {
+      flex: 0 0 29px; height:29px; display:grid; place-items:center; border-radius:9px;
+      color:#52647b; background:#e8edf3; font-size:10px; font-weight:750;
+    }
+    .assistant .avatar { color:#fff; background:#476b92; }
+    .message-body { min-width:0; max-width:min(640px, calc(100% - 40px)); }
+    .user .message-body { display:flex; align-items:flex-end; flex-direction:column; }
+    .message-meta { margin: 1px 0 6px; color:#8993a1; font-size:10px; }
+    .bubble {
+      padding: 12px 15px; border:1px solid var(--line); border-radius: 3px 13px 13px 13px;
+      background:#fff; color:#344052; font-size:12px; line-height:1.75; box-shadow:0 2px 7px rgba(24,39,58,.025);
+      overflow-wrap:anywhere;
+    }
+    .user .bubble { border-color:#dce7f4; border-radius:13px 3px 13px 13px; background:#edf4fb; }
+    .bubble p { margin:0 0 9px; }
+    .bubble p:last-child { margin-bottom:0; }
+    .bubble strong { color:#24364d; font-weight:700; }
+    .inline-code {
+      padding: 1px 5px; border-radius:4px; background:#f0f3f7; color:#40536d;
+      font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.92em;
+    }
+    .process-disclosure {
+      margin-top: 10px; border:1px solid #e5eaf0; border-radius:9px; background:#fbfcfd;
+    }
+    .process-disclosure > summary {
+      padding:9px 11px; cursor:pointer; color:#58677b; font-size:10px; font-weight:630; list-style-position:inside;
+    }
+    .process-content { padding:0 12px 12px; color:#596678; font-size:10px; line-height:1.7; }
+    .process-content ol { margin:0 0 9px; padding-left:19px; }
+    .process-content li + li { margin-top:4px; }
+    .evidence-nest { padding:8px 10px; border:1px solid #e7ebf0; border-radius:7px; background:#fff; }
+    .evidence-nest summary { cursor:pointer; color:#53657a; font-size:10px; font-weight:650; }
+    .evidence-nest p { margin:7px 0 0; }
+    .receipt-note { margin-top:7px; color:#8993a1; font-size:9px; }
+    .back-latest {
+      position:absolute; right:22px; bottom:15px; z-index:2; padding:8px 12px;
+      border:1px solid #dce5ef; border-radius:999px; color:#3e5e82; background:#fff;
+      box-shadow:var(--shadow); font-size:10px; cursor:pointer;
+    }
+    .back-latest:hover { background:#f4f8fc; }
+
+    .composer-area { padding: 9px 24px 12px; background:rgba(255,255,255,.97); border-top:1px solid var(--line); }
+    .demo-console {
+      width:min(760px,100%); margin:0 auto 9px; border:1px solid #e6eaf0; border-radius:9px;
+      background:#fbfcfd;
+    }
+    .demo-console > summary {
+      padding:8px 11px; cursor:pointer; color:#647184; font-size:10px; font-weight:650;
+      display:flex; justify-content:space-between; list-style-position:inside;
+    }
+    .console-inner { padding:0 11px 11px; }
+    .console-note { margin:0 0 9px; color:#8a94a2; font-size:9px; line-height:1.5; }
+    .console-actions { display:flex; flex-wrap:wrap; gap:7px; }
+    .console-input-row { display:flex; gap:7px; margin-bottom:8px; }
+    .console-input-row textarea {
+      flex:1; min-width:0; min-height:40px; max-height:88px; resize:vertical;
+      padding:9px 10px; border:1px solid var(--line); border-radius:7px; background:#fff;
+      color:var(--ink); font-size:11px;
+    }
+    .composer { width:min(760px,100%); margin:0 auto; display:flex; align-items:flex-end; gap:10px; }
+    .composer textarea {
+      flex:1; min-width:0; height:42px; max-height:110px; resize:vertical;
+      padding:11px 13px; border:1px solid #dce2e9; border-radius:10px;
+      background:#fff; color:var(--ink); font-size:12px; line-height:1.4;
+    }
+    .composer textarea::placeholder { color:#9aa3af; }
+    .composer-footnote { width:min(760px,100%); margin:6px auto 0; color:#9aa2ad; font-size:9px; }
+
+    .detail-view { overflow-y:auto; overscroll-behavior:contain; padding:25px 24px 55px; }
+    .detail-inner { width:min(860px,100%); margin:0 auto; }
+    .detail-back { margin-bottom:18px; }
+    .detail-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:20px; margin-bottom:18px; }
+    .detail-heading h1 { margin:0; font-size:22px; line-height:1.35; letter-spacing:-.02em; }
+    .detail-kicker { margin:0 0 7px; color:#7b8797; font-size:10px; font-weight:700; letter-spacing:.08em; }
+    .detail-subtitle { margin:8px 0 0; color:#697587; font-size:11px; line-height:1.65; }
+    .report-id { padding:7px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; color:#5e6b7d; font-size:10px; white-space:nowrap; }
+    .report-card, .process-panel {
+      border:1px solid var(--line); border-radius:13px; background:var(--surface); box-shadow:0 3px 12px rgba(20,35,55,.025);
+    }
+    .report-card { padding:21px 23px; }
+    .report-card-top { display:flex; justify-content:space-between; align-items:center; gap:15px; padding-bottom:14px; border-bottom:1px solid #edf0f4; }
+    .report-card-top h2 { margin:0; font-size:13px; font-weight:700; }
+    .simulated-label { color:#8a7040; font-size:9px; white-space:nowrap; }
+    .report-section { padding-top:17px; }
+    .report-section h3 { margin:0 0 8px; font-size:11px; font-weight:700; color:#334155; }
+    .report-section p, .report-section li { margin-top:0; color:#596678; font-size:11px; line-height:1.75; }
+    .report-section p { margin-bottom:0; }
+    .report-section ul { margin:0; padding-left:18px; }
+    .report-section li + li { margin-top:3px; }
+    .report-conclusion {
+      padding:13px 14px; border:1px solid #e7edf4; border-left:3px solid #6a8cb2;
+      border-radius:8px; background:#f8fafc; color:#425166; font-size:12px; line-height:1.75;
+    }
+    .evidence-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
+    .evidence-card {
+      padding:11px 12px; border:1px solid #e8edf2; border-radius:9px; background:#fcfdfe;
+    }
+    .evidence-card h4 { margin:0 0 5px; font-size:10px; color:#415066; }
+    .evidence-card p { margin:0 0 8px; color:#778293; font-size:10px; line-height:1.55; }
+    .evidence-card button { font-size:10px; }
+    .process-panel { margin-top:14px; overflow:hidden; }
+    .process-panel > summary {
+      padding:15px 18px; cursor:pointer; list-style-position:inside; color:#344256; font-size:12px; font-weight:700;
+    }
+    .process-panel-body { padding:0 18px 18px; }
+    .duplication-note {
+      margin:0 0 13px; padding:10px 12px; border:1px solid #efe5ce; border-radius:8px;
+      background:var(--amber-soft); color:#775e2b; font-size:10px; line-height:1.6;
+    }
+    .attempt { padding:13px 14px; border:1px solid #e8edf2; border-radius:9px; background:#fcfdfe; }
+    .attempt + .attempt { margin-top:9px; }
+    .attempt summary { cursor:pointer; color:#415166; font-size:11px; font-weight:680; }
+    .attempt-content { padding:10px 0 0; color:#5f6b7c; font-size:10px; line-height:1.7; }
+    .attempt-content p { margin:0 0 8px; }
+    .call-list { margin:0; padding-left:17px; }
+    .call-list li + li { margin-top:5px; }
+    .call-kind { color:#8290a0; }
+    .ia-switcher {
+      position:fixed; z-index:5; right:22px; bottom:101px; display:flex; align-items:center; gap:3px;
+      padding:4px; border:1px solid #dfe5ec; border-radius:11px; background:rgba(255,255,255,.96); box-shadow:var(--shadow);
+    }
+    .ia-switcher-label { padding:0 7px; color:#828c99; font-size:9px; white-space:nowrap; }
+    .ia-option {
+      padding:7px 9px; border:0; border-radius:7px; cursor:pointer; color:#667386; background:transparent;
+      font-size:10px; font-weight:620;
+    }
+    .ia-option[aria-pressed="true"] { color:#355f91; background:#edf3f9; }
+    .ia-context { margin:12px 0 0; color:#8b95a2; font-size:9px; }
+
+    dialog {
+      width:min(440px,calc(100vw - 32px)); padding:0; border:1px solid #dfe5ec; border-radius:13px;
+      color:var(--ink); background:#fff; box-shadow:0 24px 80px rgba(15,23,42,.2);
+    }
+    dialog::backdrop { background:rgba(20,30,45,.28); backdrop-filter:blur(2px); }
+    .dialog-head { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; padding:17px 19px 12px; border-bottom:1px solid #edf0f4; }
+    .dialog-head h2 { margin:0; font-size:14px; }
+    .dialog-close { width:27px; height:27px; border:0; border-radius:7px; background:#f2f5f8; cursor:pointer; color:#596678; }
+    .dialog-content { padding:15px 19px 20px; color:#5e6a7b; font-size:11px; line-height:1.75; }
+    .dialog-content p { margin:0 0 10px; }
+    .dialog-content p:last-child { margin-bottom:0; }
+
+    @media (max-width:700px) {
+      .topbar { min-height:56px; padding:0 14px; }
+      .focus-panel { padding:12px 15px; align-items:flex-start; flex-direction:column; gap:10px; }
+      .focus-meta { justify-content:flex-start; }
+      .thread-bar { padding:0 15px; }
+      .feed { padding:18px 13px 25px; }
+      .composer-area { padding:8px 12px 10px; }
+      .detail-view { padding:18px 13px 45px; }
+      .detail-heading { flex-direction:column; gap:10px; }
+      .report-card { padding:16px 14px; }
+      .evidence-grid { grid-template-columns:1fr; }
+      .ia-switcher { right:10px; bottom:93px; }
+      .ia-switcher-label { display:none; }
+      .back-latest { right:12px; }
+    }
+    @media (max-height:620px) {
+      .focus-panel { padding-top:9px; padding-bottom:9px; }
+      .thread-bar { min-height:36px; }
+      .feed { padding-top:14px; }
+      .demo-console:not([open]) { margin-bottom:5px; }
+      .composer-area { padding-top:6px; }
+    }
+    @media (prefers-reduced-motion:reduce) { *,*::before,*::after { scroll-behavior:auto !important; transition:none !important; } }
+  </style>
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">FL</div>
+        <div class="brand-name">故障透镜 · 调查工作台</div>
+      </div>
+      <div class="topbar-right">
+        <span class="prototype-tag">可丢弃原型 · 固定模拟数据 · 不连接后端</span>
+        <button class="quiet-button" id="openDetail" type="button">查看调查详情</button>
+      </div>
+    </header>
+
+    <section class="focus-panel" aria-label="调查焦点">
+      <div class="focus-copy">
+        <p class="eyebrow">调查焦点</p>
+        <h1 class="focus-title">checkout-api 错误率升高</h1>
+        <p class="focus-subtitle">目标服务 checkout-api · payments-cluster · 生产环境</p>
+      </div>
+      <div class="focus-meta">
+        <span class="meta-chip">时间范围：10:35 起</span>
+        <span class="meta-chip">固定模拟场景</span>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="view chat-view" id="chatView" aria-label="调查会话">
+        <div class="thread-bar">
+          <span class="thread-label">发起会话 · checkout-api 错误率升高</span>
+          <span class="activity-state" aria-live="polite"><span class="status-dot" aria-hidden="true"></span><span id="activityText">演示活动状态：等待本地操作</span></span>
+        </div>
+        <div class="feed-wrap">
+          <div class="feed" id="feed" aria-live="polite" aria-label="会话消息">
+            <div class="feed-inner" id="feedInner">
+              <p class="day-marker">固定模拟会话 · 所有时间与数据均为演示内容</p>
+              <article class="message user">
+                <div class="avatar" aria-hidden="true">你</div>
+                <div class="message-body">
+                  <div class="message-meta">你 · 10:48</div>
+                  <div class="bubble"><p>请调查 checkout-api 错误率升高，并说明目前能支持什么结论。</p></div>
+                </div>
+              </article>
+              <article class="message assistant">
+                <div class="avatar" aria-hidden="true">助</div>
+                <div class="message-body">
+                  <div class="message-meta">调查助手 · 固定模拟回答</div>
+                  <div class="bubble">
+                    <p><strong>初步判断：</strong>连接池容量收缩是优先验证的假设，但现有样本不足以确认根因。</p>
+                    <p>10:42 后，checkout-api 的 5xx 比例由 <strong>0.4%</strong> 升至 <strong>18.6%</strong>，p95 延迟达到 <strong>4.8 秒</strong>。10:35 的配置审计显示 <span class="inline-code">pool.maxConnections</span> 从 80 调整为 20。连接池队列与一条 trace 的等待情况也与该假设相符；时间相关性本身不证明因果。</p>
+                    <details class="process-disclosure">
+                      <summary>查看本条回答下的分析过程与证据（按需展开）</summary>
+                      <div class="process-content">
+                        <ol>
+                          <li>核对 checkout-api 在生产环境的错误率与延迟变化，聚焦 10:42 后的异常区间。</li>
+                          <li>查看 10:35 配置审计，发现连接池上限从 80 调整为 20；该先后关系仅用于提出验证假设。</li>
+                          <li>检查连接池队列样本及单条 trace。样本与连接等待假设一致，但不足以排除其他原因。</li>
+                        </ol>
+                        <details class="evidence-nest">
+                          <summary>展开本次检查的证据摘要</summary>
+                          <p>固定模拟样本：5xx 由 0.4% 升至 18.6%，p95 为 4.8s；审计记录为 10:35、80→20；队列样本显示等待增加；单条 trace 的连接获取阶段等待较长。它们是支持材料，不构成因果证明。</p>
+                          <button class="link-button" type="button" data-evidence="trace">只读查看单条 trace 样本说明</button>
+                        </details>
+                      </div>
+                    </details>
+                    <div class="receipt-note">过程与证据仅附在这条回答下 · 固定模拟数据</div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+          <button class="back-latest" id="backLatest" type="button" hidden>回到最新</button>
+        </div>
+      </section>
+
+      <section class="view detail-view" id="detailView" aria-label="调查详情" hidden>
+        <div class="detail-inner">
+          <div class="detail-back"><button class="link-button" id="returnChat" type="button">← 返回发起会话</button></div>
+          <div class="detail-heading">
+            <div>
+              <p class="detail-kicker">调查详情 · 固定模拟报告</p>
+              <h1>checkout-api 错误率升高</h1>
+              <p class="detail-subtitle">目标：checkout-api · payments-cluster 生产环境<br>观察窗口：10:35 配置审计至 10:42 后错误与延迟升高</p>
+            </div>
+            <div class="report-id">调查编号　INV-2026-0147</div>
+          </div>
+
+          <article class="report-card">
+            <div class="report-card-top">
+              <h2>调查报告</h2>
+              <span class="status-chip"><span class="status-dot" aria-hidden="true"></span>已完成·结论不确定</span>
+            </div>
+            <section class="report-section">
+              <h3>主结论</h3>
+              <div class="report-conclusion">连接池容量收缩是当前优先验证的假设，但未确认根因。10:35 的配置变更早于 10:42 后的错误与延迟升高；先后关系及现有相关性不能证明因果。</div>
+            </section>
+            <section class="report-section">
+              <h3>支持证据</h3>
+              <div class="evidence-grid">
+                <div class="evidence-card">
+                  <h4>5xx 与 p95 变化</h4>
+                  <p>10:42 后 5xx 由 0.4% 升至 18.6%，p95 达到 4.8s。</p>
+                  <button class="link-button" type="button" data-evidence="metrics">只读查看样本说明</button>
+                </div>
+                <div class="evidence-card">
+                  <h4>配置审计</h4>
+                  <p>10:35，pool.maxConnections 从 80 调整为 20。</p>
+                  <button class="link-button" type="button" data-evidence="audit">只读查看样本说明</button>
+                </div>
+                <div class="evidence-card">
+                  <h4>连接池队列</h4>
+                  <p>固定模拟队列样本显示等待增加，与容量受限假设相符。</p>
+                  <button class="link-button" type="button" data-evidence="queue">只读查看样本说明</button>
+                </div>
+                <div class="evidence-card">
+                  <h4>单条 trace</h4>
+                  <p>单个请求样本在获取连接阶段出现较长等待。</p>
+                  <button class="link-button" type="button" data-evidence="trace">只读查看样本说明</button>
+                </div>
+              </div>
+            </section>
+            <section class="report-section">
+              <h3>限制</h3>
+              <ul>
+                <li>可用样本有限，单条 trace 不能代表整体请求。</li>
+                <li>时间相关性不证明因果；仍可能存在其他并发变化或原因。</li>
+                <li>本原型没有执行实际处置，也没有验证服务恢复。</li>
+              </ul>
+            </section>
+            <section class="report-section">
+              <h3>建议</h3>
+              <ul>
+                <li>由值班人员核实配置变更背景及预期连接池容量。</li>
+                <li>结合更多请求、队列与依赖侧样本进一步验证假设。</li>
+                <li>任何配置调整与恢复确认均应在真实运维流程中单独进行；本原型不执行这些操作。</li>
+              </ul>
+            </section>
+          </article>
+
+          <details class="process-panel" id="executionPanel" hidden>
+            <summary>独立执行过程 · 备选信息架构</summary>
+            <div class="process-panel-body">
+              <p class="duplication-note">备选，未决定；额外阅读入口可能与会话回答下过程重复。以下内容为固定模拟记录，不代表真实 Agent、查询或处置。</p>
+              <details class="attempt" open>
+                <summary>尝试 #1 · 中断</summary>
+                <div class="attempt-content">
+                  <p>本次尝试在后续检查前中断。下方仅展示演示用逻辑调用与底层执行记录。</p>
+                  <ul class="call-list">
+                    <li><span class="call-kind">逻辑调用：</span>读取错误率与延迟指标。<br><span class="call-kind">底层执行：</span><span class="inline-code">query_metrics</span> 执行一次，结果保存供恢复后复用。</li>
+                    <li><span class="call-kind">逻辑调用：</span>检查审计及连接池等待线索。<br><span class="call-kind">底层执行：</span>演示流程在该阶段中断。</li>
+                  </ul>
+                </div>
+              </details>
+              <details class="attempt">
+                <summary>尝试 #2 · 恢复并完成</summary>
+                <div class="attempt-content">
+                  <p>恢复后复用 #1 已保存的 <span class="inline-code">query_metrics</span> 结果，没有再次执行该查询。</p>
+                  <ul class="call-list">
+                    <li><span class="call-kind">逻辑调用：</span>继续使用已保存的指标结果。<br><span class="call-kind">底层执行：</span><span class="inline-code">query_metrics</span> 仍只计一次。</li>
+                    <li><span class="call-kind">逻辑调用：</span>核对请求日志线索。<br><span class="call-kind">底层执行：</span><span class="inline-code">query_logs</span> 成功（固定模拟）。</li>
+                    <li><span class="call-kind">逻辑调用：</span>抽查单个请求路径。<br><span class="call-kind">底层执行：</span><span class="inline-code">get_trace</span> 成功（固定模拟）。</li>
+                  </ul>
+                </div>
+              </details>
+            </div>
+          </details>
+          <p class="ia-context" id="iaContext">当前显示：只读调查报告。底部 A/B 仅切换详情信息架构，不改变会话聊天内容。</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="composer-area" id="composerArea">
+      <details class="demo-console">
+        <summary><span>演示控制台</span><span>本地固定模拟 · 不执行查询</span></summary>
+        <div class="console-inner">
+          <p class="console-note">控制项只改变本页演示状态与消息，不连接后端、不持久化，也不代表实际调查操作。</p>
+          <div class="console-input-row">
+            <textarea id="consoleSupplement" rows="2" aria-label="演示补充内容" placeholder="输入一条演示补充内容"></textarea>
+            <button class="subtle-button" id="consoleReceive" type="button">接收补充</button>
+          </div>
+          <div class="console-actions">
+            <button class="subtle-button" id="includeNext" type="button">纳入下一分析边界</button>
+            <button class="subtle-button" id="generateProgress" type="button">生成后续进展</button>
+            <button class="subtle-button" id="completeInvestigation" type="button">完成调查并显示预置报告</button>
+          </div>
+        </div>
+      </details>
+      <form class="composer" id="composerForm">
+        <textarea id="messageInput" rows="1" aria-label="发送补充" placeholder="补充背景或提出后续问题…"></textarea>
+        <button class="primary-button" type="submit">发送</button>
+      </form>
+      <p class="composer-footnote">发送内容仅用于当前页面的本地演示，刷新后丢弃。</p>
+    </footer>
+  </div>
+
+  <nav class="ia-switcher" aria-label="详情信息架构切换">
+    <span class="ia-switcher-label">详情信息架构</span>
+    <button class="ia-option" type="button" data-ia="A" aria-pressed="true">A · 只读</button>
+    <button class="ia-option" type="button" data-ia="B" aria-pressed="false">B · 加过程</button>
+  </nav>
+
+  <dialog id="evidenceDialog" aria-labelledby="evidenceTitle">
+    <div class="dialog-head">
+      <h2 id="evidenceTitle">证据样本说明</h2>
+      <button class="dialog-close" id="closeEvidence" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="dialog-content" id="evidenceContent"></div>
+  </dialog>
+
+  <script>
+    (() => {
+      const appShell = document.getElementById('appShell');
+      const chatView = document.getElementById('chatView');
+      const detailView = document.getElementById('detailView');
+      const composerArea = document.getElementById('composerArea');
+      const openDetail = document.getElementById('openDetail');
+      const returnChat = document.getElementById('returnChat');
+      const feed = document.getElementById('feed');
+      const feedInner = document.getElementById('feedInner');
+      const backLatest = document.getElementById('backLatest');
+      const activityText = document.getElementById('activityText');
+      const messageInput = document.getElementById('messageInput');
+      const consoleSupplement = document.getElementById('consoleSupplement');
+      const evidenceDialog = document.getElementById('evidenceDialog');
+      const evidenceTitle = document.getElementById('evidenceTitle');
+      const evidenceContent = document.getElementById('evidenceContent');
+      const executionPanel = document.getElementById('executionPanel');
+      const iaContext = document.getElementById('iaContext');
+      let currentIA = 'A';
+      let followLatest = true;
+
+      const evidenceSamples = {
+        metrics: {
+          title: '5xx 与 p95 样本说明',
+          paragraphs: [
+            '固定模拟聚合样本显示：10:42 后 checkout-api 的 5xx 比例从 0.4% 升至 18.6%，p95 延迟为 4.8s。',
+            '该摘要不包含真实查询结果、完整时间序列或分组维度；指标异常可以确认，但不能单独确定原因。'
+          ]
+        },
+        audit: {
+          title: '配置审计样本说明',
+          paragraphs: [
+            '固定模拟审计记录：10:35，payments-cluster 生产环境中 checkout-api 的 pool.maxConnections 从 80 调整为 20。',
+            '审计时间早于观测到的异常，但时间先后与相关性不能证明该变更导致错误率升高。'
+          ]
+        },
+        queue: {
+          title: '连接池队列样本说明',
+          paragraphs: [
+            '固定模拟队列摘要显示等待增加，与连接池容量受限的假设相符。',
+            '此处没有可验证的真实样本量、完整时间范围或依赖侧对照，因此只作为待验证线索。'
+          ]
+        },
+        trace: {
+          title: '单条 trace 样本说明',
+          paragraphs: [
+            '固定模拟单条请求样本显示，在 checkout-api 获取连接阶段出现较长等待。单条 trace 只描述一个请求，不能代表总体。',
+            '该样本不证明连接池配置是根因，也没有执行任何实际追踪查询。'
+          ]
+        }
+      };
+
+      /** 在本地会话中安全添加一条消息，不把输入解释为 HTML。 */
+      function appendMessage(kind, text, label, withProcess = false) {
+        const article = document.createElement('article');
+        article.className = `message ${kind}`;
+        const avatar = document.createElement('div');
+        avatar.className = 'avatar';
+        avatar.setAttribute('aria-hidden', 'true');
+        avatar.textContent = kind === 'user' ? '你' : '助';
+        const body = document.createElement('div');
+        body.className = 'message-body';
+        const meta = document.createElement('div');
+        meta.className = 'message-meta';
+        meta.textContent = label;
+        const bubble = document.createElement('div');
+        bubble.className = 'bubble';
+        const paragraph = document.createElement('p');
+        paragraph.textContent = text;
+        bubble.append(paragraph);
+        if (kind === 'assistant') {
+          const note = document.createElement('div');
+          note.className = 'receipt-note';
+          note.textContent = '固定模拟回复 · 未连接后端';
+          bubble.append(note);
+        }
+        if (withProcess) {
+          const disclosure = document.createElement('details');
+          disclosure.className = 'process-disclosure';
+          const summary = document.createElement('summary');
+          summary.textContent = '查看本条回答下的过程与证据（按需展开）';
+          const content = document.createElement('div');
+          content.className = 'process-content';
+          const explanation = document.createElement('p');
+          explanation.textContent = '这是预置的演示进展；没有执行真实查询或运维操作。';
+          content.append(explanation);
+          disclosure.append(summary, content);
+          bubble.append(disclosure);
+        }
+        body.append(meta, bubble);
+        article.append(avatar, body);
+        feedInner.append(article);
+        if (followLatest) scrollToLatest();
+      }
+
+      /** 将会话滚动位置移至最新消息。 */
+      function scrollToLatest() {
+        feed.scrollTop = feed.scrollHeight;
+        backLatest.hidden = true;
+      }
+
+      /** 将视图切换到发起会话或只读调查详情。 */
+      function showView(viewName) {
+        const showingChat = viewName === 'chat';
+        chatView.hidden = !showingChat;
+        detailView.hidden = showingChat;
+        composerArea.hidden = !showingChat;
+        openDetail.hidden = !showingChat;
+        appShell.classList.toggle('detail-mode', !showingChat);
+        if (showingChat) requestAnimationFrame(scrollToLatest);
+        else detailView.scrollTop = 0;
+      }
+
+      /** 更新详情页的信息架构，不改变会话视图。 */
+      function setInformationArchitecture(architecture) {
+        currentIA = architecture;
+        executionPanel.hidden = architecture !== 'B';
+        iaContext.textContent = architecture === 'A'
+          ? '当前显示：只读调查报告。底部 A/B 仅切换详情信息架构，不改变会话聊天内容。'
+          : '当前显示：同一份只读调查报告，并附加独立执行过程。底部 A/B 仅切换详情信息架构，不改变会话聊天内容。';
+        document.querySelectorAll('.ia-option').forEach((button) => {
+          button.setAttribute('aria-pressed', String(button.dataset.ia === currentIA));
+        });
+      }
+
+      /** 接收一条补充并展示本地模拟回执。 */
+      function receiveSupplement(rawText) {
+        const text = rawText.trim();
+        if (!text) return false;
+        appendMessage('user', text, '你 · 本地演示');
+        appendMessage('assistant', '已收到这条补充内容。演示状态已记录为“待纳入下一分析边界”；本页不会据此查询真实数据。', '调查助手 · 固定模拟回执');
+        activityText.textContent = '演示活动状态：已收到补充，等待下一步本地操作';
+        return true;
+      }
+
+      openDetail.addEventListener('click', () => showView('detail'));
+      returnChat.addEventListener('click', () => showView('chat'));
+      document.getElementById('composerForm').addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (receiveSupplement(messageInput.value)) messageInput.value = '';
+      });
+      document.getElementById('consoleReceive').addEventListener('click', () => {
+        if (receiveSupplement(consoleSupplement.value)) consoleSupplement.value = '';
+      });
+      document.getElementById('includeNext').addEventListener('click', () => {
+        activityText.textContent = '演示活动状态：补充已标记为下一分析边界的固定模拟输入';
+      });
+      document.getElementById('generateProgress').addEventListener('click', () => {
+        appendMessage('assistant', '固定模拟进展：指标异常、配置审计、连接池队列与单条 trace 共同支持优先验证连接池容量收缩假设；尚未确认根因，也未执行处置或恢复验证。', '调查助手 · 固定模拟进展', true);
+        activityText.textContent = '演示活动状态：已显示预置进展';
+      });
+      document.getElementById('completeInvestigation').addEventListener('click', () => {
+        activityText.textContent = '演示活动状态：已显示预置报告';
+        showView('detail');
+      });
+      document.querySelectorAll('.ia-option').forEach((button) => {
+        button.addEventListener('click', () => setInformationArchitecture(button.dataset.ia));
+      });
+      feed.addEventListener('scroll', () => {
+        const distanceFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+        followLatest = distanceFromBottom < 48;
+        backLatest.hidden = followLatest;
+      });
+      backLatest.addEventListener('click', () => {
+        followLatest = true;
+        scrollToLatest();
+      });
+      document.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-evidence]');
+        if (!button) return;
+        const sample = evidenceSamples[button.dataset.evidence];
+        if (!sample) return;
+        evidenceTitle.textContent = sample.title;
+        evidenceContent.replaceChildren();
+        sample.paragraphs.forEach((text) => {
+          const paragraph = document.createElement('p');
+          paragraph.textContent = text;
+          evidenceContent.append(paragraph);
+        });
+        evidenceDialog.showModal();
+      });
+      document.getElementById('closeEvidence').addEventListener('click', () => evidenceDialog.close());
+      evidenceDialog.addEventListener('click', (event) => {
+        if (event.target === evidenceDialog) evidenceDialog.close();
+      });
+
+      setInformationArchitecture('A');
+      requestAnimationFrame(scrollToLatest);
+    })();
+  </script>
+</body>
+</html>

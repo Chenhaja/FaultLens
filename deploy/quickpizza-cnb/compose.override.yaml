@@ -1,0 +1,40 @@
+# 与固定版本的官方单体 Compose 合并；需要 Docker Compose >= 2.24.4。
+# 仅面向专用演示环境，CNB 预览端口也必须限制访问。
+services:
+  alloy:
+    ports: !override []
+    environment:
+      DB_O11Y_CONNECTION: "postgres://postgres:${QUICKPIZZA_DB_PASSWORD:?请设置数据库密码}@quickpizza-db:5432/quickpizza_db?sslmode=disable"
+
+  quickpizza:
+    ports: !override
+      - "0.0.0.0:3333:3333"
+    environment:
+      QUICKPIZZA_DB: "postgres://postgres:${QUICKPIZZA_DB_PASSWORD:?请设置数据库密码}@quickpizza-db:5432/quickpizza_db?sslmode=disable"
+
+  quickpizza-db:
+    ports: !override []
+    environment:
+      POSTGRES_PASSWORD: "${QUICKPIZZA_DB_PASSWORD:?请设置数据库密码}"
+
+  loki:
+    ports: !override []
+
+  prometheus:
+    ports: !override []
+
+  pyroscope:
+    ports: !override []
+
+  tempo:
+    ports: !override []
+
+  grafana:
+    ports: !override
+      - "0.0.0.0:3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?请设置 Grafana 管理员密码}"

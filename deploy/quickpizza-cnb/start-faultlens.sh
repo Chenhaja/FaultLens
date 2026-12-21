@@ -56,7 +56,8 @@ for name in QUICKPIZZA_DB_PASSWORD GRAFANA_ADMIN_PASSWORD \
   FAULTLENS_MODEL_URL FAULTLENS_MODEL_NAME FAULTLENS_MODEL_API_KEY \
   FAULTLENS_MODEL_THINKING FAULTLENS_MODEL_ALLOW_EGRESS FAULTLENS_PUBLIC_ORIGINS \
   FAULTLENS_MAX_INPUT_TOKENS FAULTLENS_MAX_OUTPUT_TOKENS \
-  FAULTLENS_MODEL_CONTEXT_TOKENS FAULTLENS_TOKEN_RESERVE; do
+  FAULTLENS_MODEL_CONTEXT_TOKENS FAULTLENS_TOKEN_RESERVE \
+  PGADMIN_DEFAULT_EMAIL PGADMIN_DEFAULT_PASSWORD; do
   if [[ -z "${!name:-}" ]]; then
     printf 'Missing required CNB environment variable: %s\n' "$name" >&2
     exit 1
@@ -78,9 +79,9 @@ COMPOSE=(docker compose --project-name quickpizza-cnb --project-directory "$QUIC
   -f "$ROOT/compose.faultlens.yaml")
 export FAULTLENS_SOURCE_DIR="$RUNTIME"
 "${COMPOSE[@]}" config --quiet
-"${COMPOSE[@]}" up -d --build faultlens-db faultlens-migrate faultlens-api faultlens-worker
+"${COMPOSE[@]}" up -d --build faultlens-db faultlens-migrate faultlens-api faultlens-worker pgadmin
 "${COMPOSE[@]}" ps -a
 printf '%s\n' \
-  'FaultLens Compose start command completed; health and functionality are not thereby verified.' \
-  'Only the configured preview port is published for FaultLens; the dedicated database is private.' \
+  'FaultLens and pgAdmin Compose start command completed; health and functionality are not thereby verified.' \
+  'FaultLens API and pgAdmin preview ports are published; the dedicated databases remain private.' \
   'Restrict CNB preview access. Never publish resolved Compose configuration or container environment.'

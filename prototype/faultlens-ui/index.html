@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>FaultLens · 调查工作台视觉原型</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <!-- 独立、可丢弃的视觉原型：同一页面通过 ?variant=A/B/C 比较三种布局，不是正式产品入口。 -->
+  <a class="skip-link" href="#main">跳到调查内容</a>
+  <div class="prototype-notice"><strong>视觉原型</strong><span>模拟数据 · 无后端 · 不执行操作</span><span class="notice-tail">仅比较界面风格 / 内存数据刷新即清空</span></div>
+  <div id="app"></div>
+  <div id="announcement" class="sr-only" role="status" aria-live="polite"></div>
+  <nav class="variant-switcher" aria-label="原型风格切换">
+    <button id="previous-variant" type="button" aria-label="上一个风格">←</button>
+    <div><span class="switcher-eyebrow">DESIGN EXPLORATION · <span id="variant-count"></span></span><strong id="variant-label"></strong></div>
+    <button id="next-variant" type="button" aria-label="下一个风格">→</button>
+  </nav>
+  <dialog id="evidence-dialog" aria-labelledby="evidence-dialog-title"></dialog>
+  <dialog id="continue-dialog" aria-labelledby="continue-dialog-title"></dialog>
+  <noscript>此视觉原型需要 JavaScript；所有演示仅在本地内存运行。</noscript>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# 复制本目录内容到专用 CNB 仓库根目录，包括隐藏文件。
+$:
+  vscode:
+    - runner:
+        cpus: 4
+      services:
+        - vscode
+        - docker
+      stages:
+        - name: 检查演示环境工具
+          script: |
+            bash -n start.sh
+            git --version
+            docker version
+            docker compose version
+            printf '%s\n' '请先设置个人变量，再在终端执行 bash start.sh；不会自动启动服务。'
