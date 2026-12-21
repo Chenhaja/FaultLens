@@ -100,6 +100,15 @@ def record_case_result(pool: Any, identifier: UUID, result: dict[str, Any]) -> N
         )
 
 
+def classify_result(result: Mapping[str, Any], *, metrics: bool = False) -> str:
+    """Classify evidence, preserving legacy metrics truthiness for non-bool flags."""
+    if result.get("status") in {"unavailable", "failed"} or "error" in result:
+        return "failed"
+    partial = (bool(result.get("partial")) or bool(result.get("truncated"))) if metrics else (
+        result.get("partial") is True or result.get("truncated") is True)
+    return "partial" if partial or bool(result.get("warnings")) else "complete"
+
+
 def record_result(pool: Any, identifier: UUID, job_id: int, worker_run_id: UUID,
                   call_id: str, name: str, arguments: dict[str, Any], result: dict[str, Any],
                   model_round: int, case_id: str) -> dict[str, Any]:
@@ -109,10 +118,8 @@ def record_result(pool: Any, identifier: UUID, job_id: int, worker_run_id: UUID,
         raise ValueError("evaluator tool denied")
     eid, tid = uuid4(), uuid4()
     result = {**result, "evidence_ids": [str(eid)]}
-    unavailable = result.get("status") in {"unavailable", "failed"} or "error" in result
-    is_partial = (result.get("truncated") is True or result.get("partial") is True
-                  or bool(result.get("warnings")))
-    completeness = "failed" if unavailable else "partial" if is_partial else "complete"
+    completeness = classify_result(result)
+    unavailable = completeness == "failed"
     with pool.connection() as conn:
         with conn.transaction():
             owner = conn.execute(
