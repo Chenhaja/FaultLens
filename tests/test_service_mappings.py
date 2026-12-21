@@ -111,30 +111,3 @@ def test_agent_can_promote_only_its_saved_complete_successful_source_evidence(da
         append_mapping(database, service="checkout", connection_id="tempo", scope=None,
                        source="tempo", query_identifier="trace-1", status="verified",
                        evidence_id=partial, uncertainty="partial evidence")
-
-
-def test_partial_refresh_records_source_failure_without_replacing_history(database: Any) -> None:
-    from faultlens.service_mappings import append_mapping, list_mappings, list_refreshes, persist_refresh
-
-    previous = append_mapping(database, service="checkout", connection_id="tempo", scope=None,
-                               source="tempo", query_identifier="old", status="candidate",
-                               evidence_id=None, uncertainty="earlier observation")
-    run_id = persist_refresh(database, connection_id="tempo", scope=None, outcomes=[
-        {"source": "tempo", "mappings": [{"service": "checkout", "source": "tempo",
-         "query_identifier": "new", "status": "candidate", "evidence_id": None,
-         "uncertainty": "new observation"}]},
-        {"source": "prometheus", "error": "source unavailable"},
-    ])
-    assert {row["id"] for row in list_mappings(database, connection_id="tempo", scope=None)} >= {previous}
-    refresh = [row for row in list_refreshes(database, connection_id="tempo", scope=None) if row["id"] == run_id]
-    assert {row["source"]: row["status"] for row in refresh} == {
-        "tempo": "succeeded", "prometheus": "failed"
-    }
-
-
-def test_mapping_refresh_input_is_bounded(database: Any) -> None:
-    from faultlens.service_mappings import persist_refresh
-
-    with pytest.raises(ValueError):
-        persist_refresh(database, connection_id="tempo", scope=None,
-                        outcomes=[{"source": f"source-{index}", "error": "failed"} for index in range(33)])

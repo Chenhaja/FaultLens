@@ -165,6 +165,61 @@ def test_evaluator_runner_stops_after_denied_tool_without_repeating_calls(app: H
     assert len(diagnostic["sha256"]) == 64
 
 
+def test_evaluator_runner_returns_when_investigation_is_conclusively_completed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import faultlens.rcaeval_execute as evaluator
+
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, str]:
+            return {"id": "investigation-1"}
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "Client":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def post(self, *args: object, **kwargs: object) -> Response:
+            return Response()
+
+        def get(self, *args: object, **kwargs: object) -> Response:
+            response = Response()
+            response.json = lambda: {"status": "completed_conclusive"}  # type: ignore[method-assign]
+            return response
+
+    class Process:
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: int) -> int:
+            return 0
+
+    monkeypatch.setattr(evaluator.httpx, "Client", Client)
+    monkeypatch.setattr(evaluator.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(evaluator, "_assert_exclusive_case", lambda *args: None)
+    monkeypatch.setattr(evaluator.time, "sleep", lambda _: None)
+
+    split_path = tmp_path / "split.json"
+    split_path.write_text("{}", encoding="utf-8")
+    results = evaluator.execute_cases(
+        api_url="http://127.0.0.1:8000", cases=[("case-1", tmp_path)],
+        split_path=split_path, env={
+            "FAULTLENS_API_USERNAME": "user", "FAULTLENS_API_PASSWORD": "password",
+            "FAULTLENS_DATABASE_DSN": "test-dsn",
+        }, timeout=0.01,
+    )
+    assert results[0]["status"] == "completed_conclusive"
+    assert results[0]["investigation_id"] == "investigation-1"
+
+
 def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness, tmp_path: Path) -> None:
     """Exercise the CLI, authenticated API, native Worker and isolated DB with stub model calls."""
     app.env.update(

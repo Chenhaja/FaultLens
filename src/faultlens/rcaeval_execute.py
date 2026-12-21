@@ -20,7 +20,7 @@ _REQUIRED_ENV = (
     "FAULTLENS_MODEL_API_KEY", "FAULTLENS_TOKENIZER_PATH",
     "FAULTLENS_API_USERNAME", "FAULTLENS_API_PASSWORD",
 )
-_TERMINAL = {"completed", "completed_inconclusive", "failed", "cancelled"}
+_TERMINAL = {"completed", "completed_conclusive", "completed_inconclusive", "failed", "cancelled"}
 
 
 class CaseExecutionResult(TypedDict):

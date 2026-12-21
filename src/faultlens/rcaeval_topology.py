@@ -13,15 +13,6 @@ MAX_ARTIFACT_BYTES = 256 * 1024
 SCHEMA_VERSION = 1
 
 
-def capture_refresh_artifact(*, pool: Any, settings: Any, refresh_id: str,
-                             evidence_id: str, source_case_id: str,
-                             split_path: Path, output_path: Path) -> dict[str, Any]:
-    """Backward-compatible capture of one normal refresh observation."""
-    return capture_refresh_artifacts(
-        pool=pool, settings=settings, refresh_evidence=[(refresh_id, evidence_id)],
-        source_case_id=source_case_id, split_path=split_path, output_path=output_path)
-
-
 def capture_refresh_artifacts(*, pool: Any, settings: Any,
                               refresh_evidence: list[tuple[str, str]],
                               source_case_id: str, split_path: Path, output_path: Path,

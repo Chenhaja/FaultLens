@@ -33,6 +33,7 @@ class Telemetry:
         self.empty = False
         self.invalid_trace = False
         self.callee = "database"
+        self.series_count = 1
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,7 +49,7 @@ class Telemetry:
                 elif parsed.path == "/api/traces/trace-1":
                     payload = {"batches": []} if owner.invalid_trace else trace_payload(owner.callee)["data"]
                 elif parsed.path == "/api/v1/series":
-                    payload = {"status": "success", "data": [{"service_name": "checkout", "__name__": "requests_total"}], "warnings": ["incomplete shard"] if owner.warning else []}
+                    payload = {"status": "success", "data": [{"service_name": "checkout", "__name__": f"requests_{index}"} for index in range(owner.series_count)], "warnings": ["incomplete shard"] if owner.warning else []}
                 elif parsed.path == "/loki/api/v1/query_range":
                     payload = {"status": "success", "data": {"resultType": "streams", "result": [{"stream": {"service_name": "checkout"}, "values": [["1700000000000000000", "PRIVATE-123"]]}]}}
                 else:
@@ -250,6 +251,21 @@ def test_manual_refresh_retains_scoped_evidence_without_diagnosis(refresh_app: A
     assert app.client.get("/api/topology/refreshes", params={"scope": "staging", "target": "checkout"}).json() == {"refreshes": []}
 
 
+def test_refresh_keeps_complete_acquired_series_as_evidence_but_limits_mappings(refresh_app: Any) -> None:
+    app, telemetry = refresh_app
+    telemetry.series_count = 3
+    app.start()
+    response = app.client.post("/api/topology/refreshes", json=request_body(
+        sources=["prometheus"], limit=1))
+    assert response.status_code == 201, response.text
+    result = response.json()
+    evidence = read_rows(app, "topology_refresh_evidence")
+    assert len(evidence) == 1
+    assert len(evidence[0]["value"]["data"]) == 3
+    mappings = read_rows(app, "service_mapping_versions")
+    assert len(mappings) == 1
+
+
 @pytest.mark.parametrize("changes", [
     {"target": ""}, {"target": 'checkout\" } || { true'}, {"sources": ["tempo", "tempo"]},
     {"sources": ["arbitrary"]}, {"sources": []}, {"limit": True}, {"limit": 26},
@@ -439,7 +455,7 @@ def test_incomplete_source_is_not_reported_as_complete(refresh_app: Any, source:
 
 def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: Any) -> None:
     from types import SimpleNamespace
-    from faultlens.rcaeval_topology import capture_refresh_artifact, worker_context
+    from faultlens.rcaeval_topology import capture_refresh_artifacts, worker_context
 
     app, telemetry = refresh_app
     app.env["FAULTLENS_TOKENIZER_PATH"] = os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", "D:/Repo/FaultLens/.local/deepseek-v41")
@@ -458,8 +474,9 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
     split = tmp_path / "split.json"
     split.write_text(json.dumps({"splits": {"development": smoke, "validation": [], "test": []}, "smoke": smoke}))
     artifact_path = tmp_path / "refresh-topology.json"
-    artifact = capture_refresh_artifact(pool=Pool(), settings=settings, refresh_id=run["id"],
-        evidence_id=evidence_id, source_case_id=source_id, split_path=split, output_path=artifact_path)
+    artifact = capture_refresh_artifacts(pool=Pool(), settings=settings,
+        refresh_evidence=[(run["id"], evidence_id)], source_case_id=source_id,
+        split_path=split, output_path=artifact_path)
     assert artifact["provenance"]["generation"] == "faultlens-refresh-topology-v1"
     assert artifact["topology"][0]["callee"] == "database"
     assert "database" in worker_context(artifact_path)

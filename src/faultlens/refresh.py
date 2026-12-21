@@ -151,10 +151,6 @@ def _collect(settings: Any, policy: SensitivePolicy, request: RefreshRequest, so
             item = _snapshot(policy, raw, kind="series", query=selector, target="series", start=request.start, end=request.end)
             if not isinstance(item["value"]["data"], list):
                 raise ValueError("invalid series result")
-            if len(item["value"]["data"]) > request.limit:
-                item["value"]["data"] = item["value"]["data"][:request.limit]
-                item["warnings"].append("result_limit_reached")
-                item["completeness"] = "partial"
             outcome["items"].append(item)
         else:
             raw = adapter.query_logs(selector, request.start, request.end, limit=min(request.limit, settings.loki_max_entries))

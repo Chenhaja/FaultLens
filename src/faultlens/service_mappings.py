@@ -1,12 +1,7 @@
 """Append-only service mapping versions and bounded refresh outcomes."""
 from __future__ import annotations
 
-from typing import Any, Iterable
 from uuid import UUID, uuid4
-
-MAX_REFRESH_SOURCES = 32
-MAX_REFRESH_MAPPINGS_PER_SOURCE = 500
-
 
 def append_mapping(
     conn: Any, *, service: str, connection_id: str, scope: str | None,
@@ -94,52 +89,5 @@ def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
         """SELECT * FROM service_mapping_versions WHERE connection_id=%s
            AND scope IS NOT DISTINCT FROM %s ORDER BY recorded_at DESC,id LIMIT %s""",
         (connection_id, scope, limit),
-    ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def persist_refresh(conn: Any, *, connection_id: str, scope: str | None,
-                    outcomes: Iterable[dict[str, Any]]) -> UUID:
-    """Persist bounded outcomes; failures never alter or delete earlier facts."""
-    bounded = list(outcomes)
-    if not bounded or len(bounded) > MAX_REFRESH_SOURCES:
-        raise ValueError("refresh requires 1..32 source outcomes")
-    names = [item.get("source") for item in bounded]
-    if len(set(names)) != len(names) or any(not isinstance(name, str) or not name.strip() for name in names):
-        raise ValueError("refresh source names must be unique and non-empty")
-    run_id = uuid4()
-    conn.execute("INSERT INTO service_mapping_refreshes(id,connection_id,scope) VALUES (%s,%s,%s)",
-                 (run_id, connection_id, scope))
-    for outcome in bounded:
-        source, error = outcome["source"], outcome.get("error")
-        if error is not None:
-            if not isinstance(error, str) or not error.strip():
-                raise ValueError("refresh failure requires a bounded error")
-            conn.execute("INSERT INTO service_mapping_refresh_sources(refresh_id,source,status,error) VALUES (%s,%s,'failed',%s)",
-                         (run_id, source, error[:1000]))
-            continue
-        mappings = outcome.get("mappings")
-        if not isinstance(mappings, list) or len(mappings) > MAX_REFRESH_MAPPINGS_PER_SOURCE:
-            raise ValueError("successful refresh mappings must be a list of at most 500")
-        conn.execute("INSERT INTO service_mapping_refresh_sources(refresh_id,source,status) VALUES (%s,%s,'succeeded')",
-                     (run_id, source))
-        for mapping in mappings:
-            if mapping.get("source") != source:
-                raise ValueError("mapping source differs from refresh source")
-            append_mapping(conn, connection_id=connection_id, scope=scope, **mapping)
-    return run_id
-
-
-def list_refreshes(conn: Any, *, connection_id: str, scope: str | None,
-                   limit: int = 50) -> list[dict[str, Any]]:
-    if not 1 <= limit <= 200:
-        raise ValueError("invalid refresh limit")
-    rows = conn.execute(
-        """SELECT r.id,r.connection_id,r.scope,r.started_at,r.recorded_at,
-                  s.source,s.status,s.error FROM service_mapping_refreshes r
-           JOIN service_mapping_refresh_sources s ON s.refresh_id=r.id
-           WHERE r.connection_id=%s AND r.scope IS NOT DISTINCT FROM %s
-           ORDER BY r.recorded_at DESC,r.id,s.source LIMIT %s""",
-        (connection_id, scope, limit * MAX_REFRESH_SOURCES),
     ).fetchall()
     return [dict(row) for row in rows]
