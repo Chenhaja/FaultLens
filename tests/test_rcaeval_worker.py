@@ -1,5 +1,6 @@
 import json
 import hashlib
+import os
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -10,7 +11,7 @@ from test_conversation_http import Harness, app
 from faultlens.investigations import SUBMIT_REPORT_TOOL
 
 
-def run_case(app, tmp_path, responses, *, max_input_tokens=8192):
+def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifact=None, topology_source_id=None):
     case = tmp_path / "case"
     case.mkdir()
     cid = "re2-ob-" + "4" * 32
@@ -18,16 +19,33 @@ def run_case(app, tmp_path, responses, *, max_input_tokens=8192):
         "system": "Online Boutique", "inject_time": 1700000000,
         "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
     split = tmp_path / "split.json"
-    split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
+    source_id = "re2-ob-" + "5" * 32
+    smoke = [cid, source_id, *["re2-ob-" + f"{i:032x}" for i in range(3, 7)]]
+    split.write_text(json.dumps({"splits": {"development": smoke, "validation": [], "test": []}, "smoke": smoke}))
+    if topology_artifact:
+        artifact_data = json.loads(topology_artifact.read_text())
+        artifact_data["provenance"].update({
+            "source_case_id": topology_source_id or source_id,
+            "trace_sha256": "a" * 64,
+            "observation_start_us": 1,
+            "observation_end_us": 2,
+            "split_sha256": hashlib.sha256(split.read_bytes()).hexdigest(),
+            "generation": "faultlens-refresh-topology-v1",
+        })
+        topology_artifact.write_text(json.dumps(artifact_data))
     app.replies = responses
     app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS=str(max_input_tokens),
         FAULTLENS_MAX_OUTPUT_TOKENS="128", FAULTLENS_MODEL_CONTEXT_TOKENS=str(max_input_tokens + 128),
-        FAULTLENS_TOKEN_RESERVE="1", FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+        FAULTLENS_TOKEN_RESERVE="1", FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768",
+        FAULTLENS_TOKENIZER_PATH=os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", "D:/Repo/FaultLens/.local/deepseek-v41"))
     app.start()
     created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
     iid = created.json()["id"]
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
-        FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
+        FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split),
+        FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm" if topology_artifact else "cold",
+        **({"FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT": str(topology_artifact)}
+           if topology_artifact else {}))
     app.worker()
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -40,6 +58,37 @@ def run_case(app, tmp_path, responses, *, max_input_tokens=8192):
         row = conn.execute("SELECT result FROM rcaeval_case_results WHERE investigation_id=%s", (iid,)).fetchone()
     assert row is not None, (detail, app.log_text())
     return detail, row[0]
+
+
+def test_cold_evaluator_has_no_topology_context(tmp_path: Path, app: Harness):
+    detail, result = run_case(app, tmp_path, [report_reply()])
+    assert detail["status"] == "completed_inconclusive"
+    messages = app.calls[0]["body"]["messages"]
+    context = "\n".join(message.get("content", "") for message in messages)
+    assert "Historical topology (not current evidence)" not in context
+    assert result["topology_condition"] == "cold"
+
+
+@pytest.mark.parametrize("source_digit", ["4", "5", "9"])
+def test_warm_evaluator_receives_case_id_agnostic_topology(tmp_path: Path, app: Harness, source_digit: str):
+    source_id = "re2-ob-" + source_digit * 32
+    artifact = tmp_path / "historical-topology.json"
+    artifact.write_text(json.dumps({
+        "schema_version": 1, "system": "Online Boutique",
+        "topology": [{"caller": "frontend", "callee": "checkout", "observations": 2}],
+        "limitations": ["historical_not_current_evidence"],
+        "provenance": {"source_case_id": "re2-ob-" + "9" * 32},
+    }))
+    detail, result = run_case(app, tmp_path, [report_reply()], topology_artifact=artifact,
+                             topology_source_id=source_id)
+    assert detail["status"] == "completed_inconclusive"
+    messages = app.calls[0]["body"]["messages"]
+    context = "\n".join(message.get("content", "") for message in messages)
+    assert "Historical topology (not current evidence)" in context
+    assert "frontend" in context and "checkout" in context
+    assert source_id not in context
+    assert "provenance" not in context
+    assert result["topology_condition"] == "warm"
 
 
 def report_reply():

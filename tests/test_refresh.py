@@ -5,6 +5,7 @@ Only telemetry and model HTTP endpoints are local scripted substitutes.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -332,10 +333,61 @@ def test_scheduled_cli_runs_same_collection_and_emits_visible_result(refresh_app
     assert history[0]["trigger"] == "scheduled" and history[0]["result"] == result
     assert read_rows(app, "investigations") == []
 
-
 def tool_reply(calls: list[tuple[str, str, dict[str, Any]]]) -> Any:
     return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
         "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}} for call_id, name, arguments in calls]}}]}
+
+
+def test_case_parquet_drives_normal_refresh_to_warm_artifact(refresh_app: Any, tmp_path: Any) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from faultlens.rcaeval_topology_refresh import build_case_artifact
+
+    app, _ = refresh_app
+    app.start()
+    case_dir = tmp_path / "anonymous-case"
+    case_dir.mkdir()
+    source_id = "re2-ob-" + "a" * 32
+    (case_dir / "task.json").write_text(json.dumps({
+        "case_id": source_id, "standard_window": {"start": 1700000000, "end": 1700000060},
+        "label": "DO_NOT_READ_OR_EXPORT", "answer": {"root_cause": "secret-answer"},
+    }))
+    table = pa.table({
+        "traceID": pa.array(["trace-case-1", "trace-case-1", "trace-case-1"], type=pa.large_string()),
+        "spanID": pa.array(["span-root", "span-a", "span-b"], type=pa.large_string()),
+        "parentSpanID": pa.array([None, "span-root", "span-a"], type=pa.large_string()),
+        "serviceName": pa.array(["frontend", "checkout", "database"], type=pa.large_string()),
+        "startTime": pa.array([1700000000000000, 1700000001000000, 1700000002000000], type=pa.int64()),
+        "duration": pa.array([1000000, 1000000, 1000000], type=pa.int64()),
+        "label": ["DO_NOT_READ_OR_EXPORT"] * 3,
+    })
+    traces_path = case_dir / "traces.parquet"
+    pq.write_table(table, traces_path)
+    split_path = tmp_path / "split.json"
+    split_path.write_text(json.dumps({"splits": {"development": [source_id], "validation": [], "test": []}}))
+
+    class Pool:
+        def connection(self) -> Any:
+            return psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row)
+
+    settings = SimpleNamespace(tempo_url=None, tempo_username=None, tempo_password=None,
+        tempo_bearer_token=None, tempo_timeout=2, tempo_max_response=32768, tempo_max_traces=100,
+        allow_egress=True, allow_insecure_monitoring_http=False, prometheus_url=None, loki_url=None,
+        dsn="dbname=faultlens_test", auth_password=None, model_key=None, sensitive_secrets=(),
+        sensitive_fields=(), sensitive_patterns=())
+    artifact_path = tmp_path / "warm.json"
+    artifact = build_case_artifact(case_dir=case_dir, output_path=artifact_path,
+        settings=settings, pool=Pool(), split_path=split_path, limit=10)
+    assert {(edge["caller"], edge["callee"]) for edge in artifact["topology"]} == {
+        ("frontend", "checkout"), ("checkout", "database")}
+    assert artifact["provenance"]["source_case_id"] == source_id
+    assert artifact["provenance"]["trace_sha256"] == __import__("hashlib").sha256(traces_path.read_bytes()).hexdigest()
+    assert artifact["provenance"]["refresh_evidence"]
+    assert "label" not in artifact["provenance"] and "answer" not in artifact["provenance"]
+    assert "DO_NOT_READ_OR_EXPORT" not in artifact_path.read_text()
+    assert "secret-answer" not in artifact_path.read_text()
+    assert len(read_rows(app, "topology_observations")) == 3
+
 
 
 def test_empty_search_is_unknown_and_does_not_erase_history(refresh_app: Any) -> None:
@@ -383,6 +435,70 @@ def test_incomplete_source_is_not_reported_as_complete(refresh_app: Any, source:
     assert result["status"] == "partial", result
     assert result["sources"][source]["status"] == "partial"
     assert result["sources"][source]["error"] == "incomplete_observation"
+
+
+def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: Any) -> None:
+    from types import SimpleNamespace
+    from faultlens.rcaeval_topology import capture_refresh_artifact, worker_context
+
+    app, telemetry = refresh_app
+    app.env["FAULTLENS_TOKENIZER_PATH"] = os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", "D:/Repo/FaultLens/.local/deepseek-v41")
+    app.start()
+    response = app.client.post("/api/topology/refreshes", json=request_body(sources=["tempo"]))
+    assert response.status_code == 201, response.text
+    run = response.json()
+    evidence_id = run["sources"]["tempo"]["evidence_ids"][1]
+    class Pool:
+        def connection(self) -> Any:
+            return psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row)
+    settings = SimpleNamespace(tempo_url=telemetry.url, prometheus_url=telemetry.url, loki_url=telemetry.url)
+    source_id = "re2-ob-" + "1" * 32
+    eval_id = "re2-ob-" + "2" * 32
+    smoke = [source_id, eval_id, *["re2-ob-" + f"{i:032x}" for i in range(3, 7)]]
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"splits": {"development": smoke, "validation": [], "test": []}, "smoke": smoke}))
+    artifact_path = tmp_path / "refresh-topology.json"
+    artifact = capture_refresh_artifact(pool=Pool(), settings=settings, refresh_id=run["id"],
+        evidence_id=evidence_id, source_case_id=source_id, split_path=split, output_path=artifact_path)
+    assert artifact["provenance"]["generation"] == "faultlens-refresh-topology-v1"
+    assert artifact["topology"][0]["callee"] == "database"
+    assert "database" in worker_context(artifact_path)
+    assert source_id not in worker_context(artifact_path)
+    assert artifact["provenance"]["refresh_id"] == run["id"]
+    case_dir = tmp_path / "blind-case"
+    case_dir.mkdir()
+    (case_dir / "task.json").write_text(json.dumps({
+        "case_id": eval_id, "dataset": "re2-ob", "inject_time": 1700000000,
+        "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {},
+    }))
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": [{
+            "id": "report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                "coverage": "historical topology only", "certainty": "inconclusive",
+                "conclusion": "Current trace still required", "evidence": [], "alternatives": ["unknown"],
+                "gaps": ["current evidence unavailable"], "recommendations": ["collect current trace"],
+                "risks": ["historical sample"], "recovery_status": "not verified"})},
+        }]}}]}]
+    created = app.client.post("/api/investigations", json={"question": "blind evaluation", "submission_id": str(uuid4())})
+    assert created.status_code == 202, created.text
+    app.env.update(
+        FAULTLENS_RCAEVAL_INVESTIGATION=created.json()["id"], FAULTLENS_RCAEVAL_CASE=str(case_dir),
+        FAULTLENS_RCAEVAL_ID=eval_id, FAULTLENS_RCAEVAL_SPLIT=str(split),
+        FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm",
+        FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT=str(artifact_path),
+    )
+    app.worker()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        detail = app.client.get(f"/api/investigations/{created.json()['id']}").json()
+        if detail["status"] not in {"queued", "running"}:
+            break
+        threading.Event().wait(0.05)
+    assert detail["status"] == "completed_inconclusive", detail
+    assert any("Historical topology (not current evidence)" in message.get("content", "")
+               for message in app.calls[-1]["body"]["messages"])
+    assert source_id not in json.dumps(app.calls[-1]["body"]["messages"])
+    assert artifact["provenance"]["source_case_id"] == source_id
 
 
 def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(refresh_app: Any) -> None:

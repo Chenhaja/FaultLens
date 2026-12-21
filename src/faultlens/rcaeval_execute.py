@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -102,8 +103,18 @@ def _assert_exclusive_case(dsn: str, investigation_id: str | None) -> None:
 
 
 def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Path,
-                  env: dict[str, str], timeout: float = 930.0) -> list[CaseExecutionResult]:
+                  env: dict[str, str], condition: str = "cold",
+                  topology_artifact: Path | None = None,
+                  timeout: float = 930.0) -> list[CaseExecutionResult]:
     """Submit and execute anonymous cases sequentially using native Worker children."""
+    if condition not in {"cold", "warm"} or (condition == "warm") != (topology_artifact is not None):
+        raise ValueError("invalid evaluator topology condition")
+    if topology_artifact is not None:
+        from faultlens.rcaeval_topology import load_topology_artifact
+        topology_artifact = topology_artifact.resolve(strict=True)
+        artifact = load_topology_artifact(topology_artifact)
+        if artifact["provenance"].get("split_sha256") != hashlib.sha256(split_path.read_bytes()).hexdigest():
+            raise ValueError("topology artifact does not match evaluator freeze")
     url = _safe_url(api_url)
     auth = (env["FAULTLENS_API_USERNAME"], env["FAULTLENS_API_PASSWORD"])
     results: list[CaseExecutionResult] = []
@@ -125,6 +136,9 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
                 "FAULTLENS_RCAEVAL_CASE": str(case_dir),
                 "FAULTLENS_RCAEVAL_ID": case_id,
                 "FAULTLENS_RCAEVAL_SPLIT": str(split_path.resolve(strict=True)),
+                "FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION": condition,
+                **({"FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT": str(topology_artifact)}
+                   if topology_artifact is not None else {}),
             })
             process = subprocess.Popen(
                 [sys.executable, "-s", "-m", "faultlens.supervisor"],
@@ -168,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-url", default=os.environ.get("FAULTLENS_API_URL"), required=os.environ.get("FAULTLENS_API_URL") is None)
     parser.add_argument("--split", type=Path, required=True)
     parser.add_argument("--exports", type=Path, required=True)
+    parser.add_argument("--condition", choices=("cold", "warm"), default="cold")
+    parser.add_argument("--topology-artifact", type=Path)
     parser.add_argument("--run-workers", action="store_true", help="submit cases and run native Workers; may call the configured model")
     parser.add_argument("--exclusive-worker-confirmed", action="store_true",
                         help="confirm all other Worker consumers of this database are stopped")
@@ -175,6 +191,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cases = validate_inputs(args.split, args.exports, dict(os.environ))
         url = _safe_url(args.api_url)
+        if (args.condition == "warm") != (args.topology_artifact is not None):
+            raise ValueError("warm condition requires exactly one topology artifact")
+        if args.topology_artifact is not None:
+            from faultlens.rcaeval_topology import load_topology_payload
+            load_topology_payload(args.topology_artifact)
     except OSError:
         parser.error("evaluator input path could not be read")
     except (ValueError, json.JSONDecodeError) as exc:
@@ -184,7 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.exclusive_worker_confirmed:
         parser.error("--exclusive-worker-confirmed is required before starting evaluator Workers")
-    execute_cases(api_url=url, cases=cases, split_path=args.split, env=dict(os.environ))
+    execute_cases(api_url=url, cases=cases, split_path=args.split, env=dict(os.environ),
+                  condition=args.condition, topology_artifact=args.topology_artifact)
     print("Six frozen smoke cases reached terminal states; inspect persisted anonymous records before separate aggregation.")
     return 0
 

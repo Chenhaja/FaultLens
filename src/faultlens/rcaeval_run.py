@@ -7,6 +7,7 @@ Only the anonymous reader and its results cross into the model conversation.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,8 @@ class EvaluatorRun:
     investigation_id: UUID
     case_dir: Path
     case_id: str
+    condition: str = "cold"
+    topology_path: Path | None = None
 
     @classmethod
     def load(cls, env: Mapping[str, str] | None = None) -> EvaluatorRun | None:
@@ -29,15 +32,36 @@ class EvaluatorRun:
         keys = ("FAULTLENS_RCAEVAL_INVESTIGATION", "FAULTLENS_RCAEVAL_CASE",
                 "FAULTLENS_RCAEVAL_ID", "FAULTLENS_RCAEVAL_SPLIT")
         values = [env.get(key, "") for key in keys]
+        condition = env.get("FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION", "cold")
+        topology_value = env.get("FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT", "")
         if not any(values):
+            if condition != "cold" or topology_value:
+                raise ValueError("topology condition requires evaluator authorization")
             return None
         if not all(values):
             raise ValueError("incomplete evaluator authorization")
+        if condition not in {"cold", "warm"} or bool(topology_value) != (condition == "warm"):
+            raise ValueError("invalid evaluator topology condition")
         identifier, directory, case_id, split_path = values
         if re.fullmatch(r"re2-ob-[0-9a-f]{32}", case_id) is None:
             raise ValueError("invalid anonymous case identity")
         split = json.loads(Path(split_path).read_bytes())
         partitions = split["splits"]
+        if (not isinstance(partitions.get("development"), list)
+                or not isinstance(partitions.get("validation"), list)
+                or not isinstance(partitions.get("test"), list)):
+            raise ValueError("invalid frozen evaluator split")
+        topology_path: Path | None = None
+        if condition == "warm":
+            from faultlens.rcaeval_topology import load_topology_artifact
+            topology_path = Path(topology_value).resolve(strict=True)
+            if not topology_path.is_file() or topology_path.is_symlink():
+                raise ValueError("invalid evaluator topology artifact")
+            artifact = load_topology_artifact(topology_path)
+            if artifact["provenance"].get("generation") != "faultlens-refresh-topology-v1":
+                raise ValueError("Warm evaluator requires a topology produced by FaultLens refresh")
+            if artifact["provenance"].get("split_sha256") != hashlib.sha256(Path(split_path).read_bytes()).hexdigest():
+                raise ValueError("evaluator topology freeze mismatch")
         if (case_id not in partitions["development"]
                 or case_id in partitions["validation"] or case_id in partitions["test"]):
             raise ValueError("evaluator Worker only accepts a development case")
@@ -49,7 +73,8 @@ class EvaluatorRun:
         task = json.loads((root / "task.json").read_bytes())
         if task.get("case_id") != case_id or task.get("dataset") != "re2-ob":
             raise ValueError("anonymous case identity mismatch")
-        return cls(UUID(identifier), root, case_id)
+        return cls(UUID(identifier), root, case_id, condition,
+                   topology_path if condition == "warm" else None)
 
 
 def official_prediction_row(case_id: str, report: dict[str, Any]) -> dict[str, Any]:

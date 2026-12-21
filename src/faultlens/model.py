@@ -15,7 +15,7 @@ from faultlens.tokens import TOKEN_COUNT_METHOD
 logger = logging.getLogger("faultlens.model")
 
 # Separate raw SSE ceiling for the evaluator's single budget-final report request.
-EVALUATOR_FINAL_RESPONSE_BYTES = 1_048_576
+EVALUATOR_FINAL_RESPONSE_BYTES = 4_194_304
 RESPONSE_CAPTURE_MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -321,8 +321,6 @@ async def _request(settings: Settings, messages: list[dict[str, Any]], tools: li
     })
     if estimated_input_tokens + settings.token_reserve > settings.max_input_tokens:
         raise ModelFailure("input_token_limit")
-    if response_limit is not None and not 32768 <= response_limit <= 1_048_576:
-        raise ModelFailure("invalid_model_request")
     max_response = response_limit if response_limit is not None else settings.max_response
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=settings.model_timeout) as client:
         try:

@@ -390,9 +390,9 @@ def test_evaluator_final_report_wire_overhead_uses_separate_bounded_limit(monkey
     wire = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
             + "data: [DONE]\n\n").encode()
     oversized_wire = ("data: " + json.dumps({"choices": [{"index": 0, "delta": {
-        "reasoning_content": "x" * 1_050_000}, "finish_reason": None}]}) + "\n\n"
+        "reasoning_content": "x" * 4_200_000}, "finish_reason": None}]}) + "\n\n"
         + wire.decode()).encode()
-    assert len(arguments.encode()) < 32768 < len(wire) < 1_048_576 < len(oversized_wire)
+    assert len(arguments.encode()) < 32768 < len(wire) < 4_194_304 < len(oversized_wire)
     settings = Settings(
         dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
         model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
@@ -425,7 +425,7 @@ def test_evaluator_final_report_wire_overhead_uses_separate_bounded_limit(monkey
                              evaluator_budget_final=True))
     final_failure = [record for record in caplog.records
                      if getattr(record, "error_code", None) == "response_limit"][-1]
-    assert final_failure.response_bytes_observed > final_failure.response_limit_bytes == 1_048_576
+    assert final_failure.response_bytes_observed > final_failure.response_limit_bytes == 4_194_304
     assert "x" * 5000 not in final_failure.getMessage()
     with pytest.raises(ModelFailure, match="^invalid_model_request$"):
         asyncio.run(complete(settings, messages, tools=tools, evaluator_budget_final=True))

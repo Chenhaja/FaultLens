@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 faultlens-rcaeval-baseline = "faultlens.rcaeval_baseline:main"
 faultlens-rcaeval-run = "faultlens.rcaeval_execute:main"
+faultlens-rcaeval-topology-refresh = "faultlens.rcaeval_topology_refresh:main"
 
 [project.optional-dependencies]
 test = ["pytest==9.2.0", "mypy==2.4.1"]

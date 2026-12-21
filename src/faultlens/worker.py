@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from faultlens import investigations, tcp_tls, http_health, service_mappings, refresh as topology_refresh, topology, rcaeval_run
+from faultlens import investigations, tcp_tls, http_health, service_mappings, refresh as topology_refresh, topology, rcaeval_run, rcaeval_topology
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.config import Settings
@@ -353,6 +353,7 @@ async def run() -> None:
             evaluator_run = evaluator_authorization
             if evaluator_run is not None:
                 evaluator_metrics["case_id"] = evaluator_run.case_id
+                evaluator_metrics["topology_condition"] = evaluator_run.condition
                 evaluator_metrics.update({
                     "decision_rounds": 0, "submit_calls": 0, "compaction_calls": 0,
                     "budget_model_calls": 0, "context_summary_calls": 0,
@@ -386,7 +387,11 @@ async def run() -> None:
                 safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the six read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
                 toolset = [*BENCHMARK_TOOLS, investigations.SUBMIT_REPORT_TOOL]
                 input_count = 0
-                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, use historical context, infer unavailable modalities as empty, or claim live observations. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]
+                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, treat historical topology as current evidence, infer unavailable modalities as empty, or claim live observations. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]
+                if evaluator_run.condition == "warm":
+                    if evaluator_run.topology_path is None:
+                        raise ModelFailure("evaluator_topology_not_authorized")
+                    messages.insert(1, {"role": "system", "content": rcaeval_topology.worker_context(evaluator_run.topology_path)})
                 evaluator_metrics["prompt_sha256"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
                 last_context_snapshot = messages
                 last_request_view = protocol_messages(messages)
