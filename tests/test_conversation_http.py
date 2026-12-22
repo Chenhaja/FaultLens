@@ -168,7 +168,7 @@ class Harness:
             FAULTLENS_SENSITIVE_PATTERNS='["PRIVATE-[0-9]+"]')
         with psycopg.connect(DSN, autocommit=True) as conn:
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
-        self.client = httpx.Client(base_url=self.origin, auth=("test-user", "test-password-secret"), headers={"Origin": self.origin}, timeout=5)
+        self.client = httpx.Client(base_url=self.origin, auth=("test-user", "test-password-secret"), headers={"Origin": self.origin}, timeout=5, trust_env=False)
 
     def start(self, worker: bool = False) -> None:
         """显式迁移并启动真实产品进程。
@@ -209,6 +209,25 @@ class Harness:
         """Start the native Worker, optionally with a test-only entrypoint."""
         self.spawn("worker", ["-c", source] if source is not None else ["-m", "faultlens.worker"])
 
+    def wait_for_worker_startup(self, timeout: float = 15) -> None:
+        """Wait until this test's Worker has registered its execution identity."""
+        deadline = time.monotonic() + timeout
+        worker = self.processes[-1]
+        while time.monotonic() < deadline:
+            if worker.poll() is not None:
+                pytest.fail(self.log_text())
+            try:
+                with psycopg.connect(self.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                    row = conn.execute(
+                        "SELECT child_started FROM worker_runs ORDER BY started_at DESC LIMIT 1"
+                    ).fetchone()
+                if row is not None and row[0]:
+                    return
+            except psycopg.Error:
+                pass
+            threading.Event().wait(0.05)
+        pytest.fail("Worker 启动超时 " + self.log_text())
+
     def create(self) -> str:
         """通过 HTTP 创建会话。
 
@@ -245,12 +264,41 @@ class Harness:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             response = self.client.get(f"/api/conversations/{conversation}")
-            assert response.status_code == 200, response.text
+            assert response.status_code == 200, self.failure_diagnostics(response)
             data: dict[str, Any] = response.json()
             if status is None or (data["turns"] and data["turns"][-1]["status"] == status):
                 return data
             threading.Event().wait(0.05)
         pytest.fail("处理未达到 " + str(status) + " " + self.log_text())
+
+    def failure_diagnostics(self, response: httpx.Response) -> str:
+        """Return sanitized diagnostics for a failed history request."""
+        worker_states: list[dict[str, Any]] = []
+        try:
+            with psycopg.connect(self.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                worker_states = [
+                    {"child_started": row[0], "exited": row[1], "exit_code": row[2], "reconciled": row[3]}
+                    for row in conn.execute(
+                        "SELECT child_started, exited_at IS NOT NULL, exit_code, "
+                        "reconciled_at IS NOT NULL FROM worker_runs ORDER BY started_at DESC"
+                    ).fetchall()
+                ]
+        except psycopg.Error as exc:
+            worker_states = [{"database_error": type(exc).__name__}]
+        secrets = [self.env.get("FAULTLENS_AUTH_PASSWORD"), self.env.get("FAULTLENS_MODEL_API_KEY")]
+        logs = self.log_text()
+        response_text = response.text
+        for secret in (value for value in secrets if value):
+            logs = logs.replace(secret, "<REDACTED>")
+            response_text = response_text.replace(secret, "<REDACTED>")
+        return json.dumps({
+            "status_code": response.status_code,
+            "response": response_text,
+            "request_id": response.headers.get("X-Request-ID"),
+            "worker_states": worker_states,
+            "processes": [process.poll() for process in self.processes],
+            "logs": "\\n".join(logs.splitlines()[-40:]),
+        }, ensure_ascii=False, default=str)
 
     def log_text(self) -> str:
         """读取本测试自己的子进程日志。
@@ -293,7 +341,7 @@ def app(tmp_path: Path) -> Iterator[Harness]:
 
 
 def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
-    """An already migrated schema 31 remains accepted on subsequent migration runs."""
+    """An already migrated schema 30 remains accepted on subsequent migration runs."""
     for _ in range(2):
         result = subprocess.run(
             [sys.executable, "-s", "-m", "faultlens.migrate"],
@@ -301,7 +349,7 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (31,)
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (30,)
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
@@ -755,6 +803,7 @@ def test_total_model_deadline_visible_failure(app: Harness) -> None:
     app.delay = 3
     app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "0.4"
     app.start(worker=True)
+    app.wait_for_worker_startup()
     conversation = app.create()
     started = time.monotonic()
     assert app.send(conversation).status_code == 202

@@ -55,29 +55,6 @@ def test_full_request_text_profile() -> None:
     assert load_tokenizer(DATA).estimate(text_request([{"role": "user", "content": "你好"}])) == 5
 
 
-def test_benchmark_metric_batch_schema_is_supported_by_tokenizer() -> None:
-    """The complete bounded get_metrics tool schema remains token-estimable."""
-    from faultlens.rcaeval_reader import BENCHMARK_TOOLS
-
-    request = text_request([{"role": "user", "content": "Read these metrics."}])
-    request["tools"] = BENCHMARK_TOOLS
-    assert load_tokenizer(DATA).estimate(request) > 0
-
-
-@pytest.mark.parametrize("bound,value", [("minItems", True), ("maxItems", -1), ("minItems", 9)])
-def test_array_item_bounds_reject_invalid_values(bound: str, value: Any) -> None:
-    """Array item bounds accept nonnegative integers in non-inverted ranges only."""
-    from faultlens.rcaeval_reader import BENCHMARK_TOOLS
-
-    request = text_request([{"role": "user", "content": "Read these metrics."}])
-    request["tools"] = deepcopy(BENCHMARK_TOOLS)
-    schema = next(tool["function"]["parameters"] for tool in request["tools"]
-                  if tool["function"]["name"] == "get_metrics")
-    schema["properties"]["metrics"][bound] = value
-    with pytest.raises(ValueError, match="纯文本"):
-        load_tokenizer(DATA).estimate(request)
-
-
 @pytest.mark.parametrize("variant,expected", [
     ("base", 369), ("reasoning", 519), ("body", 519), ("result", 518),
     ("unicode", 371), ("later", 382), ("disabled", 339),

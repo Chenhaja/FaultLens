@@ -117,7 +117,7 @@ def _schema(schema: Any, depth: int = 0) -> None:
     """只接受本票需要的有限嵌套 JSON Schema 子集。"""
     if depth > 32:
         _invalid()
-    _fields(schema, {"type"}, {"description", "properties", "required", "additionalProperties", "items", "enum", "minimum", "maximum", "maxLength", "minItems", "maxItems"})
+    _fields(schema, {"type"}, {"description", "properties", "required", "additionalProperties", "items", "enum", "minimum", "maximum", "maxLength"})
     kind = schema["type"]
     if not isinstance(kind, str) or kind not in {"object", "array", "string", "number", "integer", "boolean", "null"}:
         _invalid()
@@ -125,11 +125,6 @@ def _schema(schema: Any, depth: int = 0) -> None:
         if bound in schema and (kind not in {"integer", "number"} or type(schema[bound]) not in {int, float}):
             _invalid()
     if "maxLength" in schema and (kind != "string" or type(schema["maxLength"]) is not int or schema["maxLength"] < 0):
-        _invalid()
-    for bound in ("minItems", "maxItems"):
-        if bound in schema and (kind != "array" or type(schema[bound]) is not int or schema[bound] < 0):
-            _invalid()
-    if "minItems" in schema and "maxItems" in schema and schema["minItems"] > schema["maxItems"]:
         _invalid()
     if "description" in schema:
         _text(schema["description"])

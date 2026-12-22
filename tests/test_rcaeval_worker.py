@@ -317,7 +317,30 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     assert result[0]["data_revision"] == "3c3e25f3f50a511beb777117b63ead4acb8fdf5a"
 
 
-def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: Path):
+def decision_limit_replies(app: Harness, final_reply):
+    """Respond by request kind so summary timing cannot consume a decision reply."""
+    counts = {"observations": 0, "summaries": 0, "reports": 0}
+
+    def respond(request):
+        tools = request.get("tools", [])
+        if not tools:
+            counts["summaries"] += 1
+            return {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "保留早期调查上下文摘要。"}}]}
+        if tools == [SUBMIT_REPORT_TOOL]:
+            counts["reports"] += 1
+            return final_reply
+        observation = reply("describe_case")
+        observation["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-observe-{counts['observations']}"
+        counts["observations"] += 1
+        return observation
+
+    app.reply = respond
+    return counts
+
+
+@pytest.mark.parametrize("max_input_tokens", [8192, 7168], ids=["without-compaction", "with-compaction"])
+def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: Path, max_input_tokens: int):
     case = tmp_path / "report-only-stop-case"
     case.mkdir()
     cid = "re2-ob-" + "6" * 32
@@ -326,19 +349,10 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
         "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
     split = tmp_path / "report-only-stop-split.json"
     split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
-    responses = []
-    for index in range(29):
-        response = reply("describe_case")
-        response["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-observe-{index}"
-        responses.append(response)
-    responses.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "保留早期调查上下文摘要。"}}]})
-    response = reply("describe_case")
-    response["choices"][0]["message"]["tool_calls"][0]["id"] = "call-observe-29"
-    responses.append(response)
-    responses.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "调查受限。"}}]})
-    app.replies = responses
-    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192",
-        FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="262144",
+    counts = decision_limit_replies(app, {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "调查受限。"}}]})
+    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS=str(max_input_tokens),
+        FAULTLENS_MODEL_CONTEXT_TOKENS=str(max_input_tokens + 128), FAULTLENS_MAX_CONTEXT_BYTES="262144",
         FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
     created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
@@ -353,7 +367,9 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
             break
         time.sleep(.05)
     assert detail["status"] == "failed"
-    assert len(app.calls) == 32 and not app.reply_overflow
+    assert len(app.calls) == 31 + counts["summaries"]
+    assert counts["observations"] == 30 and counts["reports"] == 1
+    assert (counts["summaries"] > 0) == (max_input_tokens < 8192)
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     import psycopg
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -364,10 +380,14 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     assert result["submit_calls"] == 0
     assert result["delivery_status"] == "no_report"
     assert result["termination_reason"] == "final_report_not_submitted"
+    assert result["budget_model_calls"] == 31
+    assert result["compaction_calls"] == counts["summaries"]
+    assert result["total_api_calls"] == len(app.calls)
     assert prediction_count == 0
 
 
-def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path: Path):
+@pytest.mark.parametrize("max_input_tokens", [8192, 7168], ids=["without-compaction", "with-compaction"])
+def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path: Path, max_input_tokens: int):
     case = tmp_path / "round-limit-case"
     case.mkdir()
     cid = "re2-ob-" + "3" * 32
@@ -375,21 +395,12 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
         "system": "Online Boutique", "inject_time": 1700000000, "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
     report = reply("submit_report", coverage="描述受限", certainty="inconclusive", conclusion="无法确定 " + "x" * 5000,
         evidence=[], alternatives=["未知"], gaps=["缺日志"], recommendations=["补充数据"], risks=["未验证"], recovery_status="未知")
-    app.replies = []
-    for index in range(29):
-        observation = reply("describe_case")
-        observation["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-describe-{index}"
-        app.replies.append(observation)
-    app.replies.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "保留早期调查上下文摘要。"}}]})
-    observation = reply("describe_case")
-    observation["choices"][0]["message"]["tool_calls"][0]["id"] = "call-describe-29"
-    app.replies.append(observation)
-    app.replies.append(report)
+    counts = decision_limit_replies(app, report)
     final_wire = report_with_fragmented_sse(report)
     report_arguments = report["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
     assert len(report_arguments.encode()) < 32768 < len(final_wire) < 1_048_576
     app.raw_reply = lambda request_body: final_wire if request_body["tools"] == [SUBMIT_REPORT_TOOL] else None
-    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+    app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS=str(max_input_tokens), FAULTLENS_MODEL_CONTEXT_TOKENS=str(max_input_tokens + 128),
         FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
     created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
@@ -406,7 +417,9 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
             break
         time.sleep(.05)
     assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
-    assert len(app.calls) == 32 and not app.reply_overflow
+    assert len(app.calls) == 31 + counts["summaries"]
+    assert counts["observations"] == 30 and counts["reports"] == 1
+    assert (counts["summaries"] > 0) == (max_input_tokens < 8192)
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     assert app.calls[-1]["body"]["tool_choice"] == {
         "type": "function", "function": {"name": "submit_report"}}
@@ -416,9 +429,10 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
         result = conn.execute("SELECT result FROM rcaeval_case_results WHERE investigation_id=%s", (iid,)).fetchone()[0]
     assert result["decision_rounds"] == 30
     assert result["submit_calls"] == 1
-    assert result["total_api_calls"] == 32
-    assert result["compaction_calls"] == 1
-    assert len(result["model_call_events"]) == 32
+    assert result["total_api_calls"] == 31 + counts["summaries"]
+    assert result["budget_model_calls"] == 31
+    assert result["compaction_calls"] == counts["summaries"]
+    assert len(result["model_call_events"]) == len(app.calls)
     assert result["model_call_events"][-1]["final_submission"] is True
     assert result["model_call_events"][-1]["response_tool_names"] == ["submit_report"]
     assert result["budget_trigger"] == "decision_round_limit"
