@@ -464,7 +464,7 @@ async def run() -> None:
                             raise ModelFailure("investigation_not_running")
                         if evaluator_run is not None:
                             request_payload = {"model": settings.model_name, "messages": candidate,
-                                               "tools": tools, "stream": True,
+                                               "tools": tools if tools is not None else [], "stream": True,
                                                "thinking": {"type": settings.thinking},
                                                "max_tokens": settings.max_output_tokens}
                             tool_choice: str | dict[str, Any] | None = None

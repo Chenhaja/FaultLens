@@ -83,7 +83,8 @@ def test_worker_can_request_distinct_metrics_in_one_bounded_tool_call(app: Harne
     assert metric_results[0]["after_inject"] == {"mean": 4., "max": 5.}
     assert result["termination_reason"] == "report_submitted"
     assert result["total_api_calls"] == 2
-    assert result["tool_calls"] == 2
+    assert result["tool_calls"] == 1
+    assert result["submit_calls"] == 1
     assert not app.reply_overflow
 
 
@@ -354,10 +355,14 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     split = tmp_path / "report-only-stop-split.json"
     split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     responses = []
-    for index in range(30):
+    for index in range(29):
         response = reply("describe_case")
         response["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-observe-{index}"
         responses.append(response)
+    responses.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "保留早期调查上下文摘要。"}}]})
+    response = reply("describe_case")
+    response["choices"][0]["message"]["tool_calls"][0]["id"] = "call-observe-29"
+    responses.append(response)
     responses.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "调查受限。"}}]})
     app.replies = responses
     app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS="8192",
@@ -376,7 +381,7 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
             break
         time.sleep(.05)
     assert detail["status"] == "failed"
-    assert len(app.calls) == 31 and not app.reply_overflow
+    assert len(app.calls) == 32 and not app.reply_overflow
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     import psycopg
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -399,10 +404,14 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     report = reply("submit_report", coverage="描述受限", certainty="inconclusive", conclusion="无法确定 " + "x" * 5000,
         evidence=[], alternatives=["未知"], gaps=["缺日志"], recommendations=["补充数据"], risks=["未验证"], recovery_status="未知")
     app.replies = []
-    for index in range(30):
+    for index in range(29):
         observation = reply("describe_case")
         observation["choices"][0]["message"]["tool_calls"][0]["id"] = f"call-describe-{index}"
         app.replies.append(observation)
+    app.replies.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "保留早期调查上下文摘要。"}}]})
+    observation = reply("describe_case")
+    observation["choices"][0]["message"]["tool_calls"][0]["id"] = "call-describe-29"
+    app.replies.append(observation)
     app.replies.append(report)
     final_wire = report_with_fragmented_sse(report)
     report_arguments = report["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
@@ -425,7 +434,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
             break
         time.sleep(.05)
     assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
-    assert len(app.calls) == 31 and not app.reply_overflow
+    assert len(app.calls) == 32 and not app.reply_overflow
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     assert app.calls[-1]["body"]["tool_choice"] == {
         "type": "function", "function": {"name": "submit_report"}}
@@ -435,8 +444,9 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
         result = conn.execute("SELECT result FROM rcaeval_case_results WHERE investigation_id=%s", (iid,)).fetchone()[0]
     assert result["decision_rounds"] == 30
     assert result["submit_calls"] == 1
-    assert result["total_api_calls"] == 31
-    assert len(result["model_call_events"]) == 31
+    assert result["total_api_calls"] == 32
+    assert result["compaction_calls"] == 1
+    assert len(result["model_call_events"]) == 32
     assert result["model_call_events"][-1]["final_submission"] is True
     assert result["model_call_events"][-1]["response_tool_names"] == ["submit_report"]
     assert result["budget_trigger"] == "decision_round_limit"
