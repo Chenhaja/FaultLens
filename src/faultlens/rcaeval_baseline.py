@@ -13,7 +13,7 @@ from typing import Any, Iterable
 
 from faultlens.rcaeval_data import REFERENCE_REVISION, SPLIT_VERSION
 
-OFFICIAL_TOOLS = ["describe_case", "list_metrics", "get_metric", "get_metrics", "search_logs",
+OFFICIAL_TOOLS = ["describe_case", "list_metrics", "get_metric", "search_logs",
                   "trace_summary", "call_graph", "submit_report"]
 
 

@@ -488,7 +488,7 @@ def test_old_tool_payload_becomes_explicit_read_reference_card() -> None:
 
 def test_prepare_context_preserves_historical_evaluator_tool_results_without_read_tool() -> None:
     toolset = [{"type": "function", "function": {"name": name}} for name in (
-        "describe_case", "list_metrics", "get_metric", "get_metrics", "search_logs", "trace_summary", "call_graph",
+        "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph",
     )]
     messages: list[dict[str, Any]] = []
     for index in range(8):

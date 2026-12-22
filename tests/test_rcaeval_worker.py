@@ -11,18 +11,13 @@ from test_conversation_http import Harness, app
 from faultlens.investigations import SUBMIT_REPORT_TOOL
 
 
-def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifact=None, topology_source_id=None,
-             with_metrics=False):
+def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifact=None, topology_source_id=None):
     case = tmp_path / "case"
     case.mkdir()
     cid = "re2-ob-" + "4" * 32
-    files = {"metrics": "metrics.csv"} if with_metrics else {}
-    if with_metrics:
-        (case / "metrics.csv").write_text("time,cart_cpu,cart_latency-50,cart_latency-90\n"
-                                          "1699999999,1,1,2\n1700000000,3,1,4\n1700000001,5,1,8\n")
     (case / "task.json").write_text(json.dumps({"case_id": cid, "dataset": "re2-ob", "schema_version": 1,
         "system": "Online Boutique", "inject_time": 1700000000,
-        "standard_window": {"start": 1699999400, "end": 1700000600}, "files": files}))
+        "standard_window": {"start": 1699999400, "end": 1700000600}, "files": {}}))
     split = tmp_path / "split.json"
     source_id = "re2-ob-" + "5" * 32
     smoke = [cid, source_id, *["re2-ob-" + f"{i:032x}" for i in range(3, 7)]]
@@ -63,29 +58,6 @@ def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifa
         row = conn.execute("SELECT result FROM rcaeval_case_results WHERE investigation_id=%s", (iid,)).fetchone()
     assert row is not None, (detail, app.log_text())
     return detail, row[0]
-
-
-def test_worker_can_request_distinct_metrics_in_one_bounded_tool_call(app: Harness, tmp_path: Path):
-    batch = reply("get_metrics", metrics=[
-        {"name": "cart_cpu", "start": 1699999900, "end": 1700000100, "points": 2},
-        {"name": "cart_latency", "start": 1699999900, "end": 1700000100, "points": 2},
-    ])
-    detail, result = run_case(app, tmp_path, [batch, report_reply()], with_metrics=True)
-
-    assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
-    assert [tool["function"]["name"] for tool in app.calls[0]["body"]["tools"]].count("get_metrics") == 1
-    tool_results = [message for message in app.calls[1]["body"]["messages"] if message.get("role") == "tool"]
-    assert len(tool_results) == 1
-    metric_results = json.loads(tool_results[0]["content"])["metrics"]
-    assert [item["name"] for item in metric_results] == ["cart_cpu", "cart_latency"]
-    assert metric_results[0]["series"] == [[1699999999., 1.], [1700000000., 4.]]
-    assert metric_results[0]["before_inject"] == {"mean": 1., "max": 1.}
-    assert metric_results[0]["after_inject"] == {"mean": 4., "max": 5.}
-    assert result["termination_reason"] == "report_submitted"
-    assert result["total_api_calls"] == 2
-    assert result["tool_calls"] == 1
-    assert result["submit_calls"] == 1
-    assert not app.reply_overflow
 
 
 def test_cold_evaluator_has_no_topology_context(tmp_path: Path, app: Harness):
@@ -305,7 +277,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
         time.sleep(.05)
     assert app.calls, str(detail) + app.log_text()
     for call in app.calls:
-        assert {t['function']['name'] for t in call['body']['tools']} == {'describe_case', 'list_metrics', 'get_metric', 'get_metrics', 'search_logs', 'trace_summary', 'call_graph', 'submit_report'}
+        assert {t['function']['name'] for t in call['body']['tools']} == {'describe_case', 'list_metrics', 'get_metric', 'search_logs', 'trace_summary', 'call_graph', 'submit_report'}
         assert 'PRIVATE_' not in json.dumps(call['body'])
     assert "at most one tool call in each assistant response" not in app.calls[0]["body"]["messages"][0]["content"]
     assert detail['status'] == 'completed_inconclusive', detail
@@ -341,7 +313,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     assert result[0]["termination_reason"] == "report_submitted"
     assert result[0]["model"] == "deepseek-flash"
     assert result[0]["prompt_sha256"]
-    assert result[0]["tools"] == ["describe_case", "list_metrics", "get_metric", "get_metrics", "search_logs", "trace_summary", "call_graph", "submit_report"]
+    assert result[0]["tools"] == ["describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph", "submit_report"]
     assert result[0]["data_revision"] == "3c3e25f3f50a511beb777117b63ead4acb8fdf5a"
 
 

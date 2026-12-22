@@ -38,12 +38,6 @@ BENCHMARK_TOOLS = [
     _tool("list_metrics", "Metric suffixes by service, or full names for one service.", _SERVICE),
     _tool("get_metric", "Metric bucket means and before/after statistics; Unix seconds within the standard window.",
           {"name": _STRING, **_WINDOW, "points": {"type": "integer", "minimum": 1, "maximum": 120}}, ("name",)),
-    _tool("get_metrics", "Read up to eight distinct metrics in one interaction. Each item has its own time window and point count.",
-          {"metrics": {"type": "array", "minItems": 1, "maxItems": 8,
-                        "items": {"type": "object", "properties": {
-                            "name": _STRING, **_WINDOW,
-                            "points": {"type": "integer", "minimum": 1, "maximum": 120}},
-                            "required": ["name"], "additionalProperties": False}}}, ("metrics",)),
     _tool("search_logs", "Grouped log counts. Pattern is case-insensitive literal text or literal alternatives separated by |, not arbitrary regex.",
           {**_SERVICE, **_WINDOW, "pattern": _STRING,
            "limit": {"type": "integer", "minimum": 1, "maximum": 50}}),
@@ -56,7 +50,6 @@ BENCHMARK_TOOL_NAMES = frozenset(t["function"]["name"] for t in BENCHMARK_TOOLS)
 _ARGUMENTS = {
     "describe_case": frozenset(), "list_metrics": frozenset({"service"}),
     "get_metric": frozenset({"name", "start", "end", "points"}),
-    "get_metrics": frozenset({"metrics"}),
     "search_logs": frozenset({"service", "pattern", "start", "end", "limit"}),
     "trace_summary": frozenset({"service", "start", "end", "top_k"}),
     "call_graph": frozenset(),
@@ -253,33 +246,12 @@ class CaseReader:
                 raise _Invalid
             if type(arguments) is not dict or set(arguments) - _ARGUMENTS[name]:
                 raise _Invalid
-            if name == "get_metrics":
-                requests = arguments.get("metrics")
-                if type(requests) is not list or not 1 <= len(requests) <= 8:
+            for key, value in arguments.items():
+                if key in ("name", "service", "pattern"):
+                    if type(value) is not str or not 1 <= len(value) <= 200:
+                        raise _Invalid
+                elif type(value) is not int:
                     raise _Invalid
-                names: set[str] = set()
-                for request in requests:
-                    if type(request) is not dict or set(request) - {"name", "start", "end", "points"}:
-                        raise _Invalid
-                    metric_name = request.get("name")
-                    if type(metric_name) is not str or not 1 <= len(metric_name) <= 200 or metric_name in names:
-                        raise _Invalid
-                    names.add(metric_name)
-                    if any(type(v) is not int for k, v in request.items() if k != "name"):
-                        raise _Invalid
-                    if "points" in request and not 1 <= request["points"] <= 120:
-                        raise _Invalid
-                    start = request.get("start", self._window["start"])
-                    end = request.get("end", self._window["end"])
-                    if not self._window["start"] <= start < end <= self._window["end"]:
-                        raise _Invalid
-            else:
-                for key, value in arguments.items():
-                    if key in ("name", "service", "pattern"):
-                        if type(value) is not str or not 1 <= len(value) <= 200:
-                            raise _Invalid
-                    elif type(value) is not int:
-                        raise _Invalid
             if name == "list_metrics" and "service" in arguments and not re.fullmatch(r"[A-Za-z0-9_.-]+", arguments["service"]):
                 raise _Invalid
             for key, maximum in (("points", 120), ("limit", 50), ("top_k", 100)):
@@ -294,8 +266,7 @@ class CaseReader:
                                         or any(not p for p in pattern.split("|"))):
                 raise _Invalid
             handlers: dict[str, Callable[..., dict[str, Any]]] = {"describe_case": self._describe, "list_metrics": self._list_metrics,
-                        "get_metric": self._get_metric, "get_metrics": self._get_metrics,
-                        "search_logs": self._search_logs,
+                        "get_metric": self._get_metric, "search_logs": self._search_logs,
                         "trace_summary": self._trace_summary, "call_graph": self._call_graph}
             return _bounded(handlers[name](**arguments))
         except _Invalid:
@@ -328,15 +299,6 @@ class CaseReader:
             svc, _, indicator = name.partition("_")
             grouped[svc].append(indicator)
         return {"metrics_by_service": dict(grouped)}
-
-    def _get_metrics(self, metrics: list[dict[str, Any]]) -> dict[str, Any]:
-        results = [self._get_metric(**request) for request in metrics]
-        result = {"metrics": results}
-        if any(item.get("partial") is True or bool(item.get("warnings")) for item in results):
-            result["partial"] = True
-        if len(json.dumps(result, ensure_ascii=True, allow_nan=False).encode()) > MAX_OUTPUT_BYTES:
-            return {"error": "result exceeds output limit", "truncated": True}
-        return result
 
     def _get_metric(self, name: str, start: int | None = None, end: int | None = None, points: int = 40) -> dict[str, Any]:
         names, table = self._load("metrics")
