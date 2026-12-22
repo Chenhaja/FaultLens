@@ -68,10 +68,74 @@ def test_search_logs_and_trace_summary_report_limit_truncation(blind):
     assert traces["truncated"] is True
 
 
-def test_schemas_expose_exactly_six_tools():
-    expected = {"describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph"}
+def test_metric_batch_preserves_each_metric_request_semantics(blind):
+    reader = CaseReader(blind, CASE_ID)
+    batch = reader.dispatch("get_metrics", {"metrics": [
+        {"name": "cart_cpu", "start": 900, "end": 1100, "points": 2},
+        {"name": "cart_latency", "start": 999, "end": 1001, "points": 1},
+    ]})
+
+    assert batch == {"metrics": [
+        {"name": "cart_cpu", "series": [[999., 1.], [1000., 4.]],
+         "before_inject": {"mean": 1., "max": 1.}, "after_inject": {"mean": 4., "max": 5.}},
+        {"name": "cart_latency", "series": [[999., 3.]],
+         "before_inject": {"mean": 2., "max": 2.}, "after_inject": {"mean": 4., "max": 4.}},
+    ]}
+
+
+def test_metric_batch_rejects_duplicate_names_and_out_of_bounds_requests(blind):
+    reader = CaseReader(blind, CASE_ID)
+    for requests in (
+        [{"name": "cart_cpu"}, {"name": "cart_cpu", "points": 2}],
+        [{"name": "cart_cpu", "points": 121}],
+        [{"name": "cart_cpu", "start": 300}],
+        [{"name": "cart_cpu"}] * 9,
+        [],
+    ):
+        result = reader.dispatch("get_metrics", {"metrics": requests})
+        assert result == {"error": "tool or arguments not permitted"}
+
+
+def test_metric_batch_is_all_or_nothing_when_aggregate_output_exceeds_cap(blind, monkeypatch):
+    import faultlens.rcaeval_reader as module
+
+    monkeypatch.setattr(module, "MAX_OUTPUT_BYTES", 220)
+    result = CaseReader(blind, CASE_ID).dispatch("get_metrics", {"metrics": [
+        {"name": "cart_cpu"}, {"name": "cart_latency"},
+    ]})
+    assert result == {"error": "result exceeds output limit", "truncated": True}
+    assert len(json.dumps(result, allow_nan=False).encode()) <= 220
+
+
+def test_metric_batch_keeps_partial_and_unavailable_distinctions(blind):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(pa.table({"time": ["999", "bad", "1001"], "cart_cpu": [1., 99., 5.],
+                             "cart_latency-50": [1., 1., 1.], "cart_latency-90": [2., 4., 8.]}),
+                   blind / "metrics.parquet")
+    result = CaseReader(blind, CASE_ID).dispatch("get_metrics", {"metrics": [
+        {"name": "cart_cpu"}, {"name": "cart_latency"},
+    ]})
+    assert result["partial"] is True
+    assert result["metrics"][0]["partial"] is True
+    assert result["metrics"][0]["warnings"]
+    assert result["metrics"][1]["partial"] is True
+    pq.write_table(pa.table({"time": ["bad", "also-bad"], "cart_cpu": [1., 2.],
+                             "cart_latency-50": [1., 1.], "cart_latency-90": [2., 4.]}),
+                   blind / "metrics.parquet")
+    assert CaseReader(blind, CASE_ID).dispatch("get_metrics", {"metrics": [
+        {"name": "cart_cpu"}, {"name": "cart_latency"},
+    ]})["status"] == "unavailable"
+
+
+def test_schemas_expose_exactly_seven_tools():
+    expected = {"describe_case", "list_metrics", "get_metric", "get_metrics", "search_logs", "trace_summary", "call_graph"}
     assert set(BENCHMARK_TOOL_NAMES) == expected
-    assert len(BENCHMARK_TOOLS) == 6
+    assert len(BENCHMARK_TOOLS) == 7
+    schema = next(tool["function"] for tool in BENCHMARK_TOOLS if tool["function"]["name"] == "get_metrics")
+    assert schema["parameters"]["additionalProperties"] is False
+    assert schema["parameters"]["properties"]["metrics"]["maxItems"] == 8
     for tool in BENCHMARK_TOOLS:
         assert tool["type"] == "function"
         assert tool["function"]["name"] in expected

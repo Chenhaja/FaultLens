@@ -368,10 +368,10 @@ async def run() -> None:
                     raise ModelFailure("evaluator_investigation_not_owned")
                 from faultlens.rcaeval_reader import BENCHMARK_TOOLS, CaseReader
                 evaluator_reader = CaseReader(evaluator_run.case_dir, evaluator_run.case_id)
-                safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the six read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
+                safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the seven read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
                 toolset = [*BENCHMARK_TOOLS, investigations.SUBMIT_REPORT_TOOL]
                 input_count = 0
-                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, treat historical topology as current evidence, infer unavailable modalities as empty, or claim live observations. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]
+                messages = [{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, treat historical topology as current evidence, infer unavailable modalities as empty, or claim live observations. Only use the seven presented read-only case tools, then submit one final report."}, *safe_context]
                 if evaluator_run.condition == "warm":
                     if evaluator_run.topology_path is None:
                         raise ModelFailure("evaluator_topology_not_authorized")
