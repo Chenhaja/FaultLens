@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+from faultlens.tool_pipeline import CallState, ToolCall, execute_call, validate_arguments
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
 
 
@@ -49,3 +49,20 @@ def test_pipeline_runs_valid_call_and_keeps_exception_private():
     assert call.result == {"status": "failed", "error_code": "tool_execution_failed"}
     assert "secret" not in str(call.result)
     assert [event.state for event in events] == [CallState.PENDING, CallState.RUNNING, CallState.FAILED]
+
+def test_schema_validation_enforces_bounds_used_by_rcaeval_toolsets():
+    registry = ToolRegistry([AgentTool(
+        "metric", {"type": "function", "function": {"name": "metric", "parameters": {"type": "object", "properties": {
+            "points": {"type": "integer", "minimum": 1, "maximum": 120},
+        }, "required": ["points"], "additionalProperties": False}}}, lambda **_: None,
+    )])
+    toolset = ToolSet("rcaeval", frozenset({"metric"}))
+
+    validate_arguments(registry, toolset, "metric", {"points": 120})
+    for value in (0, 121, True):
+        try:
+            validate_arguments(registry, toolset, "metric", {"points": value})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("tool schema bounds must be enforced before execution")

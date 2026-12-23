@@ -67,11 +67,23 @@ def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
     if kind == "array":
         return isinstance(value, list) and all(_valid(item, schema.get("items", {})) for item in value)
     if kind == "string":
-        return isinstance(value, str) and ("enum" not in schema or value in schema["enum"])
+        return (
+            isinstance(value, str)
+            and ("enum" not in schema or value in schema["enum"])
+            and ("maxLength" not in schema or len(value) <= schema["maxLength"])
+        )
     if kind == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
+        return (
+            isinstance(value, int) and not isinstance(value, bool)
+            and ("minimum" not in schema or value >= schema["minimum"])
+            and ("maximum" not in schema or value <= schema["maximum"])
+        )
     if kind == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and ("minimum" not in schema or value >= schema["minimum"])
+            and ("maximum" not in schema or value <= schema["maximum"])
+        )
     if kind == "boolean":
         return isinstance(value, bool)
     if kind == "null":
