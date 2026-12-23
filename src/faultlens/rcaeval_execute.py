@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import httpx
 
+from faultlens.rcaeval_paths import eval_data_root, tracked_split_path
+
 
 _REQUIRED_ENV = (
     "FAULTLENS_DATABASE_DSN", "FAULTLENS_MODEL_URL", "FAULTLENS_MODEL_NAME",
@@ -180,8 +182,9 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-url", default=os.environ.get("FAULTLENS_API_URL"), required=os.environ.get("FAULTLENS_API_URL") is None)
-    parser.add_argument("--split", type=Path, required=True)
-    parser.add_argument("--exports", type=Path, required=True)
+    parser.add_argument("--split", type=Path, default=tracked_split_path())
+    parser.add_argument("--exports", type=Path,
+                        default=eval_data_root() / "re2-ob-v3" / "exports")
     parser.add_argument("--condition", choices=("cold", "warm"), default="cold")
     parser.add_argument("--topology-artifact", type=Path)
     parser.add_argument("--run-workers", action="store_true", help="submit cases and run native Workers; may call the configured model")

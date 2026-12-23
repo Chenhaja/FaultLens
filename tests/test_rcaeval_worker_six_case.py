@@ -13,10 +13,12 @@ from faultlens.rcaeval_baseline import run_baseline
 from faultlens.rcaeval_execute import execute_cases, validate_inputs
 
 
-FIXTURE_DIR = Path(__file__).resolve().parents[1] / ".local" / "rcaeval-v3"
+from faultlens.rcaeval_paths import eval_data_root, tracked_split_path
+
+FIXTURE_DIR = eval_data_root() / "re2-ob-v3"
 FREEZE_DIR = FIXTURE_DIR
 EXPORT_DIR = FIXTURE_DIR / "exports"
-SPLIT_PATH = FREEZE_DIR / "split.json"
+SPLIT_PATH = tracked_split_path()
 _PRIVATE_FIXTURES_AVAILABLE = (
     SPLIT_PATH.is_file()
     and (FREEZE_DIR / "inventory.private.json").is_file()

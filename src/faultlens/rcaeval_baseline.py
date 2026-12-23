@@ -9,9 +9,11 @@ from pathlib import Path
 import platform
 import re
 import tempfile
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from faultlens.rcaeval_data import REFERENCE_REVISION, SPLIT_VERSION
+from faultlens.rcaeval_paths import ensure_eval_directories, rcaeval_root, tracked_split_path
 
 OFFICIAL_TOOLS = ["describe_case", "list_metrics", "get_metric", "search_logs",
                   "trace_summary", "call_graph", "submit_report"]
@@ -178,10 +180,16 @@ def _load_official_score(answers_path: Path, prediction_rows: list[dict[str, Any
     if len(selected) != 6 or {row.get("case_id") for row in selected} != set(case_ids):
         raise ValueError("official answer set does not match the fixed smoke selection")
     import importlib
+    import sys
+    scorer_root = rcaeval_root()
+    if str(scorer_root) not in sys.path:
+        sys.path.insert(0, str(scorer_root))
     try:
         scorer = importlib.import_module("RCAEval.agent.predictions")
     except ImportError as exc:
-        raise RuntimeError("pinned RCAEval scorer is unavailable in this interpreter") from exc
+        raise RuntimeError(
+            "pinned RCAEval scorer is unavailable; configure RCAEVAL_ROOT or install it in this interpreter"
+        ) from exc
     with tempfile.TemporaryDirectory(prefix="faultlens-rcaeval-", dir=temporary_dir) as temporary:
         predictions_path = Path(temporary) / "predictions.jsonl"
         predictions_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n"
@@ -256,17 +264,32 @@ def run_baseline(*, dsn: str, split_path: Path, answers_path: Path, output_path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsn", default=os.environ.get("FAULTLENS_DATABASE_DSN"))
-    parser.add_argument("--split", type=Path, required=True)
-    parser.add_argument("--answers", type=Path, required=True, help="evaluator-private official answers JSONL")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--split", type=Path, default=tracked_split_path())
+    parser.add_argument("--answers", type=Path, default=None,
+                        help="evaluator-private official answers JSONL")
+    parser.add_argument("--output", type=Path, default=None,
+                        help="new baseline result JSON path")
     parser.add_argument("--model", default=os.environ.get("FAULTLENS_MODEL", "unknown"))
     parser.add_argument("--prompt-sha256", default="unknown")
     parser.add_argument("--code-revision", default=os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"))
     args = parser.parse_args(argv)
     if not args.dsn:
         parser.error("--dsn or FAULTLENS_DATABASE_DSN is required")
-    run_baseline(dsn=args.dsn, split_path=args.split, answers_path=args.answers,
-                 output_path=args.output, metadata={"model": args.model,
+    ensure_eval_directories()
+    answers_path = args.answers or (
+        ensure_eval_directories()[0] / "re2-ob-v3" / "answers.smoke.private.jsonl"
+    )
+    output_path = args.output or (
+        ensure_eval_directories()[1] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        / "baseline.json"
+    )
+    if not answers_path.is_file():
+        parser.error("evaluator-private answers file is unavailable")
+    if output_path.exists():
+        parser.error("baseline output already exists; choose a fresh run path")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    run_baseline(dsn=args.dsn, split_path=args.split, answers_path=answers_path,
+                 output_path=output_path, metadata={"model": args.model,
                  "prompt_sha256": args.prompt_sha256, "code_revision": args.code_revision})
     return 0
 

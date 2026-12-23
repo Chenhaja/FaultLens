@@ -11,18 +11,21 @@ from uuid import uuid4
 
 import pytest
 
+from faultlens.rcaeval_paths import eval_data_root, project_root, rcaeval_root, tracked_split_path
+
 # RCAEval source and scorer-only dependencies live outside the app/test environment.
-SOURCE_ROOT = Path("D:/Repo/FaultLens/.claude/worktrees/integration-rcaeval-topology/src")
-SCORER_ROOT = Path("D:/Repo/RCAEval")
-SCORER_DEPS = Path("C:/Users/chen/AppData/Local/Temp/rcaeval-scorer-deps")
+SOURCE_ROOT = project_root() / "src"
+SCORER_ROOT = rcaeval_root()
+SCORER_DEPS = Path(os.environ.get(
+    "RCAEVAL_DEPS", "C:/Users/chen/AppData/Local/Temp/rcaeval-scorer-deps"))
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from test_conversation_http import Harness, app
 
 
-CASE_DIR = Path("D:/FaultLens-eval-cache/re2ob-blind-feasibility-v2")
-SPLIT_PATH = Path("D:/FaultLens-eval-cache/re2ob-freeze-v2/split.json")
+CASE_DIR = eval_data_root() / "re2-ob-v3" / "exports" / "case-01"
+SPLIT_PATH = tracked_split_path()
 
 
 def tool_call(name: str, arguments: dict) -> dict:
