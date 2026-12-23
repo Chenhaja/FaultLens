@@ -85,6 +85,16 @@ def validate_tool_call(registry: ToolRegistry, toolset: ToolSet, name: str, argu
 def build_registry(*declarations: AgentTool) -> ToolRegistry:
     return ToolRegistry(declarations)
 
+
+def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> ToolSet:
+    """Create a flow's explicit selection from its configured advertisements."""
+    names = tuple(schema.get("function", {}).get("name") for schema in schemas)
+    if any(not isinstance(tool_name, str) or not tool_name for tool_name in names):
+        raise ValueError(f"ToolSet {name} contains a schema without a function name")
+    if len(set(names)) != len(names):
+        raise ValueError(f"ToolSet {name} contains duplicate tool names")
+    return ToolSet(name, frozenset(names))
+
 # Flow policy is explicit and inert.  Adding a declaration does not alter any set.
 CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))
 INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({

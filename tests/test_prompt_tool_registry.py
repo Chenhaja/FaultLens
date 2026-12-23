@@ -1,5 +1,8 @@
 from faultlens.prompt import CORE_SYSTEM_PROMPT, assemble_prompt, narrow_toolset_for_report
-from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet, validate_tool_call
+from faultlens.tool_registry import (
+    AgentTool, ToolRegistry, ToolSet, validate_tool_call,
+    CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET,
+)
 
 
 def schema(name):
@@ -33,4 +36,33 @@ def test_registry_is_declarative_and_toolset_gates_calls():
         pass
     else:
         raise AssertionError("out-of-set tool call was accepted")
+    assert called == []
+
+
+def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
+    registry = ToolRegistry([AgentTool(name, schema(name), lambda **_: None) for name in
+                             ("create_investigation", "prometheus_query", "describe_case")])
+    assert CHAT_TOOLSET.tool_names == frozenset({"create_investigation"})
+    assert "prometheus_query" in INVESTIGATION_TOOLSET.tool_names
+    assert "describe_case" in RCA_EVAL_TOOLSET.tool_names
+    assert CHAT_TOOLSET.schemas(registry) == [schema("create_investigation")]
+
+
+def test_validation_rejects_wrong_arguments_before_executor_and_unknown_registry_name():
+    called = []
+    registry = ToolRegistry([AgentTool("allowed", schema("allowed"), lambda **_: called.append(1))])
+    toolset = ToolSet("limited", frozenset({"allowed"}))
+    for name in ("missing",):
+        try:
+            validate_tool_call(registry, toolset, name, {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unknown tool was accepted")
+    try:
+        validate_tool_call(registry, toolset, "allowed", [])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-object arguments were accepted")
     assert called == []
