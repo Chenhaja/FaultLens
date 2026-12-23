@@ -39,3 +39,15 @@ def test_latest_migration_removes_only_tool_name_check_and_is_registered():
     assert '"031_remove_tool_name_check.sql"' in migrate_source
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert '"migrations/031_remove_tool_name_check.sql"' in pyproject
+
+
+def test_lifecycle_migration_is_the_next_registered_schema_version():
+    migration = ROOT / "migrations" / "032_tool_call_lifecycle.sql"
+    assert migration.is_file()
+    sql = migration.read_text(encoding="utf-8").lower()
+    assert "investigation_tool_lifecycle" in sql
+    assert "'pending','running','completed','failed','unknown'" in sql
+    migrate_source = (ROOT / "src" / "faultlens" / "migrate.py").read_text(encoding="utf-8")
+    assert '"032_tool_call_lifecycle.sql"' in migrate_source
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"migrations/032_tool_call_lifecycle.sql"' in pyproject
