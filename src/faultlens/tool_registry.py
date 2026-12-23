@@ -78,9 +78,60 @@ def validate_tool_call(registry: ToolRegistry, toolset: ToolSet, name: str, argu
     tool = registry.get(name)
     if not isinstance(arguments, dict):
         raise ValueError("tool arguments must be an object")
-    # JSON Schema validation remains the domain's responsibility; this seam only
-    # prevents unknown/out-of-set calls before an executor can run.
+    parameters = tool.schema.get("function", {}).get("parameters", {})
+    _validate_schema_value(arguments, parameters, "arguments")
     return tool
+
+
+def _validate_schema_value(value: Any, schema: Mapping[str, Any], path: str) -> None:
+    """Validate the JSON Schema subset used by model-facing tool declarations."""
+    expected = schema.get("type")
+    matches = {
+        "object": lambda item: isinstance(item, dict),
+        "array": lambda item: isinstance(item, list),
+        "string": lambda item: isinstance(item, str),
+        "integer": lambda item: type(item) is int,
+        "number": lambda item: type(item) in (int, float),
+        "boolean": lambda item: isinstance(item, bool),
+        "null": lambda item: item is None,
+    }
+    if expected in matches and not matches[expected](value):
+        raise ValueError(f"{path} must be {expected}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path} is not an allowed value")
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        missing = set(schema.get("required", ())) - value.keys()
+        if missing:
+            raise ValueError(f"{path} is missing required properties: {sorted(missing)}")
+        if schema.get("additionalProperties") is False:
+            extra = value.keys() - properties.keys()
+            if extra:
+                raise ValueError(f"{path} has unknown properties: {sorted(extra)}")
+        for key, item in value.items():
+            child_schema = properties.get(key)
+            if child_schema is not None:
+                _validate_schema_value(item, child_schema, f"{path}.{key}")
+    elif isinstance(value, list):
+        item_schema = schema.get("items")
+        if isinstance(item_schema, Mapping):
+            for index, item in enumerate(value):
+                _validate_schema_value(item, item_schema, f"{path}[{index}]")
+    elif isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            raise ValueError(f"{path} is shorter than allowed")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            raise ValueError(f"{path} is longer than allowed")
+    if type(value) in (int, float):
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ValueError(f"{path} is below minimum")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise ValueError(f"{path} exceeds maximum")
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise ValueError(f"{path} has too few items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            raise ValueError(f"{path} has too many items")
 
 def build_registry(*declarations: AgentTool) -> ToolRegistry:
     return ToolRegistry(declarations)

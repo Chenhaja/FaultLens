@@ -749,6 +749,7 @@ async def run() -> None:
                     "rcaeval" if evaluator_run is not None else "investigation", toolset,
                 )
                 try:
+                    active_toolset.validate(tool_registry)
                     for tool_call in calls:
                         call_arguments = json.loads(tool_call["function"]["arguments"])
                         validate_tool_call(

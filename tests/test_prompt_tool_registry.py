@@ -6,7 +6,7 @@ from faultlens.prompt import (
 )
 from faultlens.tool_registry import (
     AgentTool, ToolRegistry, ToolSet, validate_tool_call,
-    CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET,
+    CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET, toolset_for_schemas,
 )
 
 
@@ -93,6 +93,18 @@ def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
     assert CHAT_TOOLSET.schemas(registry) == [schema("create_investigation")]
 
 
+def test_active_toolset_is_built_from_flow_configuration_and_checked_against_registry():
+    registry = ToolRegistry([
+        AgentTool(name, schema(name), lambda **_: None)
+        for name in ("create_investigation", "read_context_message", "describe_case")
+    ])
+    configured = [schema("create_investigation"), schema("read_context_message")]
+    active = toolset_for_schemas("chat", configured)
+    active.validate(registry)
+    assert active.tool_names == frozenset({"create_investigation", "read_context_message"})
+    assert "describe_case" not in active.tool_names
+
+
 def test_worker_registry_aggregates_real_declarations_with_callable_entries():
     from faultlens.worker import _worker_tool_registry
 
@@ -108,6 +120,30 @@ def test_worker_registry_aggregates_real_declarations_with_callable_entries():
     assert all(callable(declaration.executor) for declaration in registry.declarations())
     assert all(declaration.schema["function"]["name"] == declaration.name
                for declaration in registry.declarations())
+
+
+def test_validation_rejects_schema_invalid_arguments_before_executor():
+    called = []
+    declared = {
+        "type": "function", "function": {"name": "allowed", "parameters": {
+            "type": "object", "properties": {
+                "count": {"type": "integer", "minimum": 1},
+                "mode": {"type": "string", "enum": ["safe", "fast"]},
+            }, "required": ["count", "mode"], "additionalProperties": False,
+        }},
+    }
+    registry = ToolRegistry([AgentTool("allowed", declared, lambda **_: called.append(1))])
+    toolset = ToolSet("limited", frozenset({"allowed"}))
+    assert validate_tool_call(registry, toolset, "allowed", {"count": 2, "mode": "safe"})
+    for arguments in ({"count": 0, "mode": "safe"}, {"count": 2, "mode": "unsafe"},
+                      {"count": 2, "mode": "safe", "extra": True}, {"mode": "safe"}):
+        try:
+            validate_tool_call(registry, toolset, "allowed", arguments)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"schema-invalid arguments were accepted: {arguments}")
+    assert called == []
 
 
 def test_validation_rejects_wrong_arguments_before_executor_and_unknown_registry_name():
