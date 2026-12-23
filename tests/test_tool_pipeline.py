@@ -1,20 +1,51 @@
+from __future__ import annotations
+
 import asyncio
-from faultlens.tool_pipeline import CallState, ExecutionMode, ToolCall, execute_batch
+
+from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
 
 
-def test_batch_preserves_order_and_partial_failures():
-    async def executor(call):
-        await asyncio.sleep(0)
-        if call.name == "bad": raise RuntimeError("nope")
-        return call.name
-    async def run():
-        return await execute_batch([
-            ToolCall("1", "a", {}, ExecutionMode.CONCURRENT),
-            ToolCall("2", "bad", {}, ExecutionMode.CONCURRENT),
-            ToolCall("3", "c", {}, ExecutionMode.SERIAL),
-        ], executor, concurrency_limit=2)
-    result = asyncio.run(run())
-    assert [c.call_id for c in result.calls] == ["1", "2", "3"]
-    assert result.calls[0].state is CallState.COMPLETED
-    assert result.calls[1].state is CallState.FAILED
-    assert result.calls[2].result == "c"
+def test_pipeline_validates_schema_before_executor_and_emits_lifecycle():
+    events = []
+    invoked = []
+    schema = {"type": "function", "function": {"name": "lookup", "parameters": {
+        "type": "object", "properties": {"count": {"type": "integer"}},
+        "required": ["count"], "additionalProperties": False,
+    }}}
+    registry = ToolRegistry([AgentTool("lookup", schema, lambda **kwargs: invoked.append(kwargs))])
+    toolset = ToolSet("test", frozenset({"lookup"}))
+    call = ToolCall("call-1", "lookup", {})
+
+    async def exercise():
+        await execute_call(call, registry, toolset, lambda c: asyncio.sleep(0), record=events.append)
+
+    asyncio.run(exercise())
+
+    assert call.state is CallState.FAILED
+    assert call.result == {"status": "failed", "error_code": "invalid_arguments"}
+    assert [event.state for event in events] == [CallState.PENDING, CallState.FAILED]
+    assert invoked == []
+
+
+def test_pipeline_runs_valid_call_and_keeps_exception_private():
+    events = []
+    registry = ToolRegistry([AgentTool("lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}, lambda: None)])
+    call = ToolCall("call-2", "lookup", {})
+
+    async def exercise():
+        await execute_call(call, registry, ToolSet("test", frozenset({"lookup"})),
+                           lambda _: fail(), record=events.append)
+
+    async def unused():
+        pass
+
+    async def fail():
+        raise RuntimeError("secret provider response")
+
+    asyncio.run(exercise())
+
+    assert call.state is CallState.FAILED
+    assert call.result == {"status": "failed", "error_code": "tool_execution_failed"}
+    assert "secret" not in str(call.result)
+    assert [event.state for event in events] == [CallState.PENDING, CallState.RUNNING, CallState.FAILED]

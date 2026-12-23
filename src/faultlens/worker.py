@@ -28,6 +28,8 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
+from faultlens.tool_pipeline import validate_arguments
+from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
@@ -718,6 +720,21 @@ async def run() -> None:
                     model_round += 1
                     continue
                 calls = response["choices"][0]["message"]["tool_calls"]
+                # Gate every model call against the exact schemas advertised for this turn.
+                declarations = [
+                    AgentTool(item["function"]["name"], item, lambda **_: None, owner="worker-turn")
+                    for item in toolset
+                ]
+                registry = ToolRegistry(declarations)
+                active_set = ToolSet("worker-turn", frozenset(registry.names()))
+                try:
+                    for item in calls:
+                        validate_arguments(
+                            registry, active_set, item["function"]["name"],
+                            json.loads(item["function"]["arguments"]),
+                        )
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ModelFailure("invalid_investigation_tool_arguments") from exc
                 if evaluator_run is not None:
                     from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
                     denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
@@ -732,6 +749,13 @@ async def run() -> None:
                 if pending_tool_call is None:
                     investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round)
                 pending_tool_call = agent_message
+                with pool.connection() as conn:
+                    conn.execute(
+                        "UPDATE investigation_tool_lifecycle SET state='running',updated_at=now() "
+                        "WHERE investigation_id=%s AND model_round=%s AND call_id=ANY(%s) "
+                        "AND state IN ('pending','unknown')",
+                        (identifier, model_round, [item["id"] for item in calls]),
+                    )
                 call = calls[0]
                 name = call["function"]["name"]
                 try:

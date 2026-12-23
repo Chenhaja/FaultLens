@@ -1,14 +1,27 @@
-"""Shared, domain-neutral Tool Execution Pipeline primitives."""
+"""Shared Tool Execution Pipeline lifecycle and validation primitives."""
 from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
+
+from faultlens.tool_registry import ToolRegistry, ToolSet, validate_tool_call
+
 
 class CallState(str, Enum):
-    PENDING = "pending"; RUNNING = "running"; COMPLETED = "completed"; FAILED = "failed"; UNKNOWN = "unknown"
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
 class ExecutionMode(str, Enum):
-    SERIAL = "serial"; CONCURRENT = "concurrent"; CONDITIONAL = "conditional"
+    SERIAL = "serial"
+    CONCURRENT = "concurrent"
+    CONDITIONAL = "conditional"
+
 
 @dataclass
 class ToolCall:
@@ -20,18 +33,105 @@ class ToolCall:
     result: Any = None
     error: str | None = None
 
+
 @dataclass(frozen=True)
 class PipelineResult:
     calls: tuple[ToolCall, ...]
 
+
+@dataclass(frozen=True)
+class LifecycleRecord:
+    call_id: str
+    name: str
+    arguments: Mapping[str, Any]
+    state: CallState
+    result: Any = None
+
+
 Executor = Callable[[ToolCall], Awaitable[Any]]
+Recorder = Callable[[LifecycleRecord], None]
+
+
+def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
+    kind = schema.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return False
+        required = schema.get("required", [])
+        props = schema.get("properties", {})
+        if any(key not in value for key in required):
+            return False
+        if schema.get("additionalProperties") is False and set(value) - set(props):
+            return False
+        return all(key not in props or _valid(item, props[key]) for key, item in value.items())
+    if kind == "array":
+        return isinstance(value, list) and all(_valid(item, schema.get("items", {})) for item in value)
+    if kind == "string":
+        return isinstance(value, str) and ("enum" not in schema or value in schema["enum"])
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "null":
+        return value is None
+    return True
+
+
+def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any):
+    tool = validate_tool_call(registry, toolset, name, arguments)
+    parameters = tool.schema.get("function", {}).get("parameters", {})
+    if not _valid(arguments, parameters):
+        raise ValueError("invalid tool arguments")
+    return tool
+
+
+def _record(call: ToolCall, recorder: Recorder | None) -> None:
+    if recorder is not None:
+        recorder(LifecycleRecord(call.call_id, call.name, dict(call.arguments), call.state, call.result))
+
+
+async def execute_call(
+    call: ToolCall,
+    registry: ToolRegistry,
+    toolset: ToolSet,
+    executor: Executor,
+    *,
+    record: Recorder | None = None,
+) -> ToolCall:
+    """Validate and run one logical call, recording every externally visible state."""
+    _record(call, record)
+    try:
+        validate_arguments(registry, toolset, call.name, call.arguments)
+    except (ValueError, TypeError):
+        call.state = CallState.FAILED
+        call.result = {"status": "failed", "error_code": "invalid_arguments"}
+        _record(call, record)
+        return call
+    call.state = CallState.RUNNING
+    _record(call, record)
+    try:
+        call.result = await executor(call)
+        call.state = CallState.COMPLETED
+    except asyncio.CancelledError:
+        call.state = CallState.UNKNOWN
+        _record(call, record)
+        raise
+    except Exception:
+        call.state = CallState.FAILED
+        call.result = {"status": "failed", "error_code": "tool_execution_failed"}
+    _record(call, record)
+    return call
+
 
 async def execute_batch(calls: Sequence[ToolCall], executor: Executor, *, concurrency_limit: int = 4) -> PipelineResult:
-    """Execute one model response's batch, preserving input order and partial success."""
+    """Execute a homogeneous batch, preserving order and partial success."""
     if concurrency_limit < 1:
         raise ValueError("concurrency_limit must be positive")
     calls = list(calls)
     semaphore = asyncio.Semaphore(concurrency_limit)
+
     async def run(call: ToolCall) -> None:
         call.state = CallState.RUNNING
         try:
@@ -41,9 +141,10 @@ async def execute_batch(calls: Sequence[ToolCall], executor: Executor, *, concur
         except asyncio.CancelledError:
             call.state = CallState.UNKNOWN
             raise
-        except Exception as exc:
+        except Exception:
             call.state = CallState.FAILED
-            call.error = str(exc)
+            call.result = {"status": "failed", "error_code": "tool_execution_failed"}
+
     index = 0
     while index < len(calls):
         concurrent = calls[index].mode == ExecutionMode.CONCURRENT

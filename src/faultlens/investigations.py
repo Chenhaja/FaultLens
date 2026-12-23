@@ -1100,6 +1100,12 @@ def claim(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, worker
             "RETURNING id,conversation_id,source_message_id,model_context,draft,pending_tool_call,model_round,supplement_seq,pending_supplement_request_id",
             (worker_run_id, investigation_id, job_id, worker_run_id),
         ).fetchone()
+        if row is not None and row["pending_tool_call"] is not None:
+            conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state='unknown',updated_at=now() "
+                "WHERE investigation_id=%s AND model_round=%s AND state='running'",
+                (investigation_id, row["model_round"]),
+            )
         return dict(row) if row is not None else None
 
 
@@ -1121,6 +1127,17 @@ def save_pending_tool_call(pool: ConnectionPool[Any], investigation_id: UUID, jo
             ).fetchone()
             if row is None:
                 raise ValueError("调查工具检查点身份已失效")
+            for item in call["tool_calls"]:
+                function = item.get("function", {})
+                try:
+                    arguments = json.loads(function.get("arguments", "{}"))
+                except (TypeError, ValueError):
+                    arguments = {}
+                conn.execute(
+                    "INSERT INTO investigation_tool_lifecycle(investigation_id,model_round,call_id,tool_name,arguments,state) "
+                    "VALUES (%s,%s,%s,%s,%s,'pending') ON CONFLICT (investigation_id,model_round,call_id) DO NOTHING",
+                    (investigation_id, model_round, item.get("id", ""), function.get("name", "unknown"), Jsonb(arguments)),
+                )
             if request_id is not None:
                 conn.execute(
                     "UPDATE investigation_supplements SET status='included',inclusion_model_round=%s,status_reason=NULL "
@@ -1154,6 +1171,23 @@ def save_repair_transition(pool: ConnectionPool[Any], investigation_id: UUID, jo
                 )
 
 
+def set_tool_lifecycle(pool: ConnectionPool[Any], investigation_id: UUID, model_round: int,
+                       call_id: str, state: str, result: Any = None) -> None:
+    """Advance one durable logical-call lifecycle without changing domain execution."""
+    if state not in {"running", "completed", "failed", "unknown"}:
+        raise ValueError("invalid tool lifecycle state")
+    with pool.connection() as conn:
+        row = conn.execute(
+            "UPDATE investigation_tool_lifecycle SET state=%s,result=%s,updated_at=now() "
+            "WHERE investigation_id=%s AND model_round=%s AND call_id=%s "
+            "AND state IN ('pending','running','unknown') RETURNING call_id",
+            (state, Jsonb(result) if result is not None else None,
+             investigation_id, model_round, call_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("tool lifecycle identity or transition mismatch")
+
+
 def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], call_id: str, supplement_seq: int = 0) -> None:
     """Commit tool result context and its appended supplement cursor atomically."""
     with pool.connection() as conn:
@@ -1166,6 +1200,12 @@ def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_
             ).fetchone()
             if row is None:
                 raise ValueError("调查工具结果检查点身份不匹配")
+            conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state='completed',updated_at=now() "
+                "WHERE investigation_id=%s AND model_round=(SELECT model_round-1 FROM investigations WHERE id=%s) "
+                "AND call_id=%s AND state IN ('pending','running','unknown')",
+                (investigation_id, investigation_id, call_id),
+            )
 
 
 
@@ -1185,6 +1225,12 @@ def save_tool_batch_transition(pool: ConnectionPool[Any], investigation_id: UUID
                            if isinstance(pending, dict) else [])
             if pending_ids != call_ids:
                 raise ValueError("调查工具批次检查点身份不匹配")
+            conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state='completed',updated_at=now() "
+                "WHERE investigation_id=%s AND model_round=(SELECT model_round FROM investigations WHERE id=%s) "
+                "AND call_id=ANY(%s) AND state IN ('pending','running','unknown')",
+                (investigation_id, investigation_id, call_ids),
+            )
             updated = conn.execute(
                 "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,"
                 "model_round=model_round+1,supplement_seq=GREATEST(supplement_seq,%s) "
