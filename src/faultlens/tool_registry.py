@@ -1,0 +1,106 @@
+"""Declarative Agent Tool registry and explicit flow ToolSets.
+
+Registration is deliberately inert: this module never performs I/O or dispatches
+calls. Domain owners provide a schema and executor; callers choose a ToolSet.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Mapping
+
+Executor = Callable[..., Any]
+
+@dataclass(frozen=True)
+class AgentTool:
+    name: str
+    schema: Mapping[str, Any]
+    executor: Executor
+    owner: str = ""
+
+    def advertisement(self) -> Mapping[str, Any]:
+        return self.schema
+
+class ToolRegistry:
+    def __init__(self, declarations: Iterable[AgentTool] = ()) -> None:
+        self._tools: dict[str, AgentTool] = {}
+        for declaration in declarations:
+            self.register(declaration)
+
+    def register(self, tool: AgentTool) -> None:
+        if not tool.name or tool.schema.get("function", {}).get("name") != tool.name:
+            raise ValueError("tool declaration name and schema do not match")
+        if tool.name in self._tools:
+            raise ValueError(f"duplicate tool declaration: {tool.name}")
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> AgentTool:
+        try:
+            return self._tools[name]
+        except KeyError as exc:
+            raise ValueError(f"unknown tool: {name}") from exc
+
+    def names(self) -> frozenset[str]:
+        return frozenset(self._tools)
+
+    def declarations(self) -> tuple[AgentTool, ...]:
+        return tuple(self._tools.values())
+
+    def schemas(self, names: Iterable[str] | None = None) -> list[Mapping[str, Any]]:
+        selected = self.names() if names is None else frozenset(names)
+        unknown = selected - self.names()
+        if unknown:
+            raise ValueError(f"unknown tools: {sorted(unknown)}")
+        return [self._tools[name].advertisement() for name in self._tools if name in selected]
+
+@dataclass(frozen=True)
+class ToolSet:
+    name: str
+    tool_names: frozenset[str]
+
+    def validate(self, registry: ToolRegistry) -> None:
+        unknown = self.tool_names - registry.names()
+        if unknown:
+            raise ValueError(f"ToolSet {self.name} contains unknown tools: {sorted(unknown)}")
+
+    def schemas(self, registry: ToolRegistry) -> list[Mapping[str, Any]]:
+        self.validate(registry)
+        return registry.schemas(self.tool_names)
+
+    def contains(self, name: str) -> bool:
+        return name in self.tool_names
+
+    def require(self, name: str) -> None:
+        if name not in self.tool_names:
+            raise ValueError(f"tool outside ToolSet {self.name}: {name}")
+
+def validate_tool_call(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any) -> AgentTool:
+    toolset.require(name)
+    tool = registry.get(name)
+    if not isinstance(arguments, dict):
+        raise ValueError("tool arguments must be an object")
+    # JSON Schema validation remains the domain's responsibility; this seam only
+    # prevents unknown/out-of-set calls before an executor can run.
+    return tool
+
+def build_registry(*declarations: AgentTool) -> ToolRegistry:
+    return ToolRegistry(declarations)
+
+# Flow policy is explicit and inert.  Adding a declaration does not alter any set.
+CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))
+INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
+    "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
+    "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
+    "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
+    "tcp_tls_check", "http_health_check", "ask_user", "submit_service_mapping", "submit_report",
+}))
+RCAEval_TOOLSET = ToolSet("rcaeval", frozenset({
+    "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph", "submit_report",
+}))
+# Conventional spelling for callers that do not use the acronym's casing.
+RCA_EVAL_TOOLSET = RCAEval_TOOLSET
+
+def declaration_from_schema(schema: Mapping[str, Any], executor: Executor, *, owner: str = "") -> AgentTool:
+    name = schema.get("function", {}).get("name")
+    if not isinstance(name, str) or not name:
+        raise ValueError("tool schema has no function name")
+    return AgentTool(name=name, schema=schema, executor=executor, owner=owner)
