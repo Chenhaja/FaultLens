@@ -93,6 +93,8 @@ def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
 
 def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any):
     tool = validate_tool_call(registry, toolset, name, arguments)
+    if not tool.schema_validation:
+        return tool
     parameters = tool.schema.get("function", {}).get("parameters", {})
     if not _valid(arguments, parameters):
         raise ValueError("invalid tool arguments")
@@ -111,8 +113,14 @@ async def execute_call(
     executor: Executor,
     *,
     record: Recorder | None = None,
+    defer_settlement: bool = False,
 ) -> ToolCall:
-    """Validate and run one logical call, recording every externally visible state."""
+    """Validate and run one logical call, recording every externally visible state.
+
+    ``defer_settlement`` is used by domain-owned executors: the shared pipeline
+    admits and marks a call running, while the domain later commits its safe
+    result and asks the persistence boundary to settle the lifecycle.
+    """
     _record(call, record)
     try:
         validate_arguments(registry, toolset, call.name, call.arguments)
@@ -125,7 +133,8 @@ async def execute_call(
     _record(call, record)
     try:
         call.result = await executor(call)
-        call.state = CallState.COMPLETED
+        if not defer_settlement:
+            call.state = CallState.COMPLETED
     except asyncio.CancelledError:
         call.state = CallState.UNKNOWN
         _record(call, record)

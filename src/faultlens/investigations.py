@@ -142,6 +142,12 @@ def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int
             context = list(row["model_context"])
             context.append(assistant_message)
             conn.execute("UPDATE investigations SET model_context=%s,waiting_question=%s,pending_tool_call=NULL,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id))
+            conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state='completed',result=%s,updated_at=now() "
+                "WHERE investigation_id=%s AND model_round=(SELECT model_round FROM investigations WHERE id=%s) "
+                "AND call_id=%s AND state IN ('pending','running','unknown')",
+                (Jsonb({"status": "waiting_user", "question_id": question_id}), investigation_id, investigation_id, call_id),
+            )
     return question_id
 
 
@@ -1081,7 +1087,22 @@ def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
                 row["status"] = "cancelling"
             if row["status"] in {"cancelling", "cancelled"}:
                 conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason='investigation_cancelled',request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (investigation_id,))
+                conn.execute(
+                    "UPDATE investigation_tool_lifecycle SET state='unknown',result=%s,updated_at=now() "
+                    "WHERE investigation_id=%s AND state IN ('pending','running')",
+                    (Jsonb({"status": "cancelled", "error_code": "investigation_cancelled"}), investigation_id),
+                )
             return dict(row)
+
+
+def set_pending_tool_lifecycle_unknown(pool: ConnectionPool[Any], investigation_id: UUID) -> None:
+    """Settle outstanding logical calls when an owned attempt is cancelled."""
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE investigation_tool_lifecycle SET state='unknown',result=%s,updated_at=now() "
+            "WHERE investigation_id=%s AND state IN ('pending','running')",
+            (Jsonb({"status": "cancelled", "error_code": "investigation_cancelled"}), investigation_id),
+        )
 
 
 def is_cancelled(pool: ConnectionPool[Any], investigation_id: UUID) -> bool:
@@ -1171,52 +1192,108 @@ def save_repair_transition(pool: ConnectionPool[Any], investigation_id: UUID, jo
                 )
 
 
+def _lifecycle_from_messages(messages: list[dict[str, Any]], call_id: str) -> tuple[str, dict[str, Any]]:
+    """Derive only a safe terminal envelope from the tool response message."""
+    for message in reversed(messages):
+        if message.get("role") != "tool" or message.get("tool_call_id") != call_id:
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+            except (TypeError, ValueError):
+                parsed = None
+        else:
+            parsed = content
+        if isinstance(parsed, dict):
+            status = parsed.get("status")
+            if status == "cancelled":
+                return "unknown", {"status": "cancelled", "error_code": "investigation_cancelled"}
+            if status in {"failed", "denied", "rejected"}:
+                return "failed", {"status": "failed", "error_code": str(parsed.get("error_code", "tool_execution_failed"))}
+            if status == "unknown":
+                return "unknown", {"status": "unknown", "error_code": "tool_outcome_unknown"}
+            return "completed", parsed
+        return "completed", {"status": "completed"}
+    return "completed", {"status": "completed"}
+
+
+def _settle_lifecycle_rows(conn: Any, investigation_id: UUID, model_round: int,
+                           call_ids: list[str], messages: list[dict[str, Any]],
+                           explicit: dict[str, tuple[str, Any]] | None = None) -> None:
+    """Settle every logical ID in a checkpoint transaction with safe results."""
+    for call_id in call_ids:
+        state, result = (explicit or {}).get(call_id, _lifecycle_from_messages(messages, call_id))
+        if state not in {"completed", "failed", "unknown"}:
+            raise ValueError("invalid terminal tool lifecycle state")
+        updated = conn.execute(
+            "UPDATE investigation_tool_lifecycle SET state=%s,result=%s,updated_at=now() "
+            "WHERE investigation_id=%s AND model_round=%s AND call_id=%s "
+            "AND state IN ('pending','running','unknown')",
+            (state, Jsonb(result), investigation_id, model_round, call_id),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("logical tool lifecycle record is missing")
+
+
 def set_tool_lifecycle(pool: ConnectionPool[Any], investigation_id: UUID, model_round: int,
                        call_id: str, state: str, result: Any = None) -> None:
     """Advance one durable logical-call lifecycle without changing domain execution."""
     if state not in {"running", "completed", "failed", "unknown"}:
         raise ValueError("invalid tool lifecycle state")
     with pool.connection() as conn:
-        row = conn.execute(
-            "UPDATE investigation_tool_lifecycle SET state=%s,result=%s,updated_at=now() "
-            "WHERE investigation_id=%s AND model_round=%s AND call_id=%s "
-            "AND state IN ('pending','running','unknown') RETURNING call_id",
-            (state, Jsonb(result) if result is not None else None,
-             investigation_id, model_round, call_id),
-        ).fetchone()
-        if row is None:
-            raise ValueError("tool lifecycle identity or transition mismatch")
+        with conn.transaction():
+            row = conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state=%s,result=%s,updated_at=now() "
+                "WHERE investigation_id=%s AND model_round=%s AND call_id=%s "
+                "AND ((state='pending' AND %s IN ('running','failed','unknown')) "
+                "OR (state IN ('running','unknown') AND %s IN ('running','completed','failed','unknown'))) "
+                "RETURNING call_id",
+                (state, Jsonb(result) if result is not None else None,
+                 investigation_id, model_round, call_id, state, state),
+            ).fetchone()
+            if row is None:
+                raise ValueError("tool lifecycle identity or transition mismatch")
 
 
-def save_tool_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, messages: list[dict[str, Any]], call_id: str, supplement_seq: int = 0) -> None:
-    """Commit tool result context and its appended supplement cursor atomically."""
+def save_tool_transition(
+    pool: ConnectionPool[Any], investigation_id: UUID, job_id: int,
+    messages: list[dict[str, Any]], call_id: str, supplement_seq: int = 0,
+    *, lifecycle_state: str | None = None, lifecycle_result: Any = None,
+) -> None:
+    """Commit one tool result and settle its logical lifecycle atomically."""
     with pool.connection() as conn:
         with conn.transaction():
             row = conn.execute(
-                "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,model_round=model_round+1,supplement_seq=GREATEST(supplement_seq,%s) "
-                "WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call->'tool_calls'->0->>'id'=%s "
-                "RETURNING id",
-                (Jsonb(messages), supplement_seq, investigation_id, job_id, call_id),
+                "SELECT model_round FROM investigations "
+                "WHERE id=%s AND job_id=%s AND status='running' "
+                "AND pending_tool_call->'tool_calls'->0->>'id'=%s FOR UPDATE",
+                (investigation_id, job_id, call_id),
             ).fetchone()
             if row is None:
                 raise ValueError("调查工具结果检查点身份不匹配")
-            conn.execute(
-                "UPDATE investigation_tool_lifecycle SET state='completed',updated_at=now() "
-                "WHERE investigation_id=%s AND model_round=(SELECT model_round-1 FROM investigations WHERE id=%s) "
-                "AND call_id=%s AND state IN ('pending','running','unknown')",
-                (investigation_id, investigation_id, call_id),
-            )
-
+            state, result = (lifecycle_state, lifecycle_result) if lifecycle_state is not None else _lifecycle_from_messages(messages, call_id)
+            _settle_lifecycle_rows(conn, investigation_id, row["model_round"], [call_id], messages,
+                                   {call_id: (state, result)})
+            updated = conn.execute(
+                "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,model_round=model_round+1,"
+                "supplement_seq=GREATEST(supplement_seq,%s) WHERE id=%s AND job_id=%s AND status='running' "
+                "AND pending_tool_call->'tool_calls'->0->>'id'=%s RETURNING id",
+                (Jsonb(messages), supplement_seq, investigation_id, job_id, call_id),
+            ).fetchone()
+            if updated is None:
+                raise ValueError("调查工具结果检查点身份不匹配")
 
 
 def save_tool_batch_transition(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int,
                                messages: list[dict[str, Any]], call_ids: list[str],
-                               supplement_seq: int = 0) -> None:
-    """Commit one complete assistant tool batch and its ordered results."""
+                               supplement_seq: int = 0,
+                               *, lifecycle_results: dict[str, tuple[str, Any]] | None = None) -> None:
+    """Commit a complete assistant batch and settle every logical ID independently."""
     with pool.connection() as conn:
         with conn.transaction():
             row = conn.execute(
-                "SELECT pending_tool_call FROM investigations "
+                "SELECT pending_tool_call,model_round FROM investigations "
                 "WHERE id=%s AND job_id=%s AND status='running' FOR UPDATE",
                 (investigation_id, job_id),
             ).fetchone()
@@ -1225,12 +1302,7 @@ def save_tool_batch_transition(pool: ConnectionPool[Any], investigation_id: UUID
                            if isinstance(pending, dict) else [])
             if pending_ids != call_ids:
                 raise ValueError("调查工具批次检查点身份不匹配")
-            conn.execute(
-                "UPDATE investigation_tool_lifecycle SET state='completed',updated_at=now() "
-                "WHERE investigation_id=%s AND model_round=(SELECT model_round FROM investigations WHERE id=%s) "
-                "AND call_id=ANY(%s) AND state IN ('pending','running','unknown')",
-                (investigation_id, investigation_id, call_ids),
-            )
+            _settle_lifecycle_rows(conn, investigation_id, row["model_round"], call_ids, messages, lifecycle_results)
             updated = conn.execute(
                 "UPDATE investigations SET model_context=%s,pending_tool_call=NULL,"
                 "model_round=model_round+1,supplement_seq=GREATEST(supplement_seq,%s) "
@@ -1254,6 +1326,11 @@ def fail(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, code: s
         with conn.transaction():
             updated = conn.execute("UPDATE investigations SET status='failed',failure_code=%s,failure_message=%s,draft=%s WHERE id=%s AND job_id=%s AND status='running' RETURNING id", (code, "调查未能交付有效报告（" + code + "）", Jsonb(draft) if draft is not None else None, investigation_id, job_id)).fetchone()
             if updated is not None:
+                conn.execute(
+                    "UPDATE investigation_tool_lifecycle SET state='failed',result=%s,updated_at=now() "
+                    "WHERE investigation_id=%s AND state IN ('pending','running','unknown')",
+                    (Jsonb({"status": "failed", "error_code": code}), investigation_id),
+                )
                 conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason=%s,request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (code, investigation_id))
                 if evaluation_result is not None:
                     conn.execute(
@@ -1303,6 +1380,11 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
                     (investigation_id, Jsonb(evaluation_result)),
                 )
             conn.execute("UPDATE investigations SET status=%s,draft=NULL WHERE id=%s AND job_id=%s AND status='running'", (status, investigation_id, job_id))
+            conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state='completed',result=%s,updated_at=now() "
+                "WHERE investigation_id=%s AND state IN ('pending','running','unknown')",
+                (Jsonb({"status": "completed", "report_id": str(report_id)}), investigation_id),
+            )
     return report_id
 
 

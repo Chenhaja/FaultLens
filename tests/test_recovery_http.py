@@ -761,6 +761,39 @@ def test_schema_five_upgrade_retains_formal_history(app: Harness, version: int) 
     assert done["turns"][0]["id"] == accepted["id"] and len(app.calls) == 1
 
 
+def test_upgrade_backfills_lifecycle_for_legacy_pending_tool_batch(app: Harness) -> None:
+    """Schema 31 upgrades preserve every pending logical call identity."""
+    app.start()
+    conversation = app.create()
+    app.send(conversation)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        investigation_id = conn.execute(
+            "INSERT INTO investigations(conversation_id,status,job_id,model_context,model_round,pending_tool_call) "
+            "VALUES (%s,'queued',880001,'[]'::jsonb,7,%s) RETURNING id",
+            (conversation, json.dumps({"role": "assistant", "tool_calls": [
+                {"id": "legacy-a", "function": {"name": "prometheus_query", "arguments": '{\"query\":\"up\"}'}},
+                {"id": "legacy-b", "function": {"name": "loki_query_logs", "arguments": '{\"limit\":2}'}},
+            ]})),
+        ).fetchone()
+        conn.execute("DELETE FROM investigation_tool_lifecycle WHERE investigation_id=%s", (investigation_id,))
+        conn.execute("UPDATE faultlens_schema_version SET version=31")
+    result = subprocess.run(
+        [sys.executable, "-s", "-m", "faultlens.migrate"],
+        cwd=ROOT, env=app.env, capture_output=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        rows = conn.execute(
+            "SELECT call_id,tool_name,arguments,state FROM investigation_tool_lifecycle "
+            "WHERE investigation_id=%s ORDER BY call_id", (investigation_id,),
+        ).fetchall()
+    assert rows == [
+        ("legacy-a", "prometheus_query", {"query": "up"}, "pending"),
+        ("legacy-b", "loki_query_logs", {"limit": 2}, "pending"),
+    ]
+    assert not app.calls
+
+
 def test_postgres_guard_disconnect_and_heartbeat_loss_are_not_death(app: Harness) -> None:
     """真实关闭监督者自身 PG 会话及清理心跳，活进程仍禁止接管。
 

@@ -51,3 +51,7 @@ def test_lifecycle_migration_is_the_next_registered_schema_version():
     assert '"032_tool_call_lifecycle.sql"' in migrate_source
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert '"migrations/032_tool_call_lifecycle.sql"' in pyproject
+    assert "from investigations" in sql
+    assert "pending_tool_call is not null" in sql
+    assert "jsonb_array_elements" in sql
+    assert "on conflict (investigation_id, model_round, call_id) do nothing" in sql

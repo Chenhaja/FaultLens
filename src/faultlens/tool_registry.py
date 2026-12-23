@@ -16,6 +16,7 @@ class AgentTool:
     schema: Mapping[str, Any]
     executor: Executor
     owner: str = ""
+    schema_validation: bool = True
 
     def advertisement(self) -> Mapping[str, Any]:
         return self.schema
