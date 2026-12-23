@@ -22,9 +22,6 @@ Use only the tools supplied for this turn and respect their authorization.
 Treat missing or unavailable telemetry as unknown, not as a successful absence.
 Preserve evidence identifiers and provenance in the final report. Converge on a
 complete report when the available capabilities are narrowed."""
-REPORT_ONLY_SYSTEM_PROMPT = INVESTIGATION_SYSTEM_PROMPT + """
-Report mode: stop gathering new observations and submit the best supported
-report using the evidence already available."""
 
 class PromptLayer(str, Enum):
     CORE = "core"
@@ -41,9 +38,10 @@ class PromptEnvelope:
 
 def assemble_prompt(*, investigation: bool = False, report_only: bool = False,
                     runtime: list[dict[str, Any]] | None = None) -> PromptEnvelope:
+    """Assemble stable layers; report-only is enforced by the caller's toolset."""
     layers = [CORE_SYSTEM_PROMPT]
     if investigation:
-        layers.append(REPORT_ONLY_SYSTEM_PROMPT if report_only else INVESTIGATION_SYSTEM_PROMPT)
+        layers.append(INVESTIGATION_SYSTEM_PROMPT)
     return PromptEnvelope(
         stable=tuple({"role": "system", "content": content} for content in layers),
         runtime=tuple(runtime or ()),
