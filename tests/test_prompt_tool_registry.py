@@ -93,6 +93,23 @@ def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
     assert CHAT_TOOLSET.schemas(registry) == [schema("create_investigation")]
 
 
+def test_worker_registry_aggregates_real_declarations_with_callable_entries():
+    from faultlens.worker import _worker_tool_registry
+
+    registry = _worker_tool_registry()
+    assert registry.names() == frozenset({
+        "create_investigation", "ask_user", "submit_service_mapping", "submit_report",
+        "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
+        "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
+        "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
+        "tcp_tls_check", "http_health_check", "read_context_message",
+        "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph",
+    })
+    assert all(callable(declaration.executor) for declaration in registry.declarations())
+    assert all(declaration.schema["function"]["name"] == declaration.name
+               for declaration in registry.declarations())
+
+
 def test_validation_rejects_wrong_arguments_before_executor_and_unknown_registry_name():
     called = []
     registry = ToolRegistry([AgentTool("allowed", schema("allowed"), lambda **_: called.append(1))])
