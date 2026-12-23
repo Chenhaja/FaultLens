@@ -1,4 +1,9 @@
-from faultlens.prompt import CORE_SYSTEM_PROMPT, assemble_prompt, narrow_toolset_for_report
+from faultlens.prompt import (
+    CORE_SYSTEM_PROMPT,
+    INVESTIGATION_SYSTEM_PROMPT,
+    assemble_prompt,
+    narrow_toolset_for_report,
+)
 from faultlens.tool_registry import (
     AgentTool, ToolRegistry, ToolSet, validate_tool_call,
     CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET,
@@ -18,10 +23,50 @@ def test_core_prompt_is_stable_and_investigation_is_layered():
     assert investigation[-1]["role"] == "user"
 
 
-def test_report_narrowing_does_not_mutate_input():
+def test_runtime_facts_remain_separate_from_stable_layers():
+    runtime = [
+        {"role": "system", "content": "authorization snapshot"},
+        {"role": "user", "content": "investigation context"},
+    ]
+    envelope = assemble_prompt(investigation=True, runtime=runtime)
+
+    assert [message["content"] for message in envelope.stable] == [
+        CORE_SYSTEM_PROMPT,
+        INVESTIGATION_SYSTEM_PROMPT,
+    ]
+    assert list(envelope.runtime) == runtime
+    assert envelope.messages() == [*envelope.stable, *runtime]
+
+
+def test_report_only_uses_stable_report_layer_and_narrows_tools():
     tools = [schema("query"), schema("submit_report")]
-    assert [t["function"]["name"] for t in narrow_toolset_for_report(tools)] == ["submit_report"]
-    assert len(tools) == 2
+    envelope = assemble_prompt(investigation=True, report_only=True, runtime=[
+        {"role": "system", "content": "existing evidence"},
+    ])
+
+    assert [message["content"] for message in envelope.stable] == [
+        CORE_SYSTEM_PROMPT,
+        INVESTIGATION_SYSTEM_PROMPT,
+    ]
+    assert "report mode:" not in " ".join(
+        message["content"].lower() for message in envelope.stable
+    )
+    assert "emergency" not in " ".join(
+        message["content"].lower() for message in envelope.stable
+    )
+    assert "budget" not in " ".join(
+        message["content"].lower() for message in envelope.stable
+    )
+    assert envelope.runtime == ({"role": "system", "content": "existing evidence"},)
+    assert [tool["function"]["name"] for tool in narrow_toolset_for_report(tools)] == [
+        "submit_report"
+    ]
+    assert [tool["function"]["name"] for tool in tools] == ["query", "submit_report"]
+
+
+def test_report_only_without_investigation_keeps_core_only():
+    envelope = assemble_prompt(report_only=True)
+    assert [message["content"] for message in envelope.stable] == [CORE_SYSTEM_PROMPT]
 
 
 def test_registry_is_declarative_and_toolset_gates_calls():
