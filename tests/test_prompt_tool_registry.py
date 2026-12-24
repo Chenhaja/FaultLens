@@ -280,6 +280,10 @@ def test_owning_domains_publish_schemas_and_real_execution_entries():
             assert declaration.owner == domain.__name__.rsplit(".", 1)[-1]
             assert registry.get(name) == declaration
     assert not registry.get("submit_report").schema_validation
+    assert all(declaration.execution_mode.value in {"serial", "concurrent"}
+               for declaration in registry.declarations())
+    assert registry.get("prometheus_query").execution_mode.value == "concurrent"
+    assert registry.get("submit_report").execution_mode.value == "serial"
     for flow in (CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET):
         flow.validate(registry)
 
