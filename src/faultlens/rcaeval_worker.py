@@ -201,7 +201,7 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 await task
 
     async def summarize(candidate: list[dict[str, Any]]) -> dict[str, Any]:
-        return validate_response(await call_model(protocol_messages(candidate), tools, compaction=True))
+        return validate_response(await call_model(protocol_messages(candidate), active_tools, compaction=True))
 
     async def fit(active_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         nonlocal messages, last_request, last_context, last_diagnostics
