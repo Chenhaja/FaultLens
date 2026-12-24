@@ -1,7 +1,7 @@
 import pytest
 
 from faultlens.prompt import (
-    CORE_SYSTEM_PROMPT,
+    CORE_SYSTEM_PROMPT, RCAEVAL_SYSTEM_PROMPT,
     INVESTIGATION_SYSTEM_PROMPT,
     assemble_prompt,
     narrow_toolset_for_report,
@@ -38,6 +38,16 @@ def test_runtime_facts_remain_separate_from_stable_layers():
     ]
     assert list(envelope.runtime) == runtime
     assert envelope.messages() == [*envelope.stable, *runtime]
+
+
+def test_rcaeval_prompt_is_its_own_stable_layer():
+    envelope = assemble_prompt(rcaeval=True, runtime=[{"role": "user", "content": "case"}])
+
+    assert [message["content"] for message in envelope.stable] == [
+        CORE_SYSTEM_PROMPT, RCAEVAL_SYSTEM_PROMPT,
+    ]
+    assert "anonymous" in RCAEVAL_SYSTEM_PROMPT
+    assert envelope.runtime[-1]["content"] == "case"
 
 
 def test_report_only_uses_stable_report_layer_and_narrows_tools():
@@ -84,6 +94,12 @@ def test_registry_is_declarative_and_toolset_gates_calls():
     else:
         raise AssertionError("out-of-set tool call was accepted")
     assert called == []
+
+
+def test_rcaeval_toolset_is_exactly_case_tools_plus_report():
+    from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
+
+    assert RCA_EVAL_TOOLSET.tool_names == BENCHMARK_TOOL_NAMES | {"submit_report"}
 
 
 def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():

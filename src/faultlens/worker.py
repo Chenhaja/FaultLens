@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from faultlens import investigations, tcp_tls, http_health, service_mappings, refresh as topology_refresh, topology, rcaeval_run, rcaeval_topology, rcaeval_policy
+from faultlens.rcaeval_worker import create_orchestrator
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.config import Settings
@@ -184,6 +185,10 @@ async def run() -> None:
     configure_logging()
     settings = Settings.load()
     evaluator_authorization = rcaeval_run.EvaluatorRun.load()
+    if evaluator_authorization is not None:
+        from faultlens.rcaeval_worker import run as run_rcaeval
+        await run_rcaeval()
+        return
     policy = SensitivePolicy(settings)
     pool = create_pool(settings)
     try:
@@ -412,12 +417,13 @@ async def run() -> None:
 
         try:
             evaluator_run = evaluator_authorization
+            evaluator_orchestrator = None
             if evaluator_run is not None:
-                evaluator_metrics.update(rcaeval_policy.initial_metrics(
-                    case_id=evaluator_run.case_id, condition=evaluator_run.condition,
-                    model=settings.model_name, report_instructions=investigations.REPORT_INSTRUCTIONS,
+                evaluator_orchestrator = create_orchestrator(
+                    evaluator_run, model_name=settings.model_name,
                     code_revision=os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"),
-                ))
+                )
+                evaluator_metrics.update(evaluator_orchestrator.initial_metrics())
             if evaluator_run is not None and evaluator_run.investigation_id != identifier:
                 raise ModelFailure("evaluator_investigation_mismatch")
             tool_registry = _worker_tool_registry()
@@ -431,9 +437,9 @@ async def run() -> None:
                 from faultlens.rcaeval_reader import BENCHMARK_TOOLS, CaseReader
                 evaluator_reader = CaseReader(evaluator_run.case_dir, evaluator_run.case_id)
                 safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the six read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
-                toolset = [*BENCHMARK_TOOLS, investigations.SUBMIT_REPORT_TOOL]
+                toolset = evaluator_orchestrator.schemas()
                 input_count = 0
-                messages = assemble_prompt(investigation=True, runtime=[{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, treat historical topology as current evidence, infer unavailable modalities as empty, or claim live observations. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]).messages()
+                messages = evaluator_orchestrator.prompt([{"role": "user", "content": safe_context[0]["content"]}])
                 if evaluator_run.condition == "warm":
                     if evaluator_run.topology_path is None:
                         raise ModelFailure("evaluator_topology_not_authorized")
@@ -840,8 +846,9 @@ async def run() -> None:
                         schema_validation=declaration["function"]["name"] != "submit_report",
                     ))
                 registry = ToolRegistry(declarations)
-                active_set = ToolSet("worker-turn", frozenset(registry.names()))
                 if evaluator_run is not None:
+                    if evaluator_orchestrator is None:
+                        raise ModelFailure("evaluator_orchestrator_missing")
                     from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
                     denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
                     if denial is not None:
@@ -852,15 +859,15 @@ async def run() -> None:
                     ):
                         evaluator_metrics["termination_reason"] = "observation_not_allowed"
                         raise ModelFailure("observation_not_allowed")
-                active_toolset = toolset_for_schemas(
-                    "rcaeval" if evaluator_run is not None else "investigation", toolset,
-                )
+                    active_set = evaluator_orchestrator.toolset_for(toolset)
+                else:
+                    active_set = toolset_for_schemas("investigation", toolset)
                 try:
-                    active_toolset.validate(tool_registry)
+                    active_set.validate(registry)
                     for tool_call in calls:
                         call_arguments = json.loads(tool_call["function"]["arguments"])
                         validate_tool_call(
-                            tool_registry, active_toolset, tool_call["function"]["name"], call_arguments,
+                            registry, active_set, tool_call["function"]["name"], call_arguments,
                         )
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ModelFailure("unsupported_investigation_tool") from exc
