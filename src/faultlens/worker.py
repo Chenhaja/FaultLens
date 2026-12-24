@@ -28,9 +28,9 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
-from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call
 from faultlens.tool_registry import (
-    AgentTool, CHAT_TOOLSET, ToolRegistry, ToolSet, build_default_registry,
+    AgentTool, CHAT_TOOLSET, ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
 )
 from faultlens.logging import configure_logging
@@ -50,11 +50,7 @@ TCP_TLS_AUTHORIZATION_SNAPSHOT_MARKER = "Current active TCP/TLS authorizations (
 HTTP_HEALTH_AUTHORIZATION_SNAPSHOT_MARKER = "Current active HTTP health authorizations (request-local; not evidence):\n"
 
 
-async def _admit_tool_call(
-    pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
-    registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
-) -> ToolCall:
-    """Run the shared admission/lifecycle boundary before domain execution."""
+def _tool_call_from_item(item: dict[str, Any], registry: ToolRegistry) -> ToolCall:
     function = item.get("function") if isinstance(item, dict) else None
     function = function if isinstance(function, dict) else {}
     call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
@@ -64,7 +60,23 @@ async def _admit_tool_call(
         arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
     except (TypeError, ValueError):
         arguments = None
-    call = ToolCall(call_id, name, arguments)
+    try:
+        mode = registry.get(name).execution_mode
+    except ValueError:
+        mode = ExecutionMode.SERIAL
+    return ToolCall(call_id, name, arguments, mode=mode)
+
+
+async def _admit_tool_call(
+    pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
+    registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
+    call: ToolCall | None = None,
+) -> ToolCall:
+    """Run the shared admission/lifecycle boundary before domain execution."""
+    function = item.get("function") if isinstance(item, dict) else None
+    function = function if isinstance(function, dict) else {}
+    call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
+    call = call or _tool_call_from_item(item, registry)
 
     def record(event: Any) -> None:
         if event.state is CallState.RUNNING:
@@ -873,12 +885,31 @@ async def run() -> None:
                     investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round, worker_run_id=worker_run_id)
                 pending_tool_call = agent_message
                 admitted_calls: dict[str, ToolCall] = {}
-                for item in calls:
+                items_by_id = {item.get("id"): item for item in calls}
+                pipeline_calls = [_tool_call_from_item(item, registry) for item in calls]
+
+                async def admit_in_pipeline(tool_call: ToolCall) -> ToolCall:
+                    item = items_by_id.get(tool_call.call_id)
+                    if item is None:
+                        tool_call.state = CallState.FAILED
+                        tool_call.result = {"status": "failed", "error_code": "unknown_tool_call"}
+                        return tool_call
                     admitted = await _admit_tool_call(
                         pool, identifier, model_round, item, registry, active_set,
                         execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
+                        call=tool_call,
                     )
                     admitted_calls[admitted.call_id] = admitted
+                    return admitted
+
+                await execute_batch(
+                    pipeline_calls,
+                    execute_pipeline_domain,
+                    concurrency_limit=max(1, settings.conversation_concurrency),
+                    runner=admit_in_pipeline,
+                )
+                # The pipeline returns calls in model order; keep the map for
+                # existing report and domain-specific continuation branches.
                 invalid_calls = {
                     call_id: admitted for call_id, admitted in admitted_calls.items()
                     if admitted.state is CallState.FAILED

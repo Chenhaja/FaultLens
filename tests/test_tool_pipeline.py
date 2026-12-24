@@ -4,7 +4,7 @@ import asyncio
 import json
 
 from faultlens.investigations import _lifecycle_from_messages
-from faultlens.tool_pipeline import CallState, ToolCall, execute_call, validate_arguments
+from faultlens.tool_pipeline import CallState, ExecutionMode, ToolCall, execute_batch, execute_call, validate_arguments
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
 
 
@@ -112,3 +112,70 @@ def test_schema_validation_enforces_bounds_used_by_rcaeval_toolsets():
             pass
         else:
             raise AssertionError("tool schema bounds must be enforced before execution")
+
+
+def test_batch_splits_contiguous_segments_and_reassembles_model_order():
+    started: list[str] = []
+    active = 0
+    peak = 0
+
+    async def execute(call: ToolCall) -> str:
+        nonlocal active, peak
+        started.append(call.call_id)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01 if call.call_id == "concurrent-1" else 0)
+        active -= 1
+        return f"result-{call.call_id}"
+
+    calls = [
+        ToolCall("serial-1", "lookup", {}, ExecutionMode.SERIAL),
+        ToolCall("concurrent-1", "lookup", {}, ExecutionMode.CONCURRENT),
+        ToolCall("concurrent-2", "lookup", {}, ExecutionMode.CONCURRENT),
+        ToolCall("serial-2", "lookup", {}, ExecutionMode.SERIAL),
+    ]
+    result = asyncio.run(execute_batch(calls, execute, concurrency_limit=2))
+
+    assert [call.call_id for call in result.calls] == ["serial-1", "concurrent-1", "concurrent-2", "serial-2"]
+    assert [call.result for call in result.calls] == [
+        "result-serial-1", "result-concurrent-1", "result-concurrent-2", "result-serial-2",
+    ]
+    assert started.index("serial-2") > started.index("concurrent-1")
+    assert peak == 2
+
+
+def test_batch_failure_isolated_from_completed_sibling_and_uses_safe_error_envelope():
+    async def execute(call: ToolCall) -> str:
+        if call.call_id == "broken":
+            raise RuntimeError("provider secret")
+        await asyncio.sleep(0)
+        return "ok"
+
+    calls = [
+        ToolCall("broken", "lookup", {}, ExecutionMode.CONCURRENT),
+        ToolCall("healthy", "lookup", {}, ExecutionMode.CONCURRENT),
+    ]
+    result = asyncio.run(execute_batch(calls, execute, concurrency_limit=2))
+
+    assert result.calls[0].state is CallState.FAILED
+    assert result.calls[0].result == {"status": "failed", "error_code": "tool_execution_failed"}
+    assert result.calls[0].error is None
+    assert result.calls[1].state is CallState.COMPLETED
+    assert result.calls[1].result == "ok"
+
+
+def test_batch_rejects_reserved_conditional_mode_without_running_calls():
+    invoked: list[str] = []
+
+    async def execute(call: ToolCall) -> None:
+        invoked.append(call.call_id)
+
+    calls = [ToolCall("future", "lookup", {}, ExecutionMode.CONDITIONAL)]
+    try:
+        asyncio.run(execute_batch(calls, execute))
+    except ValueError as exc:
+        assert str(exc) == "conditional execution mode is not implemented"
+    else:
+        raise AssertionError("conditional mode must remain reserved")
+    assert invoked == []
+    assert calls[0].state is CallState.PENDING

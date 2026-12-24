@@ -7,10 +7,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-import math
+from enum import Enum
 from typing import Any, Callable, Iterable, Mapping
 
 Executor = Callable[..., Any]
+
+
+class ExecutionMode(str, Enum):
+    SERIAL = "serial"
+    CONCURRENT = "concurrent"
+    CONDITIONAL = "conditional"
+
 
 @dataclass(frozen=True)
 class AgentTool:
@@ -19,6 +26,7 @@ class AgentTool:
     executor: Executor
     owner: str = ""
     schema_validation: bool = True
+    execution_mode: ExecutionMode = ExecutionMode.SERIAL
 
     def advertisement(self) -> Mapping[str, Any]:
         return self.schema

@@ -1655,17 +1655,20 @@ def tool_declarations():
     replay and report repair stay in the domain entry points.
     """
     from faultlens.context import READ_CONTEXT_TOOL
-    from faultlens.tool_registry import AgentTool
+    from faultlens.tool_registry import AgentTool, ExecutionMode
 
     return (
         AgentTool("create_investigation", CREATE_INVESTIGATION_TOOL, handoff, "investigations"),
         AgentTool("ask_user", ASK_USER_TOOL, wait_for_user, "investigations"),
         AgentTool("submit_report", SUBMIT_REPORT_TOOL, complete, "investigations", schema_validation=False),
         AgentTool("read_context_message", READ_CONTEXT_TOOL, read_context_original, "investigations"),
-        *(AgentTool(schema["function"]["name"], schema, execute_prometheus_tool, "investigations")
+        *(AgentTool(schema["function"]["name"], schema, execute_prometheus_tool, "investigations",
+                    execution_mode=ExecutionMode.CONCURRENT)
           for schema in PROMETHEUS_TOOLS),
-        *(AgentTool(schema["function"]["name"], schema, execute_loki_tool, "investigations")
+        *(AgentTool(schema["function"]["name"], schema, execute_loki_tool, "investigations",
+                    execution_mode=ExecutionMode.CONCURRENT)
           for schema in LOKI_TOOLS),
-        *(AgentTool(schema["function"]["name"], schema, execute_tempo_tool, "investigations")
+        *(AgentTool(schema["function"]["name"], schema, execute_tempo_tool, "investigations",
+                    execution_mode=ExecutionMode.CONCURRENT)
           for schema in TEMPO_TOOLS),
     )
