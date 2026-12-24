@@ -28,7 +28,11 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
-from faultlens.tool_registry import CHAT_TOOLSET, ToolRegistry, build_default_registry, validate_tool_call, toolset_for_schemas
+from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+from faultlens.tool_registry import (
+    AgentTool, CHAT_TOOLSET, ToolRegistry, ToolSet, build_default_registry,
+    validate_tool_call, toolset_for_schemas,
+)
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
@@ -44,6 +48,46 @@ def _worker_tool_registry() -> ToolRegistry:
 
 TCP_TLS_AUTHORIZATION_SNAPSHOT_MARKER = "Current active TCP/TLS authorizations (request-local; not evidence):\n"
 HTTP_HEALTH_AUTHORIZATION_SNAPSHOT_MARKER = "Current active HTTP health authorizations (request-local; not evidence):\n"
+
+
+async def _admit_tool_call(
+    pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
+    registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
+) -> ToolCall:
+    """Run the shared admission/lifecycle boundary before domain execution."""
+    function = item.get("function") if isinstance(item, dict) else None
+    function = function if isinstance(function, dict) else {}
+    call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
+    name = function.get("name") if isinstance(function.get("name"), str) else "unknown"
+    raw_arguments = function.get("arguments")
+    try:
+        arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+    except (TypeError, ValueError):
+        arguments = None
+    call = ToolCall(call_id, name, arguments)
+
+    def record(event: Any) -> None:
+        if event.state is CallState.RUNNING:
+            investigations.set_tool_lifecycle(pool, investigation_id, model_round, call_id, "running", worker_run_id=worker_run_id, job_id=job_id)
+        elif event.state is CallState.FAILED:
+            investigations.set_tool_lifecycle(
+                pool, investigation_id, model_round, call_id, "failed", event.result,
+             worker_run_id=worker_run_id, job_id=job_id)
+
+    await execute_call(
+        call, registry, toolset, executor,
+        record=record, defer_settlement=True,
+    )
+    if call.state is CallState.RUNNING and call.name != "submit_report":
+        state, result = investigations._lifecycle_from_messages([
+            {"role": "tool", "tool_call_id": call.call_id,
+             "content": json.dumps(call.result, ensure_ascii=False)},
+        ], call.call_id)
+        investigations.set_tool_lifecycle(
+            pool, investigation_id, model_round, call.call_id, state, result,
+            job_id=job_id, worker_run_id=worker_run_id,
+        )
+    return call
 
 
 def _historical_topology_context(
@@ -362,6 +406,8 @@ async def run() -> None:
                     "RETURNING id",
                     (identifier, job_id, worker_run_id, worker_run_id),
                 ).fetchone()
+            if row is not None:
+                investigations.set_pending_tool_lifecycle_unknown(pool, identifier, worker_run_id=worker_run_id, job_id=job_id)
             return row is not None
 
         try:
@@ -735,6 +781,66 @@ async def run() -> None:
                     model_round += 1
                     continue
                 calls = response["choices"][0]["message"]["tool_calls"]
+                # The shared pipeline owns ToolSet/schema admission and logical-call state.
+                async def execute_pipeline_domain(call: ToolCall) -> Any:
+                    """Invoke the owning domain entrypoint inside the shared pipeline."""
+                    if call.name in investigations.PROMETHEUS_TOOL_NAMES:
+                        try:
+                            return await asyncio.to_thread(
+                                investigations.execute_prometheus_tool, pool, identifier, call.call_id,
+                                call.name, call.arguments, settings, policy,
+                                model_round=model_round, observations_allowed=observations_allowed,
+                            )
+                        except (PrometheusFailure, SensitiveFailure, ValueError) as exc:
+                            code = exc.code if isinstance(exc, PrometheusFailure) else (
+                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
+                                else "invalid_observation_arguments"
+                            )
+                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+                    if call.name in investigations.LOKI_TOOL_NAMES:
+                        try:
+                            return await asyncio.to_thread(
+                                investigations.execute_loki_tool, pool, identifier, call.call_id,
+                                call.name, call.arguments, settings, policy,
+                                model_round=model_round, observations_allowed=observations_allowed,
+                            )
+                        except (LokiFailure, SensitiveFailure, ValueError) as exc:
+                            code = exc.code if isinstance(exc, LokiFailure) else (
+                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
+                                else "invalid_observation_arguments"
+                            )
+                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+                    if call.name in investigations.TEMPO_TOOL_NAMES:
+                        try:
+                            return await asyncio.to_thread(
+                                investigations.execute_tempo_tool, pool, identifier, call.call_id,
+                                call.name, call.arguments, settings, policy,
+                                model_round=model_round, observations_allowed=observations_allowed,
+                            )
+                        except (TempoFailure, SensitiveFailure, ValueError) as exc:
+                            code = exc.code if isinstance(exc, TempoFailure) else (
+                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
+                                else "invalid_observation_arguments"
+                            )
+                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+                    # Non-observation domains retain their existing business path;
+                    # the pipeline still performs their shared admission lifecycle.
+                    return call.arguments
+
+                declarations: list[AgentTool] = []
+                for advertised in toolset:
+                    declaration = deepcopy(advertised)
+                    if declaration.get("function", {}).get("name") == "submit_report":
+                        # Report completeness is business validation: malformed reports must
+                        # enter the existing repair path instead of terminating the investigation.
+                        declaration["function"]["parameters"].pop("required", None)
+                    declarations.append(AgentTool(
+                        declaration["function"]["name"], declaration, lambda **_: None,
+                        owner="worker-turn",
+                        schema_validation=declaration["function"]["name"] != "submit_report",
+                    ))
+                registry = ToolRegistry(declarations)
+                active_set = ToolSet("worker-turn", frozenset(registry.names()))
                 if evaluator_run is not None:
                     from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
                     denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
@@ -764,14 +870,48 @@ async def run() -> None:
                 agent_message = response["choices"][0]["message"]
                 agent_message.setdefault("content", None)
                 if pending_tool_call is None:
-                    investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round)
+                    investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round, worker_run_id=worker_run_id)
                 pending_tool_call = agent_message
+                admitted_calls: dict[str, ToolCall] = {}
+                for item in calls:
+                    admitted = await _admit_tool_call(
+                        pool, identifier, model_round, item, registry, active_set,
+                        execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
+                    )
+                    admitted_calls[admitted.call_id] = admitted
+                invalid_calls = {
+                    call_id: admitted for call_id, admitted in admitted_calls.items()
+                    if admitted.state is CallState.FAILED
+                }
+                executable_calls = [item for item in calls if item.get("id") not in invalid_calls]
                 call = calls[0]
                 name = call["function"]["name"]
-                try:
-                    arguments = json.loads(call["function"]["arguments"])
-                except ValueError as exc:
-                    raise ModelFailure("invalid_investigation_tool_arguments") from exc
+                if name == "submit_report" and call.get("id") in invalid_calls:
+                    # Only parsed finite dictionaries may enter domain report repair.
+                    raise ModelFailure("invalid_investigation_tool_arguments")
+                first_admitted = admitted_calls.get(call.get("id"))
+                arguments = first_admitted.arguments if first_admitted is not None else {}
+                invalid_tool_messages = [
+                    {"role": "tool", "tool_call_id": call_id,
+                     "content": json.dumps(admitted.result, ensure_ascii=False)}
+                    for call_id, admitted in invalid_calls.items()
+                ]
+                if not executable_calls and name != "submit_report":
+                    messages.extend([agent_message, *invalid_tool_messages])
+                    if len(calls) == 1:
+                        investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
+                    else:
+                        investigations.save_tool_batch_transition(
+                            pool, identifier, job_id, messages,
+                            [item["id"] for item in calls], supplement_seq,
+                         worker_run_id=worker_run_id)
+                    pending_tool_call = None
+                    model_round += 1
+                    continue
+                if name != "submit_report" and call.get("id") in invalid_calls:
+                    call = executable_calls[0]
+                    name = call["function"]["name"]
+                    arguments = admitted_calls[call["id"]].arguments
                 if evaluator_run is not None and all(call["function"]["name"] in BENCHMARK_TOOL_NAMES for call in calls):
                     if not observations_allowed:
                         evaluator_metrics["termination_reason"] = "observation_not_allowed"
@@ -780,10 +920,18 @@ async def run() -> None:
                     batch_call_ids: list[str] = []
                     for batch_call in calls:
                         batch_name = batch_call["function"]["name"]
-                        try:
-                            batch_arguments = json.loads(batch_call["function"]["arguments"])
-                        except ValueError as exc:
-                            raise ModelFailure("invalid_investigation_tool_arguments") from exc
+                        if batch_call.get("id") in invalid_calls:
+                            tool_result = invalid_calls[batch_call["id"]].result
+                            evaluator_metrics["tool_calls"] += 1
+                            evaluator_metrics["tool_failures"] += 1
+                            evaluator_metrics["evidence_failed_count"] += 1
+                            batch_call_ids.append(batch_call["id"])
+                            messages.append({
+                                "role": "tool", "tool_call_id": batch_call["id"],
+                                "content": json.dumps(tool_result, ensure_ascii=False),
+                            })
+                            continue
+                        batch_arguments = admitted_calls[batch_call["id"]].arguments
                         tool_result = await asyncio.to_thread(
                             evaluator_reader.dispatch, batch_name, batch_arguments)
                         tool_result, _ = policy.process(tool_result)
@@ -808,7 +956,7 @@ async def run() -> None:
                             "content": json.dumps(tool_result, ensure_ascii=False),
                         })
                     investigations.save_tool_batch_transition(
-                        pool, identifier, job_id, messages, batch_call_ids, supplement_seq)
+                        pool, identifier, job_id, messages, batch_call_ids, supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -846,7 +994,7 @@ async def run() -> None:
                                        "mapping_status": arguments["status"], "scope": "unknown",
                                        "scope_uncertainty": "unknown; not inferred"}
                     messages = tool_result_transition(messages, agent_message, call["id"], mapping_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -858,7 +1006,7 @@ async def run() -> None:
                         arguments["message_id"], arguments["offset"],
                     )
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -874,7 +1022,7 @@ async def run() -> None:
                         messages.extend(safe_supplements)
                         input_count += supplement_count
                         supplement_seq = max(item["seq"] for item in late_supplements)
-                        investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                        investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                         pending_tool_call = None
                         model_round += 1
                         continue
@@ -889,7 +1037,7 @@ async def run() -> None:
                             messages.extend(safe_supplements)
                             input_count += supplement_count
                             supplement_seq = max(item["seq"] for item in late_supplements)
-                            investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                            investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                             pending_tool_call = None
                             model_round += 1
                             continue
@@ -921,7 +1069,7 @@ async def run() -> None:
                     tool_result = {key: value for key, value in tool_result.items() if key not in {"body", "response_body"}}
                     tool_result["evidence_ids"] = [evidence_id]
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -954,34 +1102,32 @@ async def run() -> None:
                         return
                     tool_result["evidence_ids"] = [evidence_id]
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
                 if name in observation_names:
-                    batch_results: list[dict[str, Any]] = []
+                    batch_results: list[dict[str, Any]] = list(invalid_tool_messages)
                     refresh_acquisitions: list[dict[str, Any]] = []
-                    for batch_call in calls:
+                    for batch_call in executable_calls:
                         batch_name = batch_call["function"]["name"]
-                        try:
-                            batch_arguments = json.loads(batch_call["function"]["arguments"])
-                        except ValueError as exc:
-                            raise ModelFailure("invalid_investigation_tool_arguments") from exc
+                        batch_arguments = admitted_calls[batch_call["id"]].arguments
                         if investigations.is_cancelled(pool, identifier):
                             return
-                        try:
-                            if batch_name in investigations.TEMPO_TOOL_NAMES:
-                                tool_result = await asyncio.to_thread(investigations.execute_tempo_tool, pool, identifier, batch_call["id"], batch_name, batch_arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
-                            elif batch_name in investigations.LOKI_TOOL_NAMES:
-                                tool_result = await asyncio.to_thread(investigations.execute_loki_tool, pool, identifier, batch_call["id"], batch_name, batch_arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
-                            else:
-                                tool_result = await asyncio.to_thread(investigations.execute_prometheus_tool, pool, identifier, batch_call["id"], batch_name, batch_arguments, settings, policy, model_round=model_round, observations_allowed=observations_allowed)
-                        except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
-                            code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "invalid_observation_arguments"
-                            tool_result = await asyncio.to_thread(investigations.record_tool_failure, pool, identifier, batch_call["id"], batch_name, batch_arguments, {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, model_round=model_round)
+                        admitted = admitted_calls[batch_call["id"]]
+                        tool_result = admitted.result if isinstance(admitted.result, dict) else {
+                            "status": "failed", "error_code": "tool_execution_failed", "evidence_ids": [], "requeried": False,
+                        }
+                        if tool_result.get("status") == "failed":
+                            tool_result = await asyncio.to_thread(
+                                investigations.record_tool_failure, pool, identifier,
+                                batch_call["id"], batch_name, batch_arguments, tool_result,
+                                model_round=model_round,
+                            )
                         if tool_result.get("returned_after_cancel") or investigations.is_cancelled(pool, identifier):
                             return
-                        batch_results.append({"role": "tool", "tool_call_id": batch_call["id"], "content": json.dumps(tool_result, ensure_ascii=False)})
+                        result_message = {"role": "tool", "tool_call_id": batch_call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}
+                        batch_results.append(result_message)
                         refresh_source = "tempo" if batch_name in investigations.TEMPO_TOOL_NAMES else "loki" if batch_name in investigations.LOKI_TOOL_NAMES else "prometheus"
                         # read_evidence only re-presents an already collected observation;
                         # its original refresh was recorded with the acquisition call.
@@ -995,7 +1141,8 @@ async def run() -> None:
                             acquired=refresh_acquisitions, investigation_id=identifier,
                             operation_key=json.dumps([[item["model_round"], item["call_id"]] for item in refresh_acquisitions]),
                         )
-                    messages = [*messages, agent_message, *batch_results]
+                    results_by_id = {item["tool_call_id"]: item for item in batch_results}
+                    messages = [*messages, agent_message, *(results_by_id[item["id"]] for item in calls)]
                     new_supplements = unrepresented_supplements(messages)
                     if new_supplements:
                         safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in new_supplements])
@@ -1004,7 +1151,12 @@ async def run() -> None:
                         messages.extend(safe_supplements)
                         input_count += supplement_count
                         supplement_seq = max(item["seq"] for item in new_supplements)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    lifecycle_call_ids = [item["id"] for item in calls]
+                    if len(lifecycle_call_ids) > 1 or invalid_calls:
+                        investigations.save_tool_batch_transition(
+                            pool, identifier, job_id, messages, lifecycle_call_ids, supplement_seq, worker_run_id=worker_run_id)
+                    else:
+                        investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -1058,6 +1210,8 @@ async def run() -> None:
                         agent_message,
                         {"role": "tool", "tool_call_id": call["id"], "content": validation_detail + " 只允许使用已有 evidence_id，不允许新增观测或材料。"},
                     ])
+                    if invalid_tool_messages:
+                        messages.extend(item for item in invalid_tool_messages if item["tool_call_id"] != call["id"])
                     supplements = unrepresented_supplements(messages)
                     if supplements:
                         safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in supplements])
@@ -1066,7 +1220,16 @@ async def run() -> None:
                         messages.extend(safe_supplements)
                         input_count += supplement_count
                         supplement_seq = max(item["seq"] for item in supplements)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    investigations.save_tool_transition(
+                        pool, identifier, job_id, messages, call["id"], supplement_seq,
+                        lifecycle_state="failed",
+                        lifecycle_result={"status": "failed", "error_code": "report_validation_failed"},
+                     worker_run_id=worker_run_id)
+                    for sibling_id, sibling_call in invalid_calls.items():
+                        if sibling_id != call["id"]:
+                            investigations.set_tool_lifecycle(
+                                pool, identifier, model_round, sibling_id, "failed", sibling_call.result,
+                             worker_run_id=worker_run_id, job_id=job_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -1082,7 +1245,7 @@ async def run() -> None:
                     pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier),
                     evaluation_prediction=(evaluator_run.case_id, prediction) if evaluator_run is not None and prediction is not None else None,
                     evaluation_result=evaluator_metrics if evaluator_run is not None else None,
-                )
+                 worker_run_id=worker_run_id)
                 if report_id is None:
                     new_supplements = unrepresented_supplements(messages)
                     if not new_supplements:
@@ -1094,7 +1257,7 @@ async def run() -> None:
                     messages.extend(safe_supplements)
                     input_count += supplement_count
                     supplement_seq = max(item["seq"] for item in new_supplements)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq)
+                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -1126,7 +1289,7 @@ async def run() -> None:
                 investigations.fail(
                     pool, identifier, job_id, code, draft,
                     evaluation_result=evaluator_metrics if evaluator_run is not None else None,
-                )
+                 worker_run_id=worker_run_id)
             except Exception:
                 logger.exception("调查失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": code, **context})
                 raise
@@ -1149,7 +1312,7 @@ async def run() -> None:
                 investigations.fail(
                     pool, identifier, job_id, "investigation_execution_failed", draft,
                     evaluation_result=evaluator_metrics if evaluator_authorization is not None else None,
-                )
+                 worker_run_id=worker_run_id)
             except Exception:
                 logger.exception("调查异常失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": "investigation_execution_failed", **context})
                 raise

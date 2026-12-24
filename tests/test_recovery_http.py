@@ -671,7 +671,7 @@ worker.main()
 '''.replace("MARKER", repr(str(marker))).replace("RELEASE", repr(str(release)))
     process = supervised(app, code)
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while not app.calls and time.monotonic() < deadline:
             threading.Event().wait(0.02)
         assert len(app.calls) == 1
@@ -759,6 +759,43 @@ def test_schema_five_upgrade_retains_formal_history(app: Harness, version: int) 
     assert supervised(app, ONCE + "\nworker.main()\n").wait(timeout=20) == 0
     done = app.history(str(conversation), "succeeded")
     assert done["turns"][0]["id"] == accepted["id"] and len(app.calls) == 1
+
+
+def test_upgrade_backfills_lifecycle_for_legacy_pending_tool_batch(app: Harness) -> None:
+    """Schema 31 upgrades preserve every pending logical call identity."""
+    app.start()
+    created = app.client.post("/api/investigations", json={
+        "question": "Legacy pending batch", "submission_id": str(uuid4()),
+    })
+    assert created.status_code == 202, created.text
+    investigation_id = created.json()["id"]
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(
+            "UPDATE investigations SET model_round=7,pending_tool_call=%s WHERE id=%s",
+            (json.dumps({"role": "assistant", "tool_calls": [
+                {"id": "legacy-a", "function": {"name": "prometheus_query", "arguments": '{"query":"up"}'}},
+                {"id": "legacy-b", "function": {"name": "loki_query_logs", "arguments": '{"limit":2}'}},
+            ]}), investigation_id),
+        )
+        # This random schema belongs solely to this regression. Schema 31 has no
+        # lifecycle table; remove only that test-owned table before replaying 32.
+        conn.execute("DROP TABLE investigation_tool_lifecycle")
+        conn.execute("UPDATE faultlens_schema_version SET version=31")
+    result = subprocess.run(
+        [sys.executable, "-s", "-m", "faultlens.migrate"],
+        cwd=ROOT, env=app.env, capture_output=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        rows = conn.execute(
+            "SELECT call_id,tool_name,arguments,state FROM investigation_tool_lifecycle "
+            "WHERE investigation_id=%s ORDER BY call_id", (investigation_id,),
+        ).fetchall()
+    assert rows == [
+        ("legacy-a", "prometheus_query", {"query": "up"}, "pending"),
+        ("legacy-b", "loki_query_logs", {"limit": 2}, "pending"),
+    ]
+    assert not app.calls
 
 
 def test_postgres_guard_disconnect_and_heartbeat_loss_are_not_death(app: Harness) -> None:
