@@ -201,7 +201,7 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 await task
 
     async def summarize(candidate: list[dict[str, Any]]) -> dict[str, Any]:
-        return validate_response(await call_model(protocol_messages(candidate), active_tools, compaction=True))
+        return validate_response(await call_model(protocol_messages(candidate), [], compaction=True))
 
     async def fit(active_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         nonlocal messages, last_request, last_context, last_diagnostics
@@ -238,6 +238,8 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 metrics["termination_reason"] = "decision_round_limit_report_only"
                 active_tools = [investigations.SUBMIT_REPORT_TOOL]
                 messages.append({"role": "system", "content": rcaeval_policy.REPORT_ONLY_MESSAGE})
+            elif report_repair:
+                active_tools = [investigations.SUBMIT_REPORT_TOOL]
             else:
                 active_tools = orchestrator.schemas()
             request = await fit(active_tools)
@@ -246,6 +248,7 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
             response, _ = policy.process(response)
             choice = response["choices"][0]
             assistant = choice["message"]
+            assistant.setdefault("content", None)
             if choice["finish_reason"] != "tool_calls":
                 if metrics.get("budget_trigger") == "decision_round_limit" or report_repair:
                     metrics["termination_reason"] = "final_report_not_submitted"
@@ -255,6 +258,9 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 model_round += 1
                 continue
             calls = assistant["tool_calls"]
+            if report_repair and any(item["function"]["name"] in BENCHMARK_TOOL_NAMES for item in calls):
+                metrics["termination_reason"] = "observation_not_allowed"
+                raise ModelFailure("observation_not_allowed")
             denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
             if denial is not None:
                 metrics.update(denial)
@@ -290,6 +296,7 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 continue
             if len(calls) != 1 or calls[0]["function"]["name"] != "submit_report":
                 raise ModelFailure("evaluator_tool_denied")
+            metrics["submit_calls"] += 1
             draft = json.loads(calls[0]["function"]["arguments"])
             try:
                 investigations.validate_report(draft, investigations.evidence_ids(pool, investigation_id))
@@ -332,11 +339,11 @@ async def run() -> None:
     pool = create_pool(settings)
     try:
         worker_run_id = register_worker(pool)
-        async def execute_investigation(investigation_id: str, job_id: int) -> None:
+        async def execute_investigation_attempt(investigation_id: str, job_id: int) -> None:
             if UUID(investigation_id) != evaluator.investigation_id:
                 raise ModelFailure("evaluator_investigation_mismatch")
             await _run_attempt(pool, settings, policy, worker_run_id, evaluator, UUID(investigation_id), job_id)
-        queue, _, task = create_queue(settings, execute_investigation=execute_investigation)
+        queue, _, task = create_queue(settings, execute_investigation=execute_investigation_attempt)
         async with queue.open_async():
             await queue.run_worker_async(queues=["investigations"], concurrency=1, wait=False)
     finally:

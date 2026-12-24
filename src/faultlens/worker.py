@@ -198,8 +198,9 @@ async def run() -> None:
     settings = Settings.load()
     evaluator_authorization = rcaeval_run.EvaluatorRun.load()
     if evaluator_authorization is not None:
-        from faultlens.rcaeval_worker import run as run_rcaeval
-        await run_rcaeval()
+        from faultlens import rcaeval_worker
+        rcaeval_worker.time = time
+        await rcaeval_worker.run()
         return
     policy = SensitivePolicy(settings)
     pool = create_pool(settings)
