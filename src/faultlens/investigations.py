@@ -1204,9 +1204,9 @@ def claim(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, worker
         ).fetchone()
         if row is not None and row["pending_tool_call"] is not None:
             conn.execute(
-                "UPDATE investigation_tool_lifecycle SET state='unknown',updated_at=now() "
-                "WHERE investigation_id=%s AND model_round=%s AND state='running'",
-                (investigation_id, row["model_round"]),
+                "UPDATE investigation_tool_lifecycle SET state='unknown',result=%s,updated_at=now() "
+                "WHERE investigation_id=%s AND model_round=%s AND state IN ('pending','running')",
+                (Jsonb({"status": "unknown", "error_code": "worker_recovery_required"}), investigation_id, row["model_round"]),
             )
         return dict(row) if row is not None else None
 

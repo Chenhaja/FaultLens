@@ -9,6 +9,22 @@ from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
 from faultlens.tool_registry import RCA_EVAL_TOOLSET, build_default_registry
 
 
+def test_production_worker_has_no_evaluator_control_flow():
+    worker_source = (Path(__file__).parents[1] / "src" / "faultlens" / "worker.py").read_text()
+
+    forbidden = (
+        "EvaluatorRun",
+        "evaluator_authorization",
+        "evaluator_run",
+        "evaluator_metrics",
+        "rcaeval_policy",
+        "rcaeval_topology",
+        "rcaeval_reader",
+        "RCAEVAL",
+    )
+    assert not any(token in worker_source for token in forbidden)
+
+
 def run() -> EvaluatorRun:
     return EvaluatorRun(
         UUID("00000000-0000-0000-0000-000000000001"),

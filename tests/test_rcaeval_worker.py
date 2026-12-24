@@ -46,7 +46,7 @@ def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifa
         FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm" if topology_artifact else "cold",
         **({"FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT": str(topology_artifact)}
            if topology_artifact else {}))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         detail = app.client.get("/api/investigations/" + iid).json()
@@ -220,7 +220,7 @@ def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_
     iid = created.json()["id"]
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker("import inspect, time; import faultlens.worker as worker; "
+    app.worker("import inspect, time; import faultlens.rcaeval_worker as worker; "
         "namespace = {}; exec(\"class Clock:\\n    started_case = False\\n    def monotonic(self):\\n        frame = inspect.currentframe()\\n        while frame is not None:\\n            if frame.f_code.co_name == 'execute_investigation_attempt':\\n                if not self.started_case:\\n                    self.started_case = True\\n                    return 0.0\\n                return 901.0\\n            frame = frame.f_back\\n        return time.monotonic()\", {'inspect': inspect, 'time': time}, namespace); "
         "worker.time = namespace['Clock'](); worker.main()")
     deadline = time.monotonic() + 30
@@ -271,7 +271,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     split = tmp_path / 'split.private.json'
     split.write_text(json.dumps({'splits': {'development': [cid], 'validation': [], 'test': []}}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case), FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     url = '/api/investigations/' + iid
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -365,7 +365,7 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     iid = created.json()["id"]
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         detail = app.client.get("/api/investigations/" + iid).json()
@@ -417,7 +417,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         detail = app.client.get("/api/investigations/" + iid).json()

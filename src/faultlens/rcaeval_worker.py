@@ -100,34 +100,68 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
     if claimed is None:
         return
     started = time.monotonic()
-    orchestrator = create_orchestrator(
-        evaluator, model_name=settings.model_name,
-        code_revision=os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"),
-    )
-    metrics = orchestrator.initial_metrics()
-    reader = CaseReader(evaluator.case_dir, evaluator.case_id)
-    registry = _registry(reader)
-    orchestrator.validate_toolset(registry)
-    messages = orchestrator.prompt([{
-        "role": "user",
-        "content": "Investigate this anonymous RCAEval case using only the six bounded read-only case tools. "
-                   "Missing telemetry is unavailable, not an empty successful observation. Submit a complete "
-                   "FaultLens report. Include an evidence-supported ordered service_ranking when possible; "
-                   "otherwise omit it or use an empty list.",
-    }])
-    if evaluator.condition == "warm":
-        if evaluator.topology_path is None:
-            raise ModelFailure("evaluator_topology_not_authorized")
-        messages.insert(1, {"role": "system", "content": rcaeval_topology.worker_context(evaluator.topology_path)})
-    metrics["prompt_sha256"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    metrics["tools"] = [item["function"]["name"] for item in orchestrator.schemas()]
-    metrics["data_revision"] = rcaeval_policy.DATA_REVISION
-    last_request = protocol_messages(messages)
-    last_context = list(messages)
-    last_diagnostics: dict[str, Any] = {}
     draft: Any = None
-    model_round = int(claimed["model_round"])
-    report_repair = False
+    metrics: dict[str, Any] = {}
+    last_request: list[dict[str, Any]] = []
+    last_context: list[dict[str, Any]] = []
+    last_diagnostics: dict[str, Any] = {}
+    try:
+        orchestrator = create_orchestrator(
+            evaluator, model_name=settings.model_name,
+            code_revision=os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"),
+        )
+        metrics = orchestrator.initial_metrics()
+        reader = CaseReader(evaluator.case_dir, evaluator.case_id)
+        registry = _registry(reader)
+        orchestrator.validate_toolset(registry)
+        messages = orchestrator.prompt([{
+            "role": "user",
+            "content": "Investigate this anonymous RCAEval case using only the six bounded read-only case tools. "
+                       "Missing telemetry is unavailable, not an empty successful observation. Submit a complete "
+                       "FaultLens report. Include an evidence-supported ordered service_ranking when possible; "
+                       "otherwise omit it or use an empty list.",
+        }])
+        if evaluator.condition == "warm":
+            if evaluator.topology_path is None:
+                raise ModelFailure("evaluator_topology_not_authorized")
+            messages.insert(1, {"role": "system", "content": rcaeval_topology.worker_context(evaluator.topology_path)})
+        metrics["prompt_sha256"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        metrics["tools"] = [item["function"]["name"] for item in orchestrator.schemas()]
+        metrics["data_revision"] = rcaeval_policy.DATA_REVISION
+        last_request = protocol_messages(messages)
+        last_context = list(messages)
+        last_diagnostics = {}
+        model_round = int(claimed["model_round"])
+        report_repair = False
+        recovered_assistant = claimed.get("pending_tool_call")
+        if recovered_assistant is not None:
+            if not isinstance(recovered_assistant, dict) or not isinstance(recovered_assistant.get("tool_calls"), list):
+                raise ModelFailure("invalid_pending_tool_checkpoint")
+            messages.append(recovered_assistant)
+    except (ModelFailure, ValueError) as exc:
+        code = exc.code if isinstance(exc, ModelFailure) else "rcaeval_initialization_failed"
+        metrics.setdefault("failure_context_snapshot", {
+            "durable_messages": last_context,
+            "model_request_messages": last_request,
+            "diagnostics": last_diagnostics,
+        })
+        investigations.fail(pool, investigation_id, job_id, code, draft,
+                            evaluation_result=metrics, worker_run_id=worker_run_id)
+        return
+    except Exception:
+        investigations.fail(
+            pool, investigation_id, job_id, "rcaeval_initialization_failed", draft,
+            evaluation_result={
+                **metrics,
+                "failure_context_snapshot": {
+                    "durable_messages": last_context,
+                    "model_request_messages": last_request,
+                    "diagnostics": last_diagnostics,
+                },
+            },
+            worker_run_id=worker_run_id,
+        )
+        return
 
     def estimate(candidate: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
         payload: dict[str, Any] = {"model": settings.model_name, "messages": candidate, "tools": tools,
@@ -242,13 +276,18 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 active_tools = [investigations.SUBMIT_REPORT_TOOL]
             else:
                 active_tools = orchestrator.schemas()
-            request = await fit(active_tools)
-            response = await call_model(request, active_tools,
-                                        final_submission=active_tools == [investigations.SUBMIT_REPORT_TOOL])
-            response, _ = policy.process(response)
-            choice = response["choices"][0]
-            assistant = choice["message"]
-            assistant.setdefault("content", None)
+            if recovered_assistant is None:
+                request = await fit(active_tools)
+                response = await call_model(request, active_tools,
+                                            final_submission=active_tools == [investigations.SUBMIT_REPORT_TOOL])
+                response, _ = policy.process(response)
+                choice = response["choices"][0]
+                assistant = choice["message"]
+                assistant.setdefault("content", None)
+            else:
+                assistant = recovered_assistant
+                recovered_assistant = None
+                choice = {"finish_reason": "tool_calls", "message": assistant}
             if choice["finish_reason"] != "tool_calls":
                 if metrics.get("budget_trigger") == "decision_round_limit" or report_repair:
                     metrics["termination_reason"] = "final_report_not_submitted"
@@ -276,15 +315,37 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 for item in calls:
                     args = json.loads(item["function"]["arguments"])
                     tool_call = ToolCall(item["id"], item["function"]["name"], args)
+                    def record(event: Any) -> None:
+                        if event.state is CallState.RUNNING:
+                            investigations.set_tool_lifecycle(
+                                pool, investigation_id, model_round, event.call_id, "running",
+                                job_id=job_id, worker_run_id=worker_run_id,
+                            )
+                        elif event.state is CallState.FAILED:
+                            investigations.set_tool_lifecycle(
+                                pool, investigation_id, model_round, event.call_id, "failed", event.result,
+                                job_id=job_id, worker_run_id=worker_run_id,
+                            )
+
                     admitted = await execute_call(
                         tool_call, registry, active_set,
                         lambda call: asyncio.to_thread(reader.dispatch, call.name, call.arguments),
-                        defer_settlement=True,
+                        record=record, defer_settlement=True,
                     )
                     result = admitted.result if admitted.state is not CallState.FAILED else admitted.result
                     result = await asyncio.to_thread(rcaeval_run.record_result, pool, investigation_id, job_id,
                                                      worker_run_id, item["id"], item["function"]["name"], args,
                                                      result, model_round, evaluator.case_id)
+                    if admitted.state is CallState.FAILED:
+                        investigations.set_tool_lifecycle(
+                            pool, investigation_id, model_round, item["id"], "failed", result,
+                            job_id=job_id, worker_run_id=worker_run_id,
+                        )
+                    else:
+                        investigations.set_tool_lifecycle(
+                            pool, investigation_id, model_round, item["id"], "completed", result,
+                            job_id=job_id, worker_run_id=worker_run_id,
+                        )
                     metrics["tool_calls"] += 1
                     metrics["evidence_count"] += 1
                     kind = rcaeval_run.classify_result(result, metrics=True)
