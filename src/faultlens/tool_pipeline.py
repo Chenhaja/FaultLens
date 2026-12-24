@@ -48,6 +48,73 @@ class LifecycleRecord:
     result: Any = None
 
 
+@dataclass(frozen=True)
+class UserProgress:
+    """Safe, concise communication around one meaningful logical tool call."""
+    rationale: str
+    observation: str | None
+    next_step: str | None
+    user_visible: bool = True
+
+
+_MECHANICAL_TOOL_SUFFIXES = ("_read_evidence",)
+_MEANINGFUL_TOOL_NAMES = {
+    "create_investigation", "ask_user", "read_context_message",
+    "prometheus_discover", "prometheus_query", "loki_discover",
+    "loki_query_logs", "loki_query_stats", "tempo_discover",
+    "tempo_search", "tempo_read_trace", "tcp_tls_check", "http_health_check",
+}
+
+
+def user_progress(name: str, result: Any = None) -> UserProgress | None:
+    """Build the output contract without exposing arguments, data, or reasoning.
+
+    Mechanical evidence paging and report submission are intentionally silent.
+    The returned text is based only on an allowlisted tool name and safe status.
+    """
+    if name not in _MEANINGFUL_TOOL_NAMES or name.endswith(_MECHANICAL_TOOL_SUFFIXES):
+        return None
+    labels = {
+        "create_investigation": "发起受控调查",
+        "ask_user": "请求补充关键信息",
+        "read_context_message": "读取用户明确指定的原始上下文",
+        "prometheus_discover": "确认 Prometheus 可用的观测范围",
+        "prometheus_query": "查询 Prometheus 指标",
+        "loki_discover": "确认 Loki 可用的日志范围",
+        "loki_query_logs": "查询 Loki 日志",
+        "loki_query_stats": "汇总 Loki 日志统计",
+        "tempo_discover": "确认 Tempo 可用的调用链范围",
+        "tempo_search": "查询 Tempo 调用链",
+        "tempo_read_trace": "读取已定位调用链的详情",
+        "tcp_tls_check": "执行已获明确授权的 TCP/TLS 检查",
+        "http_health_check": "执行已获明确授权的 HTTP 健康检查",
+    }
+    label = labels[name]
+    rationale = f"为了判断当前问题，我将{label}。"
+    if result is None:
+        return UserProgress(rationale, None, f"完成后我会说明观察到的结果，并决定下一步。")
+    if not isinstance(result, dict):
+        return UserProgress(rationale, "工具已返回结果。", "下一步将结合该结果与已有上下文继续判断。")
+    status = result.get("status")
+    if status in {"failed", "denied", "rejected", "cancelled", "unknown"}:
+        observation = "这一步未取得可用观测。"
+        next_step = "下一步将保留该缺口，并在现有能力范围内继续判断。"
+    elif name == "create_investigation" and status == "queued":
+        observation = "调查已可靠排队。"
+        next_step = "下一步由受控调查继续收集材料，并在完成后提供正式报告。"
+    elif result.get("evidence_ids"):
+        count = len(result["evidence_ids"]) if isinstance(result["evidence_ids"], list) else 1
+        observation = f"已取得 {count} 份观测材料。"
+        next_step = "下一步将结合这些材料与已有上下文继续判断。"
+    elif name == "ask_user" and status == "waiting_user":
+        observation = "需要的补充信息已明确。"
+        next_step = "下一步等待你的回答后继续调查。"
+    else:
+        observation = "工具已返回结果。"
+        next_step = "下一步将结合该结果与已有上下文继续判断。"
+    return UserProgress(rationale, observation, next_step)
+
+
 Executor = Callable[[ToolCall], Awaitable[Any]]
 Recorder = Callable[[LifecycleRecord], None]
 

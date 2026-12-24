@@ -11,6 +11,17 @@ import pytest
 from test_conversation_http import Harness, app
 from test_prometheus_http import PrometheusFixture
 from test_recovery_http import ONCE
+from faultlens.tool_pipeline import user_progress
+
+
+def test_user_progress_contract_silences_mechanical_calls_and_exposes_safe_meaningful_steps() -> None:
+    before = user_progress("prometheus_query")
+    after = user_progress("prometheus_query", {"status": "success", "evidence_ids": ["one", "two"]})
+    assert before is not None and before.rationale and before.next_step
+    assert after is not None and after.observation == "已取得 2 份观测材料。"
+    assert after.next_step
+    assert user_progress("prometheus_read_evidence") is None
+    assert user_progress("submit_report") is None
 
 
 def response(*calls: tuple[str, str, Any]) -> dict[str, Any]:
@@ -55,7 +66,7 @@ def test_latest_schema_starts_http_and_drains_worker_without_model(app: Harness)
     app.start()
     assert app.client.get("/api/conversations").status_code == 200
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(32,)]
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(33,)]
     drain(app)
     assert app.calls == []
 

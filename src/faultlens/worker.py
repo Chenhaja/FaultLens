@@ -28,7 +28,7 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
-from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+from faultlens.tool_pipeline import CallState, ToolCall, execute_call, user_progress
 from faultlens.tool_registry import (
     AgentTool, CHAT_TOOLSET, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
@@ -74,10 +74,16 @@ async def _admit_tool_call(
                 pool, investigation_id, model_round, call_id, "failed", event.result,
              worker_run_id=worker_run_id, job_id=job_id)
 
+    if call.name != "submit_report":
+        investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name)
     await execute_call(
         call, registry, toolset, executor,
         record=record, defer_settlement=True,
     )
+    if call.state is CallState.FAILED:
+        investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name, call.result)
+    elif call.name in (set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)):
+        investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name, call.result)
     if call.state is CallState.RUNNING and call.name != "submit_report":
         state, result = investigations._lifecycle_from_messages([
             {"role": "tool", "tool_call_id": call.call_id,
@@ -342,10 +348,16 @@ async def run() -> None:
                 if conversation_summary is not None:
                     with pool.connection() as conn:
                         conn.execute("UPDATE conversations SET context_summary=%s WHERE id=%s", (Jsonb(conversation_summary), conversation_id))
-                investigations.handoff(
+                investigations.record_turn_progress(
+                    pool, UUID(turn_id), attempt_id, worker_run_id, "create_investigation",
+                )
+                handoff_result = investigations.handoff(
                     pool, investigation_task, conversation_id, UUID(turn_id), attempt_id, worker_run_id,
                     calls[0]["id"], arguments["question"], arguments["scope"], safe_context,
                     input_count + tool_count > 0,
+                )
+                investigations.record_turn_progress(
+                    pool, UUID(turn_id), attempt_id, worker_run_id, "create_investigation", handoff_result,
                 )
                 logger.info("调查已可靠创建并交接", extra={"event": "investigation_handed_off", "conversation_id": str(conversation_id), **context})
                 return
@@ -855,16 +867,26 @@ async def run() -> None:
                 active_toolset = toolset_for_schemas(
                     "rcaeval" if evaluator_run is not None else "investigation", toolset,
                 )
+                observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
+                validation_errors: list[dict[str, Any]] = []
                 try:
                     active_toolset.validate(tool_registry)
                     for tool_call in calls:
-                        call_arguments = json.loads(tool_call["function"]["arguments"])
-                        validate_tool_call(
-                            tool_registry, active_toolset, tool_call["function"]["name"], call_arguments,
-                        )
+                        try:
+                            call_arguments = json.loads(tool_call["function"]["arguments"])
+                            validate_tool_call(
+                                tool_registry, active_toolset, tool_call["function"]["name"], call_arguments,
+                            )
+                        except (ValueError, TypeError, KeyError):
+                            validation_errors.append(tool_call)
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ModelFailure("unsupported_investigation_tool") from exc
-                observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
+                if validation_errors and any(
+                    item["function"]["name"] != "submit_report" for item in validation_errors
+                ) and (
+                    len(calls) == 1 or any(item["function"]["name"] not in observation_names for item in calls)
+                ):
+                    raise ModelFailure("unsupported_investigation_tool")
                 if evaluator_run is None and len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
                     raise ModelFailure("unsupported_investigation_tool")
                 agent_message = response["choices"][0]["message"]
@@ -1005,6 +1027,7 @@ async def run() -> None:
                         investigations.read_context_original, pool, identifier,
                         arguments["message_id"], arguments["offset"],
                     )
+                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result)
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
@@ -1027,6 +1050,10 @@ async def run() -> None:
                         model_round += 1
                         continue
                     question_result = investigations.wait_for_user(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"], agent_message, call["id"])
+                    investigations.record_user_progress(
+                        pool, identifier, model_round, call["id"], name,
+                        {"status": "waiting_user" if question_result != "supplement_pending" else "question_deferred"},
+                    )
                     if question_result == "supplement_pending":
                         late_supplements = unrepresented_supplements(messages)
                         if late_supplements:
