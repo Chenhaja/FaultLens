@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from faultlens import investigations, tcp_tls, http_health, service_mappings, refresh as topology_refresh, topology, rcaeval_run, rcaeval_topology, rcaeval_policy
+from faultlens.rcaeval_worker import create_orchestrator
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.config import Settings
@@ -28,9 +29,9 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
-from faultlens.tool_pipeline import CallState, ToolCall, execute_call, user_progress
+from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
 from faultlens.tool_registry import (
-    AgentTool, CHAT_TOOLSET, ToolRegistry, ToolSet, build_default_registry,
+    AgentTool, CHAT_TOOLSET, ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
 )
 from faultlens.logging import configure_logging
@@ -50,11 +51,7 @@ TCP_TLS_AUTHORIZATION_SNAPSHOT_MARKER = "Current active TCP/TLS authorizations (
 HTTP_HEALTH_AUTHORIZATION_SNAPSHOT_MARKER = "Current active HTTP health authorizations (request-local; not evidence):\n"
 
 
-async def _admit_tool_call(
-    pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
-    registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
-) -> ToolCall:
-    """Run the shared admission/lifecycle boundary before domain execution."""
+def _tool_call_from_item(item: dict[str, Any], registry: ToolRegistry) -> ToolCall:
     function = item.get("function") if isinstance(item, dict) else None
     function = function if isinstance(function, dict) else {}
     call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
@@ -64,7 +61,23 @@ async def _admit_tool_call(
         arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
     except (TypeError, ValueError):
         arguments = None
-    call = ToolCall(call_id, name, arguments)
+    try:
+        mode = registry.get(name).execution_mode
+    except ValueError:
+        mode = ExecutionMode.SERIAL
+    return ToolCall(call_id, name, arguments, mode=mode)
+
+
+async def _admit_tool_call(
+    pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
+    registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
+    call: ToolCall | None = None,
+) -> ToolCall:
+    """Run the shared admission/lifecycle boundary before domain execution."""
+    function = item.get("function") if isinstance(item, dict) else None
+    function = function if isinstance(function, dict) else {}
+    call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
+    call = call or _tool_call_from_item(item, registry)
 
     def record(event: Any) -> None:
         if event.state is CallState.RUNNING:
@@ -190,6 +203,11 @@ async def run() -> None:
     configure_logging()
     settings = Settings.load()
     evaluator_authorization = rcaeval_run.EvaluatorRun.load()
+    if evaluator_authorization is not None:
+        from faultlens import rcaeval_worker
+        rcaeval_worker.time = time
+        await rcaeval_worker.run()
+        return
     policy = SensitivePolicy(settings)
     pool = create_pool(settings)
     try:
@@ -424,12 +442,13 @@ async def run() -> None:
 
         try:
             evaluator_run = evaluator_authorization
+            evaluator_orchestrator = None
             if evaluator_run is not None:
-                evaluator_metrics.update(rcaeval_policy.initial_metrics(
-                    case_id=evaluator_run.case_id, condition=evaluator_run.condition,
-                    model=settings.model_name, report_instructions=investigations.REPORT_INSTRUCTIONS,
+                evaluator_orchestrator = create_orchestrator(
+                    evaluator_run, model_name=settings.model_name,
                     code_revision=os.environ.get("FAULTLENS_SOURCE_REVISION", "unknown"),
-                ))
+                )
+                evaluator_metrics.update(evaluator_orchestrator.initial_metrics())
             if evaluator_run is not None and evaluator_run.investigation_id != identifier:
                 raise ModelFailure("evaluator_investigation_mismatch")
             tool_registry = _worker_tool_registry()
@@ -443,9 +462,9 @@ async def run() -> None:
                 from faultlens.rcaeval_reader import BENCHMARK_TOOLS, CaseReader
                 evaluator_reader = CaseReader(evaluator_run.case_dir, evaluator_run.case_id)
                 safe_context = [{"role": "user", "content": "Investigate this anonymous RCAEval case using only the six read-only case tools. Missing telemetry is unavailable, not an empty successful observation. Submit a complete FaultLens report. Include your own ordered service_ranking only when supported by evidence; otherwise omit it or use an empty list."}]
-                toolset = [*BENCHMARK_TOOLS, investigations.SUBMIT_REPORT_TOOL]
+                toolset = evaluator_orchestrator.schemas()
                 input_count = 0
-                messages = assemble_prompt(investigation=True, runtime=[{"role": "system", "content": investigations.REPORT_INSTRUCTIONS + "\nThis is an isolated anonymous offline evaluator case. Do not ask questions, treat historical topology as current evidence, infer unavailable modalities as empty, or claim live observations. Only use the six presented read-only case tools, then submit one final report."}, *safe_context]).messages()
+                messages = evaluator_orchestrator.prompt([{"role": "user", "content": safe_context[0]["content"]}])
                 if evaluator_run.condition == "warm":
                     if evaluator_run.topology_path is None:
                         raise ModelFailure("evaluator_topology_not_authorized")
@@ -852,8 +871,9 @@ async def run() -> None:
                         schema_validation=declaration["function"]["name"] != "submit_report",
                     ))
                 registry = ToolRegistry(declarations)
-                active_set = ToolSet("worker-turn", frozenset(registry.names()))
                 if evaluator_run is not None:
+                    if evaluator_orchestrator is None:
+                        raise ModelFailure("evaluator_orchestrator_missing")
                     from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
                     denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
                     if denial is not None:
@@ -864,18 +884,18 @@ async def run() -> None:
                     ):
                         evaluator_metrics["termination_reason"] = "observation_not_allowed"
                         raise ModelFailure("observation_not_allowed")
-                active_toolset = toolset_for_schemas(
-                    "rcaeval" if evaluator_run is not None else "investigation", toolset,
-                )
+                    active_set = evaluator_orchestrator.toolset_for(toolset)
+                else:
+                    active_set = toolset_for_schemas("investigation", toolset)
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
                 validation_errors: list[dict[str, Any]] = []
                 try:
-                    active_toolset.validate(tool_registry)
+                    active_set.validate(registry)
                     for tool_call in calls:
                         try:
                             call_arguments = json.loads(tool_call["function"]["arguments"])
                             validate_tool_call(
-                                tool_registry, active_toolset, tool_call["function"]["name"], call_arguments,
+                                registry, active_set, tool_call["function"]["name"], call_arguments,
                             )
                         except (ValueError, TypeError, KeyError):
                             validation_errors.append(tool_call)
@@ -895,12 +915,31 @@ async def run() -> None:
                     investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round, worker_run_id=worker_run_id)
                 pending_tool_call = agent_message
                 admitted_calls: dict[str, ToolCall] = {}
-                for item in calls:
+                items_by_id = {item.get("id"): item for item in calls}
+                pipeline_calls = [_tool_call_from_item(item, registry) for item in calls]
+
+                async def admit_in_pipeline(tool_call: ToolCall) -> ToolCall:
+                    item = items_by_id.get(tool_call.call_id)
+                    if item is None:
+                        tool_call.state = CallState.FAILED
+                        tool_call.result = {"status": "failed", "error_code": "unknown_tool_call"}
+                        return tool_call
                     admitted = await _admit_tool_call(
                         pool, identifier, model_round, item, registry, active_set,
                         execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
+                        call=tool_call,
                     )
                     admitted_calls[admitted.call_id] = admitted
+                    return admitted
+
+                await execute_batch(
+                    pipeline_calls,
+                    execute_pipeline_domain,
+                    concurrency_limit=max(1, settings.conversation_concurrency),
+                    runner=admit_in_pipeline,
+                )
+                # The pipeline returns calls in model order; keep the map for
+                # existing report and domain-specific continuation branches.
                 invalid_calls = {
                     call_id: admitted for call_id, admitted in admitted_calls.items()
                     if admitted.state is CallState.FAILED

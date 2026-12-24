@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from faultlens.tool_registry import ToolRegistry, ToolSet, validate_tool_call
+from faultlens.tool_registry import ExecutionMode, ToolRegistry, ToolSet, validate_tool_call
 
 
 class CallState(str, Enum):
@@ -15,12 +15,6 @@ class CallState(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     UNKNOWN = "unknown"
-
-
-class ExecutionMode(str, Enum):
-    SERIAL = "serial"
-    CONCURRENT = "concurrent"
-    CONDITIONAL = "conditional"
 
 
 @dataclass
@@ -117,6 +111,7 @@ def user_progress(name: str, result: Any = None) -> UserProgress | None:
 
 Executor = Callable[[ToolCall], Awaitable[Any]]
 Recorder = Callable[[LifecycleRecord], None]
+Runner = Callable[[ToolCall], Awaitable[ToolCall]]
 
 
 def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
@@ -213,19 +208,33 @@ async def execute_call(
     return call
 
 
-async def execute_batch(calls: Sequence[ToolCall], executor: Executor, *, concurrency_limit: int = 4) -> PipelineResult:
-    """Execute a homogeneous batch, preserving order and partial success."""
+async def execute_batch(
+    calls: Sequence[ToolCall], executor: Executor, *, concurrency_limit: int = 4,
+    runner: Runner | None = None,
+) -> PipelineResult:
+    """Execute one model-response batch, splitting modes and preserving order.
+
+    ``runner`` lets an integration provide the full admission/lifecycle seam;
+    the default runner remains a lightweight executor for domain-neutral callers.
+    """
     if concurrency_limit < 1:
         raise ValueError("concurrency_limit must be positive")
     calls = list(calls)
+    if any(call.mode is ExecutionMode.CONDITIONAL for call in calls):
+        raise ValueError("conditional execution mode is not implemented")
     semaphore = asyncio.Semaphore(concurrency_limit)
 
     async def run(call: ToolCall) -> None:
-        call.state = CallState.RUNNING
         try:
             async with semaphore:
-                call.result = await executor(call)
-            call.state = CallState.COMPLETED
+                if runner is not None:
+                    await runner(call)
+                    if call.state is CallState.RUNNING:
+                        call.state = CallState.COMPLETED
+                else:
+                    call.state = CallState.RUNNING
+                    call.result = await executor(call)
+                    call.state = CallState.COMPLETED
         except asyncio.CancelledError:
             call.state = CallState.UNKNOWN
             raise

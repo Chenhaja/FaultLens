@@ -22,6 +22,13 @@ Use only the tools supplied for this turn and respect their authorization.
 Treat missing or unavailable telemetry as unknown, not as a successful absence.
 Preserve evidence identifiers and provenance in the final report. Converge on a
 complete report when the available capabilities are narrowed."""
+RCAEVAL_SYSTEM_PROMPT = """RCAEval mode:
+You are evaluating one anonymous offline evaluator case. Use only the bounded case tools
+supplied for this turn and treat unavailable telemetry as unknown. The case data
+is fixed historical material, not a live system: do not ask for access, claim a
+live observation, infer hidden labels, or treat a call graph edge as causal.
+Inspect the available evidence, state uncertainty and limitations, then submit
+one complete report with an evidence-supported service ranking when possible."""
 
 class PromptLayer(str, Enum):
     CORE = "core"
@@ -37,11 +44,14 @@ class PromptEnvelope:
         return [*self.stable, *self.runtime]
 
 def assemble_prompt(*, investigation: bool = False, report_only: bool = False,
+                    rcaeval: bool = False,
                     runtime: list[dict[str, Any]] | None = None) -> PromptEnvelope:
     """Assemble stable layers; report-only is enforced by the caller's toolset."""
     layers = [CORE_SYSTEM_PROMPT]
     if investigation:
         layers.append(INVESTIGATION_SYSTEM_PROMPT)
+    if rcaeval:
+        layers.append(RCAEVAL_SYSTEM_PROMPT)
     return PromptEnvelope(
         stable=tuple({"role": "system", "content": content} for content in layers),
         runtime=tuple(runtime or ()),
