@@ -1,0 +1,206 @@
+"""Lifecycle acceptance through isolated PostgreSQL, HTTP and native workers."""
+from __future__ import annotations
+
+import json
+from typing import Any
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from test_conversation_http import Harness, app
+from test_prometheus_http import PrometheusFixture
+from test_recovery_http import ONCE
+
+
+def response(*calls: tuple[str, str, Any]) -> dict[str, Any]:
+    return {"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": [
+            {"id": identifier, "type": "function", "function": {
+                "name": name, "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments),
+            }} for identifier, name, arguments in calls
+        ],
+    }}]}
+
+
+def report() -> dict[str, Any]:
+    return {
+        "coverage": "Local substitute observation", "certainty": "inconclusive",
+        "conclusion": "Insufficient observations to identify a cause", "evidence": [],
+        "alternatives": ["Other causes remain possible"], "gaps": ["No trend evidence"],
+        "recommendations": ["Collect a longer observation window"],
+        "risks": ["A snapshot cannot establish causation"], "recovery_status": "Not verified",
+    }
+
+
+def configure(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="16384", FAULTLENS_MODEL_CONTEXT_TOKENS="32768",
+                   FAULTLENS_MAX_CONTEXT_BYTES="65536", FAULTLENS_MAX_RESPONSE_BYTES="32768")
+
+
+def enqueue(app: Harness) -> str:
+    result = app.client.post("/api/investigations", json={
+        "question": "Investigate the local observation", "submission_id": str(uuid4()),
+    })
+    assert result.status_code == 202, result.text
+    return result.json()["id"]
+
+
+def drain(app: Harness) -> None:
+    app.worker(ONCE + "\nworker.main()\n")
+    assert app.processes[-1].wait(timeout=45) == 0, app.log_text()
+
+
+def test_latest_schema_starts_http_and_drains_worker_without_model(app: Harness) -> None:
+    app.start()
+    assert app.client.get("/api/conversations").status_code == 200
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(32,)]
+    drain(app)
+    assert app.calls == []
+
+
+@pytest.mark.parametrize("invalid_index", [0, 1, 2])
+def test_worker_batch_preserves_model_order_and_independent_successes(app: Harness, invalid_index: int) -> None:
+    fixture = PrometheusFixture()
+    configure(app)
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    calls = [(f"query-{index}", "prometheus_query",
+              {"query": "up", "mode": "instant"} if index != invalid_index else {"query": 17})
+             for index in range(3)]
+    app.replies = [response(*calls), response(("report", "submit_report", report()))]
+    try:
+        app.start()
+        identifier = enqueue(app)
+        drain(app)
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        assert detail["status"] == "completed_inconclusive", detail
+        assert len(fixture.calls) == 2
+        assert len(app.calls) == 2 and not app.reply_overflow
+        delivered = [item for item in app.calls[1]["body"]["messages"] if item["role"] == "tool"]
+        assert [item["tool_call_id"] for item in delivered] == ["query-0", "query-1", "query-2"]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            states = dict(conn.execute(
+                "SELECT call_id,state FROM investigation_tool_lifecycle WHERE investigation_id=%s", (identifier,),
+            ).fetchall())
+        assert states == {**{f"query-{index}": "failed" if index == invalid_index else "completed"
+                              for index in range(3)}, "report": "completed"}
+        assert len(detail["evidence"]) == 2
+    finally:
+        fixture.close()
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed"])
+def test_terminal_report_does_not_relabel_unrelated_unknown_outcome(app: Harness, terminal: str) -> None:
+    configure(app)
+    app.replies = [response(("report", "submit_report", report()))] if terminal == "completed" else [response(("report", "submit_report", "{"))]
+    app.start()
+    identifier = enqueue(app)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(
+            "INSERT INTO investigation_tool_lifecycle(investigation_id,model_round,call_id,tool_name,arguments,state) "
+            "VALUES (%s,1,'unrelated-unknown','prometheus_query','{}','unknown')", (identifier,),
+        )
+    drain(app)
+    detail = app.client.get(f"/api/investigations/{identifier}").json()
+    assert detail["status"] == ("completed_inconclusive" if terminal == "completed" else "failed"), detail
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute(
+            "SELECT state FROM investigation_tool_lifecycle WHERE investigation_id=%s AND call_id='unrelated-unknown'",
+            (identifier,),
+        ).fetchone() == ("unknown",)
+    assert len(app.calls) == 1 and not app.reply_overflow
+
+
+def test_worker_commits_each_lifecycle_before_next_independent_call(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    configure(app)
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.replies = [response(("first", "prometheus_query", {"query": "up", "mode": "instant"}),
+                            ("second", "prometheus_query", {"query": "up", "mode": "instant"})),
+                   response(("report", "submit_report", report()))]
+    seen = []
+    try:
+        app.start()
+        identifier = enqueue(app)
+        def observe(path: str) -> None:
+            if len(fixture.calls) == 2:
+                with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                    seen.append(conn.execute(
+                        "SELECT state FROM investigation_tool_lifecycle WHERE investigation_id=%s AND call_id='first'",
+                        (identifier,),
+                    ).fetchone()[0])
+        fixture.on_request = observe
+        drain(app)
+        assert seen == ["completed"]
+        assert app.client.get(f"/api/investigations/{identifier}").json()["status"] == "completed_inconclusive"
+        assert len(fixture.calls) == 2 and len(app.calls) == 2 and not app.reply_overflow
+    finally:
+        fixture.close()
+
+
+@pytest.mark.parametrize("arguments", ["{", "[]", "null", '{"extra":NaN}', '{"extra":[{"value":1e999}]}'])
+def test_report_admission_rejects_malformed_or_nonfinite_without_repair_call(app: Harness, arguments: str) -> None:
+    configure(app)
+    app.replies = [response(("unsafe-report", "submit_report", arguments))]
+    app.start()
+    identifier = enqueue(app)
+    drain(app)
+    detail = app.client.get(f"/api/investigations/{identifier}").json()
+    assert detail["status"] == "failed", detail
+    assert detail["report"] is None
+    assert len(app.calls) == 1 and not app.reply_overflow
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        row = conn.execute(
+            "SELECT state FROM investigation_tool_lifecycle WHERE investigation_id=%s AND call_id='unsafe-report'",
+            (identifier,),
+        ).fetchone()
+        # Malformed/non-object inputs fail the model protocol before checkpointing.
+        assert row == (("failed",) if arguments.startswith('{"extra"') else None)
+
+
+def test_report_business_invalid_dictionary_reaches_one_domain_repair(app: Harness) -> None:
+    configure(app)
+    app.replies = [response(("invalid-report", "submit_report", {"certainty": "invalid"})),
+                   response(("repaired-report", "submit_report", report()))]
+    app.start()
+    identifier = enqueue(app)
+    drain(app)
+    detail = app.client.get(f"/api/investigations/{identifier}").json()
+    assert detail["status"] == "completed_inconclusive", detail
+    assert len(app.calls) == 2 and not app.reply_overflow
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert dict(conn.execute(
+            "SELECT call_id,state FROM investigation_tool_lifecycle WHERE investigation_id=%s", (identifier,),
+        ).fetchall()) == {"invalid-report": "failed", "repaired-report": "completed"}
+
+
+
+def test_stale_worker_cannot_settle_lifecycle_or_fail_replacement(app: Harness) -> None:
+    fixture = PrometheusFixture()
+    configure(app)
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.replies = [response(("owned-query", "prometheus_query", {"query": "up", "mode": "instant"}))]
+    replacement_id = uuid4()
+    try:
+        app.start()
+        identifier = enqueue(app)
+        def transfer_owner(path: str) -> None:
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=0,reconciled_at=now() WHERE reconciled_at IS NULL")
+                conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (replacement_id,))
+                conn.execute("UPDATE investigations SET worker_run_id=%s WHERE id=%s", (replacement_id, identifier))
+        fixture.on_request = transfer_owner
+        app.worker(ONCE + "\nworker.main()\n")
+        assert app.processes[-1].wait(timeout=45) == 0, app.log_text()
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        assert detail["status"] in {"running", "failed"}, detail
+        assert detail["report"] is None
+        assert len(app.calls) == 1 and not app.reply_overflow
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT state FROM investigation_tool_lifecycle WHERE investigation_id=%s AND call_id='owned-query'",
+                (identifier,),
+            ).fetchone()[0] in {"running", "unknown"}
+    finally:
+        fixture.close()

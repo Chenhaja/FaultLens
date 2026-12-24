@@ -5,6 +5,7 @@ calls. Domain owners provide a schema and executor; callers choose a ToolSet.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 
@@ -74,10 +75,21 @@ class ToolSet:
         if name not in self.tool_names:
             raise ValueError(f"tool outside ToolSet {self.name}: {name}")
 
+def finite_json(value: Any) -> bool:
+    """Reject non-JSON values recursively even when business schema repair is allowed."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and finite_json(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(finite_json(item) for item in value)
+    return value is None or isinstance(value, (str, int, bool))
+
+
 def validate_tool_call(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any) -> AgentTool:
     toolset.require(name)
     tool = registry.get(name)
-    if not isinstance(arguments, dict):
+    if not isinstance(arguments, dict) or not finite_json(arguments):
         raise ValueError("tool arguments must be an object")
     # JSON Schema validation remains the domain's responsibility; this seam only
     # prevents unknown/out-of-set calls before an executor can run.

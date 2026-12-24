@@ -27,7 +27,7 @@ class ExecutionMode(str, Enum):
 class ToolCall:
     call_id: str
     name: str
-    arguments: dict[str, Any]
+    arguments: Any
     mode: ExecutionMode = ExecutionMode.SERIAL
     state: CallState = CallState.PENDING
     result: Any = None
@@ -43,7 +43,7 @@ class PipelineResult:
 class LifecycleRecord:
     call_id: str
     name: str
-    arguments: Mapping[str, Any]
+    arguments: Any
     state: CallState
     result: Any = None
 
@@ -103,7 +103,7 @@ def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, argu
 
 def _record(call: ToolCall, recorder: Recorder | None) -> None:
     if recorder is not None:
-        recorder(LifecycleRecord(call.call_id, call.name, dict(call.arguments), call.state, call.result))
+        recorder(LifecycleRecord(call.call_id, call.name, dict(call.arguments) if isinstance(call.arguments, dict) else call.arguments, call.state, call.result))
 
 
 async def execute_call(
