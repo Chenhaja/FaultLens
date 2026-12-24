@@ -6,6 +6,7 @@ calls. Domain owners provide a schema and executor; callers choose a ToolSet.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Iterable, Mapping
 
 Executor = Callable[..., Any]
@@ -16,6 +17,7 @@ class AgentTool:
     schema: Mapping[str, Any]
     executor: Executor
     owner: str = ""
+    schema_validation: bool = True
 
     def advertisement(self) -> Mapping[str, Any]:
         return self.schema
@@ -78,12 +80,93 @@ def validate_tool_call(registry: ToolRegistry, toolset: ToolSet, name: str, argu
     tool = registry.get(name)
     if not isinstance(arguments, dict):
         raise ValueError("tool arguments must be an object")
-    # JSON Schema validation remains the domain's responsibility; this seam only
-    # prevents unknown/out-of-set calls before an executor can run.
+    _validate_finite_numbers(arguments, "arguments")
+    if tool.schema_validation:
+        parameters = tool.schema.get("function", {}).get("parameters", {})
+        _validate_schema_value(arguments, parameters, "arguments")
     return tool
+
+
+def _validate_finite_numbers(value: Any, path: str) -> None:
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError(f"{path} must be a finite JSON number")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_finite_numbers(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_finite_numbers(item, f"{path}[{index}]")
+
+
+def _validate_schema_value(value: Any, schema: Mapping[str, Any], path: str) -> None:
+    """Validate the JSON Schema subset used by model-facing tool declarations."""
+    expected = schema.get("type")
+    matches = {
+        "object": lambda item: isinstance(item, dict),
+        "array": lambda item: isinstance(item, list),
+        "string": lambda item: isinstance(item, str),
+        "integer": lambda item: type(item) is int,
+        "number": lambda item: type(item) in (int, float),
+        "boolean": lambda item: isinstance(item, bool),
+        "null": lambda item: item is None,
+    }
+    if expected in matches and not matches[expected](value):
+        raise ValueError(f"{path} must be {expected}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path} is not an allowed value")
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        missing = set(schema.get("required", ())) - value.keys()
+        if missing:
+            raise ValueError(f"{path} is missing required properties: {sorted(missing)}")
+        if schema.get("additionalProperties") is False:
+            extra = value.keys() - properties.keys()
+            if extra:
+                raise ValueError(f"{path} has unknown properties: {sorted(extra)}")
+        for key, item in value.items():
+            child_schema = properties.get(key)
+            if child_schema is not None:
+                _validate_schema_value(item, child_schema, f"{path}.{key}")
+    elif isinstance(value, list):
+        item_schema = schema.get("items")
+        if isinstance(item_schema, Mapping):
+            for index, item in enumerate(value):
+                _validate_schema_value(item, item_schema, f"{path}[{index}]")
+    elif isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            raise ValueError(f"{path} is shorter than allowed")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            raise ValueError(f"{path} is longer than allowed")
+    if type(value) in (int, float):
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ValueError(f"{path} is below minimum")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise ValueError(f"{path} exceeds maximum")
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise ValueError(f"{path} has too few items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            raise ValueError(f"{path} has too many items")
 
 def build_registry(*declarations: AgentTool) -> ToolRegistry:
     return ToolRegistry(declarations)
+
+
+def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> ToolSet:
+    """Select configured advertisements within the flow's explicit capability bound."""
+    names = tuple(schema.get("function", {}).get("name") for schema in schemas)
+    if any(not isinstance(tool_name, str) or not tool_name for tool_name in names):
+        raise ValueError(f"ToolSet {name} contains a schema without a function name")
+    if len(set(names)) != len(names):
+        raise ValueError(f"ToolSet {name} contains duplicate tool names")
+    policies = {"chat": CHAT_TOOLSET, "investigation": INVESTIGATION_TOOLSET, "rcaeval": RCA_EVAL_TOOLSET}
+    try:
+        policy = policies[name]
+    except KeyError as exc:
+        raise ValueError(f"unknown flow ToolSet: {name}") from exc
+    for tool_name in names:
+        policy.require(tool_name)
+    return ToolSet(name, frozenset(names))
 
 # Flow policy is explicit and inert.  Adding a declaration does not alter any set.
 CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))
@@ -92,6 +175,7 @@ INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
     "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
     "tcp_tls_check", "http_health_check", "ask_user", "submit_service_mapping", "submit_report",
+    "read_context_message",
 }))
 RCAEval_TOOLSET = ToolSet("rcaeval", frozenset({
     "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph", "submit_report",
@@ -104,3 +188,14 @@ def declaration_from_schema(schema: Mapping[str, Any], executor: Executor, *, ow
     if not isinstance(name, str) or not name:
         raise ValueError("tool schema has no function name")
     return AgentTool(name=name, schema=schema, executor=executor, owner=owner)
+
+
+def build_default_registry() -> ToolRegistry:
+    """Aggregate domain declarations only; registration grants no flow access."""
+    from faultlens import investigations, tcp_tls, http_health, service_mappings, rcaeval_reader
+
+    return ToolRegistry(
+        declaration
+        for domain in (investigations, tcp_tls, http_health, service_mappings, rcaeval_reader)
+        for declaration in domain.tool_declarations()
+    )

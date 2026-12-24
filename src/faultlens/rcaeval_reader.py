@@ -395,3 +395,11 @@ class CaseReader:
         ordered = sorted(edges.items(), key=lambda item: (-item[1], item[0]))
         return {"edges": [{"caller": c, "callee": s, "calls": n} for (c, s), n in ordered[:100]],
                 "n_edges": len(edges), "truncated": len(edges) > 100}
+
+
+def tool_declarations():
+    """Publish case-local tools; callers supply the authorized CaseReader instance."""
+    from faultlens.tool_registry import AgentTool
+
+    return tuple(AgentTool(schema["function"]["name"], schema, CaseReader.dispatch, "rcaeval_reader")
+                 for schema in BENCHMARK_TOOLS)

@@ -19,6 +19,9 @@ from procrastinate.tasks import Task
 
 from faultlens import conversations
 from faultlens.config import Settings
+# Compatibility aliases; the probe/mapping domains own these advertisements.
+from faultlens.tcp_tls import TCP_TLS_TOOL
+from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
 from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
@@ -182,26 +185,7 @@ CREATE_INVESTIGATION_TOOL = {
     },
 }
 
-SUBMIT_SERVICE_MAPPING_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "submit_service_mapping",
-        "description": "提交服务标识映射候选或有保存证据支持的 verified 断言。verified 的 service 是你的语义身份判断，程序只机械校验证据归属、来源、成功、完整性和标识链接；不得从名称推断环境/范围，未知保持未知。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "service": {"type": "string"},
-                "source": {"type": "string", "enum": ["tempo", "prometheus", "loki"]},
-                "query_identifier": {"type": "string"},
-                "status": {"type": "string", "enum": ["candidate", "verified"]},
-                "evidence_id": {"type": "string"},
-                "uncertainty": {"type": "string"},
-            },
-            "required": ["service", "source", "query_identifier", "status", "uncertainty"],
-            "additionalProperties": False,
-        },
-    },
-}
+
 
 
 SUBMIT_REPORT_TOOL = {
@@ -252,7 +236,7 @@ TEMPO_TOOLS = [
 ]
 TEMPO_TOOL_NAMES: tuple[str, ...] = ("tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence")
 
-TCP_TLS_TOOL = {"type": "function", "function": {"name": "tcp_tls_check", "description": "执行已由用户批准的单一主机和端口 TCP/TLS 连通性检查；不得扫描或尝试其他目标。", "parameters": {"type": "object", "properties": {"authorization_id": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer"}, "tls": {"type": "boolean"}}, "required": ["authorization_id", "host", "port", "tls"], "additionalProperties": False}}}
+
 
 PROMETHEUS_TOOLS = [
     {
@@ -1489,3 +1473,27 @@ def cleanup_reports(pool: ConnectionPool[Any], retention_seconds: int, max_bytes
                 (retention_seconds, retention_seconds, max_bytes),
             )
             return int(result.rowcount)
+
+
+def tool_declarations():
+    """Declare investigation actions and persisted telemetry execution entries.
+
+    Resolve public executor symbols when collecting declarations so existing
+    monkeypatches and instrumentation remain effective. Authorization, evidence,
+    replay and report repair stay in the domain entry points.
+    """
+    from faultlens.context import READ_CONTEXT_TOOL
+    from faultlens.tool_registry import AgentTool
+
+    return (
+        AgentTool("create_investigation", CREATE_INVESTIGATION_TOOL, handoff, "investigations"),
+        AgentTool("ask_user", ASK_USER_TOOL, wait_for_user, "investigations"),
+        AgentTool("submit_report", SUBMIT_REPORT_TOOL, complete, "investigations", schema_validation=False),
+        AgentTool("read_context_message", READ_CONTEXT_TOOL, read_context_original, "investigations"),
+        *(AgentTool(schema["function"]["name"], schema, execute_prometheus_tool, "investigations")
+          for schema in PROMETHEUS_TOOLS),
+        *(AgentTool(schema["function"]["name"], schema, execute_loki_tool, "investigations")
+          for schema in LOKI_TOOLS),
+        *(AgentTool(schema["function"]["name"], schema, execute_tempo_tool, "investigations")
+          for schema in TEMPO_TOOLS),
+    )

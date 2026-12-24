@@ -87,7 +87,11 @@ def test_warm_evaluator_receives_case_id_agnostic_topology(tmp_path: Path, app: 
     assert "Historical topology (not current evidence)" in context
     assert "frontend" in context and "checkout" in context
     assert source_id not in context
-    assert "provenance" not in context
+    # Generic evidence-provenance instructions are stable prompt text, not a
+    # leak of the private topology artifact's serialized metadata.
+    for private_key in ("provenance", "source_case_id", "trace_sha256", "observation_start_us",
+                        "observation_end_us", "split_sha256", "generation"):
+        assert json.dumps(private_key) not in context
     assert result["topology_condition"] == "warm"
 
 
@@ -127,8 +131,8 @@ def test_input_token_limit_failure_persists_context_before_model_request(app: Ha
     snapshot = result["failure_context_snapshot"]
     assert snapshot["diagnostics"]["stage"] == "context_preparation"
     assert snapshot["diagnostics"]["failure_code"] == "input_token_limit"
-    assert snapshot["diagnostics"]["durable_message_count"] == 2
-    assert snapshot["diagnostics"]["request_message_count"] == 2
+    assert snapshot["diagnostics"]["durable_message_count"] == len(snapshot["durable_messages"])
+    assert snapshot["diagnostics"]["request_message_count"] == len(snapshot["model_request_messages"])
     assert snapshot["diagnostics"]["estimated_input_tokens"] > snapshot["diagnostics"]["max_input_tokens"]
     assert snapshot["diagnostics"]["token_reserve"] == 1
     assert snapshot["diagnostics"]["compaction_completed"] is False
@@ -339,7 +343,9 @@ def decision_limit_replies(app: Harness, final_reply):
     return counts
 
 
-@pytest.mark.parametrize("max_input_tokens", [8192, 7168], ids=["without-compaction", "with-compaction"])
+# Leave room for the stable prompt layers in the no-compaction fixture;
+# the constrained fixture still exercises compaction without changing budgets.
+@pytest.mark.parametrize("max_input_tokens", [16384, 7168], ids=["without-compaction", "with-compaction"])
 def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: Path, max_input_tokens: int):
     case = tmp_path / "report-only-stop-case"
     case.mkdir()
@@ -369,7 +375,7 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     assert detail["status"] == "failed"
     assert len(app.calls) == 31 + counts["summaries"]
     assert counts["observations"] == 30 and counts["reports"] == 1
-    assert (counts["summaries"] > 0) == (max_input_tokens < 8192)
+    assert (counts["summaries"] > 0) == (max_input_tokens == 7168)
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     import psycopg
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -386,7 +392,9 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     assert prediction_count == 0
 
 
-@pytest.mark.parametrize("max_input_tokens", [8192, 7168], ids=["without-compaction", "with-compaction"])
+# Leave room for the stable prompt layers in the no-compaction fixture;
+# the constrained fixture still exercises compaction without changing budgets.
+@pytest.mark.parametrize("max_input_tokens", [16384, 7168], ids=["without-compaction", "with-compaction"])
 def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path: Path, max_input_tokens: int):
     case = tmp_path / "round-limit-case"
     case.mkdir()
@@ -419,7 +427,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
     assert len(app.calls) == 31 + counts["summaries"]
     assert counts["observations"] == 30 and counts["reports"] == 1
-    assert (counts["summaries"] > 0) == (max_input_tokens < 8192)
+    assert (counts["summaries"] > 0) == (max_input_tokens == 7168)
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     assert app.calls[-1]["body"]["tool_choice"] == {
         "type": "function", "function": {"name": "submit_report"}}
