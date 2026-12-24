@@ -6,6 +6,7 @@ calls. Domain owners provide a schema and executor; callers choose a ToolSet.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Iterable, Mapping
 
 Executor = Callable[..., Any]
@@ -16,6 +17,7 @@ class AgentTool:
     schema: Mapping[str, Any]
     executor: Executor
     owner: str = ""
+    schema_validation: bool = True
 
     def advertisement(self) -> Mapping[str, Any]:
         return self.schema
@@ -78,9 +80,22 @@ def validate_tool_call(registry: ToolRegistry, toolset: ToolSet, name: str, argu
     tool = registry.get(name)
     if not isinstance(arguments, dict):
         raise ValueError("tool arguments must be an object")
-    parameters = tool.schema.get("function", {}).get("parameters", {})
-    _validate_schema_value(arguments, parameters, "arguments")
+    _validate_finite_numbers(arguments, "arguments")
+    if tool.schema_validation:
+        parameters = tool.schema.get("function", {}).get("parameters", {})
+        _validate_schema_value(arguments, parameters, "arguments")
     return tool
+
+
+def _validate_finite_numbers(value: Any, path: str) -> None:
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError(f"{path} must be a finite JSON number")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_finite_numbers(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_finite_numbers(item, f"{path}[{index}]")
 
 
 def _validate_schema_value(value: Any, schema: Mapping[str, Any], path: str) -> None:
@@ -138,12 +153,19 @@ def build_registry(*declarations: AgentTool) -> ToolRegistry:
 
 
 def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> ToolSet:
-    """Create a flow's explicit selection from its configured advertisements."""
+    """Select configured advertisements within the flow's explicit capability bound."""
     names = tuple(schema.get("function", {}).get("name") for schema in schemas)
     if any(not isinstance(tool_name, str) or not tool_name for tool_name in names):
         raise ValueError(f"ToolSet {name} contains a schema without a function name")
     if len(set(names)) != len(names):
         raise ValueError(f"ToolSet {name} contains duplicate tool names")
+    policies = {"chat": CHAT_TOOLSET, "investigation": INVESTIGATION_TOOLSET, "rcaeval": RCA_EVAL_TOOLSET}
+    try:
+        policy = policies[name]
+    except KeyError as exc:
+        raise ValueError(f"unknown flow ToolSet: {name}") from exc
+    for tool_name in names:
+        policy.require(tool_name)
     return ToolSet(name, frozenset(names))
 
 # Flow policy is explicit and inert.  Adding a declaration does not alter any set.
@@ -153,6 +175,7 @@ INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
     "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
     "tcp_tls_check", "http_health_check", "ask_user", "submit_service_mapping", "submit_report",
+    "read_context_message",
 }))
 RCAEval_TOOLSET = ToolSet("rcaeval", frozenset({
     "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph", "submit_report",
@@ -165,3 +188,14 @@ def declaration_from_schema(schema: Mapping[str, Any], executor: Executor, *, ow
     if not isinstance(name, str) or not name:
         raise ValueError("tool schema has no function name")
     return AgentTool(name=name, schema=schema, executor=executor, owner=owner)
+
+
+def build_default_registry() -> ToolRegistry:
+    """Aggregate domain declarations only; registration grants no flow access."""
+    from faultlens import investigations, tcp_tls, http_health, service_mappings, rcaeval_reader
+
+    return ToolRegistry(
+        declaration
+        for domain in (investigations, tcp_tls, http_health, service_mappings, rcaeval_reader)
+        for declaration in domain.tool_declarations()
+    )

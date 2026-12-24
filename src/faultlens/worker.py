@@ -28,7 +28,7 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
-from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet, validate_tool_call, toolset_for_schemas
+from faultlens.tool_registry import CHAT_TOOLSET, ToolRegistry, build_default_registry, validate_tool_call, toolset_for_schemas
 from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
@@ -38,22 +38,8 @@ logger = logging.getLogger("faultlens.worker")
 
 
 def _worker_tool_registry() -> ToolRegistry:
-    """Aggregate model-facing declarations without granting any flow access."""
-    from faultlens.rcaeval_reader import BENCHMARK_TOOLS, CaseReader
-    declarations = [
-        AgentTool("create_investigation", investigations.CREATE_INVESTIGATION_TOOL, investigations.handoff, "investigations"),
-        AgentTool("ask_user", investigations.ASK_USER_TOOL, investigations.wait_for_user, "investigations"),
-        AgentTool("submit_service_mapping", investigations.SUBMIT_SERVICE_MAPPING_TOOL, service_mappings.append_mapping, "service_mappings"),
-        AgentTool("submit_report", investigations.SUBMIT_REPORT_TOOL, investigations.complete, "investigations"),
-        *(AgentTool(schema["function"]["name"], schema, investigations.execute_prometheus_tool, "prometheus") for schema in investigations.PROMETHEUS_TOOLS),
-        *(AgentTool(schema["function"]["name"], schema, investigations.execute_loki_tool, "loki") for schema in investigations.LOKI_TOOLS),
-        *(AgentTool(schema["function"]["name"], schema, investigations.execute_tempo_tool, "tempo") for schema in investigations.TEMPO_TOOLS),
-        AgentTool("tcp_tls_check", investigations.TCP_TLS_TOOL, tcp_tls.execute, "tcp_tls"),
-        AgentTool("http_health_check", http_health.HTTP_HEALTH_TOOL, http_health.execute, "http_health"),
-        AgentTool("read_context_message", READ_CONTEXT_TOOL, investigations.read_context_original, "investigations"),
-        *(AgentTool(schema["function"]["name"], schema, CaseReader.dispatch, "rcaeval_reader") for schema in BENCHMARK_TOOLS),
-    ]
-    return ToolRegistry(declarations)
+    """Compatibility entry point for the domain-owned declaration aggregate."""
+    return build_default_registry()
 
 
 TCP_TLS_AUTHORIZATION_SNAPSHOT_MARKER = "Current active TCP/TLS authorizations (request-local; not evidence):\n"
@@ -281,7 +267,7 @@ async def run() -> None:
                     raise ModelFailure("sensitive_processing_failed") from exc
 
             chat_registry = _worker_tool_registry()
-            chat_toolset = ToolSet("chat", frozenset({"create_investigation"}))
+            chat_toolset = CHAT_TOOLSET
             chat_tools = chat_toolset.schemas(chat_registry)
             safe_messages, conversation_summary = await prepare_context(
                 safe_messages,
@@ -479,6 +465,10 @@ async def run() -> None:
 
             if evaluator_run is None and READ_CONTEXT_TOOL not in toolset:
                 toolset.append(READ_CONTEXT_TOOL)
+            # Configured advertisements can narrow, never expand, a flow's policy.
+            toolset_for_schemas(
+                "rcaeval" if evaluator_run is not None else "investigation", toolset,
+            ).validate(tool_registry)
 
             async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, compaction: bool = False, final_submission: bool = False, evaluator_budget_final: bool = False) -> dict[str, Any]:
                 """Admit under the cancellation gate; stop the local HTTP task promptly."""
@@ -745,6 +735,17 @@ async def run() -> None:
                     model_round += 1
                     continue
                 calls = response["choices"][0]["message"]["tool_calls"]
+                if evaluator_run is not None:
+                    from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
+                    denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
+                    if denial is not None:
+                        evaluator_metrics.update(denial)
+                        raise ModelFailure("evaluator_tool_denied")
+                    if not observations_allowed and any(
+                        item["function"]["name"] in BENCHMARK_TOOL_NAMES for item in calls
+                    ):
+                        evaluator_metrics["termination_reason"] = "observation_not_allowed"
+                        raise ModelFailure("observation_not_allowed")
                 active_toolset = toolset_for_schemas(
                     "rcaeval" if evaluator_run is not None else "investigation", toolset,
                 )
@@ -757,12 +758,6 @@ async def run() -> None:
                         )
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ModelFailure("unsupported_investigation_tool") from exc
-                if evaluator_run is not None:
-                    from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
-                    denial = rcaeval_policy.response_denial(calls, BENCHMARK_TOOL_NAMES)
-                    if denial is not None:
-                        evaluator_metrics.update(denial)
-                        raise ModelFailure("evaluator_tool_denied")
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
                 if evaluator_run is None and len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
                     raise ModelFailure("unsupported_investigation_tool")

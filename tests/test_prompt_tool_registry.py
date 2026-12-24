@@ -1,3 +1,5 @@
+import pytest
+
 from faultlens.prompt import (
     CORE_SYSTEM_PROMPT,
     INVESTIGATION_SYSTEM_PROMPT,
@@ -96,12 +98,12 @@ def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
 def test_active_toolset_is_built_from_flow_configuration_and_checked_against_registry():
     registry = ToolRegistry([
         AgentTool(name, schema(name), lambda **_: None)
-        for name in ("create_investigation", "read_context_message", "describe_case")
+        for name in ("ask_user", "read_context_message", "describe_case")
     ])
-    configured = [schema("create_investigation"), schema("read_context_message")]
-    active = toolset_for_schemas("chat", configured)
+    configured = [schema("ask_user"), schema("read_context_message")]
+    active = toolset_for_schemas("investigation", configured)
     active.validate(registry)
-    assert active.tool_names == frozenset({"create_investigation", "read_context_message"})
+    assert active.tool_names == frozenset({"ask_user", "read_context_message"})
     assert "describe_case" not in active.tool_names
 
 
@@ -146,6 +148,45 @@ def test_validation_rejects_schema_invalid_arguments_before_executor():
     assert called == []
 
 
+def test_report_delegates_argument_validation_to_recoverable_domain_validator():
+    from faultlens.investigations import ReportValidationError, SUBMIT_REPORT_TOOL, validate_report
+
+    registry = ToolRegistry([
+        AgentTool("submit_report", SUBMIT_REPORT_TOOL, lambda **_: None,
+                  owner="investigations", schema_validation=False),
+    ])
+    toolset = ToolSet("investigation", frozenset({"submit_report"}))
+    # Missing fields and malformed field values are intentionally left for
+    # investigations.validate_report so the worker can enter its repair path.
+    assert validate_tool_call(registry, toolset, "submit_report", {"certainty": []})
+    try:
+        validate_report({
+            "coverage": "coverage", "certainty": [], "conclusion": "conclusion",
+            "evidence": [], "alternatives": ["alternative"], "gaps": ["gap"],
+            "recommendations": ["recommendation"], "risks": ["risk"],
+            "recovery_status": "unknown",
+        }, set())
+    except ReportValidationError as error:
+        assert (error.reason, error.field) == ("invalid_enum", "certainty")
+    else:
+        raise AssertionError("domain report validation did not reject malformed report")
+
+
+def test_non_finite_numbers_are_rejected_even_when_schema_validation_is_domain_owned():
+    registry = ToolRegistry([
+        AgentTool("submit_report", schema("submit_report"), lambda **_: None,
+                  schema_validation=False),
+    ])
+    toolset = ToolSet("investigation", frozenset({"submit_report"}))
+    for arguments in ({"value": float("nan")}, {"nested": [float("inf")]}, {"value": float("-inf")}):
+        try:
+            validate_tool_call(registry, toolset, "submit_report", arguments)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("non-finite JSON number was accepted")
+
+
 def test_validation_rejects_wrong_arguments_before_executor_and_unknown_registry_name():
     called = []
     registry = ToolRegistry([AgentTool("allowed", schema("allowed"), lambda **_: called.append(1))])
@@ -164,3 +205,86 @@ def test_validation_rejects_wrong_arguments_before_executor_and_unknown_registry
     else:
         raise AssertionError("non-object arguments were accepted")
     assert called == []
+
+
+@pytest.mark.parametrize("flow, permitted", [
+    ("chat", "create_investigation"),
+    ("investigation", "read_context_message"),
+    ("rcaeval", "describe_case"),
+])
+def test_configured_flow_cannot_expose_a_newly_registered_tool(flow, permitted):
+    calls = []
+    registry = ToolRegistry([
+        AgentTool(name, schema(name), lambda **_: calls.append(name))
+        for name in (permitted, "new_domain_tool")
+    ])
+    active = toolset_for_schemas(flow, [schema(permitted)])
+    assert active.schemas(registry) == [schema(permitted)]
+    registry.get("new_domain_tool")
+    with pytest.raises(ValueError, match="outside ToolSet"):
+        toolset_for_schemas(flow, [schema(permitted), schema("new_domain_tool")])
+    with pytest.raises(ValueError, match="outside ToolSet"):
+        validate_tool_call(registry, active, "new_domain_tool", {})
+    assert calls == []
+
+
+def test_owning_domains_publish_schemas_and_real_execution_entries():
+    from faultlens import investigations, tcp_tls, http_health, service_mappings, rcaeval_reader
+    from faultlens.context import READ_CONTEXT_TOOL
+
+    expected = {
+        investigations: {
+            "create_investigation": (investigations.CREATE_INVESTIGATION_TOOL, investigations.handoff),
+            "ask_user": (investigations.ASK_USER_TOOL, investigations.wait_for_user),
+            "submit_report": (investigations.SUBMIT_REPORT_TOOL, investigations.complete),
+            "read_context_message": (READ_CONTEXT_TOOL, investigations.read_context_original),
+            **{item["function"]["name"]: (item, investigations.execute_prometheus_tool)
+               for item in investigations.PROMETHEUS_TOOLS},
+            **{item["function"]["name"]: (item, investigations.execute_loki_tool)
+               for item in investigations.LOKI_TOOLS},
+            **{item["function"]["name"]: (item, investigations.execute_tempo_tool)
+               for item in investigations.TEMPO_TOOLS},
+        },
+        tcp_tls: {"tcp_tls_check": (tcp_tls.TCP_TLS_TOOL, tcp_tls.execute)},
+        http_health: {"http_health_check": (http_health.HTTP_HEALTH_TOOL, http_health.execute)},
+        service_mappings: {"submit_service_mapping": (
+            service_mappings.SUBMIT_SERVICE_MAPPING_TOOL, service_mappings.append_mapping)},
+        rcaeval_reader: {item["function"]["name"]: (item, rcaeval_reader.CaseReader.dispatch)
+                         for item in rcaeval_reader.BENCHMARK_TOOLS},
+    }
+    from faultlens.tool_registry import build_default_registry
+    registry = build_default_registry()
+    for domain, tools in expected.items():
+        declarations = {item.name: item for item in domain.tool_declarations()}
+        assert declarations.keys() == tools.keys()
+        for name, (advertisement, executor) in tools.items():
+            declaration = declarations[name]
+            assert declaration.schema is advertisement
+            assert declaration.executor is executor
+            assert declaration.owner == domain.__name__.rsplit(".", 1)[-1]
+            assert registry.get(name) == declaration
+    assert not registry.get("submit_report").schema_validation
+    for flow in (CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET):
+        flow.validate(registry)
+
+
+def test_aggregation_resolves_public_domain_executor_without_invoking_it(monkeypatch):
+    from faultlens import investigations, service_mappings, tcp_tls
+    from faultlens.tool_registry import build_default_registry
+
+    def instrumented_executor(*args, **kwargs):
+        raise AssertionError("registration and advertisement must not execute tools")
+
+    monkeypatch.setattr(investigations, "execute_prometheus_tool", instrumented_executor)
+    registry = build_default_registry()
+    assert registry.get("prometheus_query").executor is instrumented_executor
+    assert INVESTIGATION_TOOLSET.schemas(registry)
+    assert investigations.TCP_TLS_TOOL is tcp_tls.TCP_TLS_TOOL
+    assert investigations.SUBMIT_SERVICE_MAPPING_TOOL is service_mappings.SUBMIT_SERVICE_MAPPING_TOOL
+
+
+def test_unknown_registry_tools_are_rejected_even_if_the_selected_set_names_them():
+    registry = ToolRegistry()
+    selected = ToolSet("custom-selection", frozenset({"missing"}))
+    with pytest.raises(ValueError, match="unknown tool"):
+        validate_tool_call(registry, selected, "missing", {})

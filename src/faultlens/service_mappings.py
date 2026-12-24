@@ -2,6 +2,29 @@
 from __future__ import annotations
 
 from uuid import UUID, uuid4
+from typing import Any
+
+SUBMIT_SERVICE_MAPPING_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "submit_service_mapping",
+        "description": "提交服务标识映射候选或有保存证据支持的 verified 断言。verified 的 service 是你的语义身份判断，程序只机械校验证据归属、来源、成功、完整性和标识链接；不得从名称推断环境/范围，未知保持未知。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "source": {"type": "string", "enum": ["tempo", "prometheus", "loki"]},
+                "query_identifier": {"type": "string"},
+                "status": {"type": "string", "enum": ["candidate", "verified"]},
+                "evidence_id": {"type": "string"},
+                "uncertainty": {"type": "string"},
+            },
+            "required": ["service", "source", "query_identifier", "status", "uncertainty"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 
 def append_mapping(
     conn: Any, *, service: str, connection_id: str, scope: str | None,
@@ -91,3 +114,10 @@ def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
         (connection_id, scope, limit),
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def tool_declarations():
+    """Publish mapping submission without moving evidence/business validation."""
+    from faultlens.tool_registry import AgentTool
+
+    return (AgentTool("submit_service_mapping", SUBMIT_SERVICE_MAPPING_TOOL, append_mapping, "service_mappings"),)
