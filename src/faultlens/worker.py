@@ -130,9 +130,11 @@ def _historical_topology_context(
     mappings: list[dict[str, Any]], configured_connections: set[str],
 ) -> dict[str, Any]:
     """Project historical observations and verified mappings with their provenance."""
-    relevant = [row for row in observations if connection_id in configured_connections
+    connection_configured = connection_id in configured_connections
+    relevant = [row for row in observations if connection_configured
                 and row.get("connection_id") == connection_id]
-    verified = [row for row in mappings if row.get("connection_id") in configured_connections
+    verified = [row for row in mappings if connection_configured
+                and row.get("connection_id") == connection_id
                 and row.get("status") == "verified" and row.get("scope") is None
                 and row.get("evidence_id")]
     data = {

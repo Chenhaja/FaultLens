@@ -24,10 +24,14 @@ def test_historical_investigation_context_is_provenance_rich_and_leakage_free() 
         "service": "payments", "source": "tempo", "connection_id": "tempo-prod",
         "scope": None, "query_identifier": "candidate-only", "status": "candidate",
         "evidence_id": None, "recorded_at": "2024-01-02", "uncertainty": "unverified",
+    }, {
+        "service": "payments", "source": "prometheus", "connection_id": "prometheus-prod",
+        "scope": None, "query_identifier": "job=payments", "status": "verified",
+        "evidence_id": "evidence-prometheus", "recorded_at": "2024-01-02", "uncertainty": "asserted",
     }]
     context = _historical_topology_context(
-        connection_id="tempo-prod",
-        observations=history, mappings=mappings, configured_connections={"tempo-prod"},
+        connection_id="tempo-prod", observations=history, mappings=mappings,
+        configured_connections={"tempo-prod", "prometheus-prod"},
     )
     assert context["kind"] == "historical_topology"
     observation = context["data"]["observations"][0]
@@ -42,8 +46,15 @@ def test_topology_context_never_suggests_unconfigured_neighbors() -> None:
 
     context = _historical_topology_context(
         connection_id="unconfigured",
-        observations=[{"edges": [{"caller": "checkout", "callee": "secret-neighbor"}]}],
-        mappings=[], configured_connections=set(),
+        observations=[{
+            "connection_id": "unconfigured",
+            "edges": [{"caller": "checkout", "callee": "secret-neighbor"}],
+        }],
+        mappings=[{
+            "connection_id": "prometheus-prod", "status": "verified", "scope": None,
+            "evidence_id": "evidence-prometheus",
+        }],
+        configured_connections={"prometheus-prod"},
     )
     assert context["data"] == {"observations": [], "verified_mappings": []}
 
