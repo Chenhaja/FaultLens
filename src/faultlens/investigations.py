@@ -25,7 +25,7 @@ from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
 from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
-from faultlens.tool_pipeline import user_progress
+from faultlens.tool_pipeline import UserProgress, user_progress
 
 
 
@@ -130,14 +130,18 @@ ASK_USER_TOOL = {
 }
 
 
-def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str, significance: str, assistant_message: dict[str, Any], call_id: str) -> str:
-    """Persist a stable question and its open tool call before exposing waiting state."""
+def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str,
+                  significance: str, assistant_message: dict[str, Any], call_id: str, *,
+                  worker_run_id: UUID | None = None) -> str:
+    """Publish the waiting question and its tool progress in one owned transaction."""
     if not question.strip() or not significance.strip() or not call_id:
         raise ValueError("ask_user 参数无效")
     question_id = str(uuid4())
+    result = {"status": "waiting_user", "question_id": question_id}
     with pool.connection() as conn:
         with conn.transaction():
-            row = conn.execute("SELECT status,model_context FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
+            _require_execution_owner(conn, investigation_id, job_id, worker_run_id)
+            row = conn.execute("SELECT status,model_context,model_round FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
             if row is None or row["status"] != "running":
                 raise ValueError("调查执行身份已失效")
             if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1", (investigation_id,)).fetchone():
@@ -148,10 +152,13 @@ def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int
             conn.execute("UPDATE investigations SET model_context=%s,waiting_question=%s,pending_tool_call=NULL,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id))
             conn.execute(
                 "UPDATE investigation_tool_lifecycle SET state='completed',result=%s,updated_at=now() "
-                "WHERE investigation_id=%s AND model_round=(SELECT model_round FROM investigations WHERE id=%s) "
+                "WHERE investigation_id=%s AND model_round=%s "
                 "AND call_id=%s AND state IN ('pending','running','unknown')",
-                (Jsonb({"status": "waiting_user", "question_id": question_id}), investigation_id, investigation_id, call_id),
+                (Jsonb(result), investigation_id, row["model_round"], call_id),
             )
+            progress = user_progress("ask_user", result)
+            if progress is not None:
+                _write_result_progress(conn, investigation_id, row["model_round"], call_id, progress)
     return question_id
 
 
@@ -916,18 +923,24 @@ def record_user_progress(pool: ConnectionPool[Any], investigation_id: UUID, mode
                  investigation_id, model_round, call_id),
             )
         else:
-            conn.execute(
-                "UPDATE investigation_tool_lifecycle SET rationale=COALESCE(rationale,%s),observation=%s,next_step=%s,user_visible=%s "
-                "WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
-                (progress.rationale, progress.observation, progress.next_step, progress.user_visible,
-                 investigation_id, model_round, call_id),
-            )
-            conn.execute(
-                "UPDATE investigation_tool_calls SET rationale=COALESCE(rationale,%s),observation=%s,next_step=%s,user_visible=%s "
-                "WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
-                (progress.rationale, progress.observation, progress.next_step, progress.user_visible,
-                 investigation_id, model_round, call_id),
-            )
+            _write_result_progress(conn, investigation_id, model_round, call_id, progress)
+
+
+def _write_result_progress(conn: Any, investigation_id: UUID, model_round: int,
+                           call_id: str, progress: UserProgress) -> None:
+    """Write user progress while the caller still holds its execution-owner lock."""
+    fields = (progress.rationale, progress.observation, progress.next_step, progress.user_visible,
+              investigation_id, model_round, call_id)
+    conn.execute(
+        "UPDATE investigation_tool_lifecycle SET rationale=COALESCE(rationale,%s),observation=%s,next_step=%s,user_visible=%s "
+        "WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
+        fields,
+    )
+    conn.execute(
+        "UPDATE investigation_tool_calls SET rationale=COALESCE(rationale,%s),observation=%s,next_step=%s,user_visible=%s "
+        "WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
+        fields,
+    )
 
 
 def record_turn_progress(pool: ConnectionPool[Any], turn_id: UUID, attempt_id: UUID,

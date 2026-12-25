@@ -106,7 +106,10 @@ async def _admit_tool_call(
              worker_run_id=worker_run_id, job_id=job_id)
 
     if call.name != "submit_report":
-        investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name)
+        investigations.record_user_progress(
+            pool, investigation_id, model_round, call_id, call.name,
+            job_id=job_id, worker_run_id=worker_run_id,
+        )
     await execute_call(
         call, registry, toolset, executor,
         record=record, defer_settlement=True,
@@ -119,10 +122,11 @@ async def _admit_tool_call(
             pool, investigation_id, model_round, call_id, state, result,
             job_id=job_id, worker_run_id=worker_run_id,
         )
-    if call.state is CallState.FAILED:
-        investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name, call.result)
-    elif call.name in observation_names:
-        investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name, call.result)
+    if call.state is CallState.FAILED or call.name in observation_names:
+        investigations.record_user_progress(
+            pool, investigation_id, model_round, call_id, call.name, call.result,
+            job_id=job_id, worker_run_id=worker_run_id,
+        )
     return call
 
 
@@ -796,7 +800,10 @@ async def run() -> None:
                         validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier,
                         arguments["message_id"], arguments["offset"],
                     )
-                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result)
+                    investigations.record_user_progress(
+                        pool, identifier, model_round, call["id"], name, tool_result,
+                        job_id=job_id, worker_run_id=worker_run_id,
+                    )
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
@@ -818,12 +825,15 @@ async def run() -> None:
                         pending_tool_call = None
                         model_round += 1
                         continue
-                    question_result = validate_tool_call(registry, active_set, name, arguments).executor(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"], agent_message, call["id"])
-                    investigations.record_user_progress(
-                        pool, identifier, model_round, call["id"], name,
-                        {"status": "waiting_user" if question_result != "supplement_pending" else "question_deferred"},
+                    question_result = validate_tool_call(registry, active_set, name, arguments).executor(
+                        pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"],
+                        agent_message, call["id"], worker_run_id=worker_run_id,
                     )
                     if question_result == "supplement_pending":
+                        investigations.record_user_progress(
+                            pool, identifier, model_round, call["id"], name, {"status": "question_deferred"},
+                            job_id=job_id, worker_run_id=worker_run_id,
+                        )
                         late_supplements = unrepresented_supplements(messages)
                         if late_supplements:
                             messages = tool_result_transition(messages, agent_message, call["id"], {"status": "question_deferred", "reason": "新补充到达，先交由 Agent 纳入判断"})

@@ -1204,6 +1204,9 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
     assert detail["status"] == "waiting_user", json.dumps(detail) + "\\n" + app.log_text()
     assert detail["waiting_question"]["question"] == "哪个集群出现错误？"
     assert detail["waiting_question"]["missing_information_significance"] == "集群范围决定查询目标，不提供会导致证据无法关联。"
+    progress = next(item for item in detail["responsiveness"] if item["call_id"] == "ask-user")
+    assert progress["rationale"] and progress["observation"] and progress["next_step"]
+    assert "等待你的回答" in progress["next_step"]
     question_id = detail["waiting_question"]["id"]
     assert len(app.calls) == 2
     stale = app.client.post(f"/api/investigations/{identifier}/answer", json={"question_id": str(uuid4()), "answer": "cluster-a"})
