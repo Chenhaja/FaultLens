@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from copy import deepcopy
 import asyncio
 import json
 import logging
@@ -27,7 +26,7 @@ from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import assemble_prompt
 from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
 from faultlens.tool_registry import (
-    AgentTool, CHAT_TOOLSET, ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
+    CHAT_TOOLSET, ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
 )
 from faultlens.logging import configure_logging
@@ -631,67 +630,31 @@ async def run() -> None:
                     model_round += 1
                     continue
                 calls = response["choices"][0]["message"]["tool_calls"]
-                # The shared pipeline owns ToolSet/schema admission and logical-call state.
-                async def execute_pipeline_domain(call: ToolCall) -> Any:
-                    """Invoke the owning domain entrypoint inside the shared pipeline."""
-                    if call.name in investigations.PROMETHEUS_TOOL_NAMES:
-                        try:
-                            return await asyncio.to_thread(
-                                investigations.execute_prometheus_tool, pool, identifier, call.call_id,
-                                call.name, call.arguments, settings, policy,
-                                model_round=model_round, observations_allowed=observations_allowed,
-                            )
-                        except (PrometheusFailure, SensitiveFailure, ValueError) as exc:
-                            code = exc.code if isinstance(exc, PrometheusFailure) else (
-                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
-                                else "invalid_observation_arguments"
-                            )
-                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
-                    if call.name in investigations.LOKI_TOOL_NAMES:
-                        try:
-                            return await asyncio.to_thread(
-                                investigations.execute_loki_tool, pool, identifier, call.call_id,
-                                call.name, call.arguments, settings, policy,
-                                model_round=model_round, observations_allowed=observations_allowed,
-                            )
-                        except (LokiFailure, SensitiveFailure, ValueError) as exc:
-                            code = exc.code if isinstance(exc, LokiFailure) else (
-                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
-                                else "invalid_observation_arguments"
-                            )
-                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
-                    if call.name in investigations.TEMPO_TOOL_NAMES:
-                        try:
-                            return await asyncio.to_thread(
-                                investigations.execute_tempo_tool, pool, identifier, call.call_id,
-                                call.name, call.arguments, settings, policy,
-                                model_round=model_round, observations_allowed=observations_allowed,
-                            )
-                        except (TempoFailure, SensitiveFailure, ValueError) as exc:
-                            code = exc.code if isinstance(exc, TempoFailure) else (
-                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
-                                else "invalid_observation_arguments"
-                            )
-                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
-                    # Non-observation domains retain their existing business path;
-                    # the pipeline still performs their shared admission lifecycle.
-                    return call.arguments
-
-                declarations: list[AgentTool] = []
-                for advertised in toolset:
-                    declaration = deepcopy(advertised)
-                    if declaration.get("function", {}).get("name") == "submit_report":
-                        # Report completeness is business validation: malformed reports must
-                        # enter the existing repair path instead of terminating the investigation.
-                        declaration["function"]["parameters"].pop("required", None)
-                    declarations.append(AgentTool(
-                        declaration["function"]["name"], declaration, lambda **_: None,
-                        owner="worker-turn",
-                        schema_validation=declaration["function"]["name"] != "submit_report",
-                    ))
-                registry = ToolRegistry(declarations)
+                # Keep the owning declaration (schema, executor and execution mode)
+                # authoritative. Configuration selects names; it must not redeclare tools.
+                registry = tool_registry
                 active_set = toolset_for_schemas("investigation", toolset)
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
+
+                async def execute_pipeline_domain(call: ToolCall) -> Any:
+                    """Bind request context to the validated domain execution entry."""
+                    if call.name in observation_names:
+                        declaration = validate_tool_call(registry, active_set, call.name, call.arguments)
+                        try:
+                            return await asyncio.to_thread(
+                                declaration.executor, pool, identifier, call.call_id,
+                                call.name, call.arguments, settings, policy,
+                                model_round=model_round, observations_allowed=observations_allowed,
+                            )
+                        except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
+                            code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else (
+                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
+                                else "invalid_observation_arguments"
+                            )
+                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+                    # Control actions settle only after supplement/report checks below.
+                    # Admission is shared; their native signatures are bound at settlement.
+                    return call.arguments
                 validation_errors: list[dict[str, Any]] = []
                 try:
                     active_set.validate(registry)
@@ -797,7 +760,7 @@ async def run() -> None:
                             raise ModelFailure("invalid_service_mapping_arguments") from exc
                     try:
                         with pool.connection() as conn:
-                            mapping_id = service_mappings.append_mapping(
+                            mapping_id = validate_tool_call(registry, active_set, name, arguments).executor(
                                 conn, service=arguments["service"], connection_id=mapping_connection,
                                 scope=None, source=source, query_identifier=arguments["query_identifier"],
                                 status=arguments["status"], evidence_id=mapping_evidence_id,
@@ -819,7 +782,7 @@ async def run() -> None:
                     if set(arguments) != {"message_id", "offset"} or not isinstance(arguments["message_id"], str) or type(arguments["offset"]) is not int or arguments["offset"] < 0:
                         raise ModelFailure("invalid_context_read_arguments")
                     tool_result = await asyncio.to_thread(
-                        investigations.read_context_original, pool, identifier,
+                        validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier,
                         arguments["message_id"], arguments["offset"],
                     )
                     investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result)
@@ -844,7 +807,7 @@ async def run() -> None:
                         pending_tool_call = None
                         model_round += 1
                         continue
-                    question_result = investigations.wait_for_user(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"], agent_message, call["id"])
+                    question_result = validate_tool_call(registry, active_set, name, arguments).executor(pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"], agent_message, call["id"])
                     investigations.record_user_progress(
                         pool, identifier, model_round, call["id"], name,
                         {"status": "waiting_user" if question_result != "supplement_pending" else "question_deferred"},
@@ -880,7 +843,7 @@ async def run() -> None:
                     saved = await asyncio.to_thread(investigations.saved_http_health_result, pool, identifier, call["id"], arguments, model_round=model_round)
                     if saved is None:
                         try:
-                            tool_result = await asyncio.to_thread(http_health.execute, pool, identifier, authorization_id, arguments["fingerprint"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
+                            tool_result = await asyncio.to_thread(validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier, authorization_id, arguments["fingerprint"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
                         except http_health.HttpHealthFailure as exc:
                             if exc.code in {"operation_in_progress", "worker_owner_lost", "call_identity_conflict"}:
                                 raise
@@ -910,7 +873,7 @@ async def run() -> None:
                     saved_tcp_result = await asyncio.to_thread(investigations.saved_tcp_tls_result, pool, identifier, call["id"], arguments, model_round=model_round)
                     if saved_tcp_result is None:
                         try:
-                            tool_result = await asyncio.to_thread(tcp_tls.execute, pool, identifier, authorization_id, arguments["host"], arguments["port"], arguments["tls"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
+                            tool_result = await asyncio.to_thread(validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier, authorization_id, arguments["host"], arguments["port"], arguments["tls"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
                         except tcp_tls.TcpTlsFailure as exc:
                             if exc.code in {"operation_in_progress", "worker_owner_lost", "call_identity_conflict"}:
                                 raise
