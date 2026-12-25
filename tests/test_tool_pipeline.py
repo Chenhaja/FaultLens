@@ -256,3 +256,26 @@ def test_batch_rejects_reserved_conditional_mode_without_running_calls():
         raise AssertionError("conditional mode must remain reserved")
     assert invoked == []
     assert calls[0].state is CallState.PENDING
+
+
+def test_domain_owned_persistence_errors_propagate_with_safe_lifecycle_result():
+    events = []
+    registry = ToolRegistry([AgentTool(
+        "lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+        lambda: None,
+    )])
+    call = ToolCall("durable-failure", "lookup", {})
+
+    async def fail_persistence(_: ToolCall):
+        raise RuntimeError("private persistence details")
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="private persistence details"):
+            await execute_call(
+                call, registry, ToolSet("test", frozenset({"lookup"})), fail_persistence,
+                record=events.append, defer_settlement=True, propagate_executor_errors=True,
+            )
+
+    asyncio.run(exercise())
+    assert [event.state for event in events] == [CallState.PENDING, CallState.RUNNING, CallState.FAILED]
+    assert events[-1].result == {"status": "failed", "error_code": "tool_execution_failed"}

@@ -231,14 +231,15 @@ def test_report_repair_removes_tcp_and_denies_adversarial_fresh_observation(app:
     app.replies = [tool("submit_report", invalid_report, "invalid-report"), adversarial]
     drain(app, "\ndef unexpected(*args, **kwargs): raise AssertionError('repair attempted DNS')\ntcp_tls.tcp_dns.resolve = unexpected\n")
     failed = detail(app, identifier)
-    assert failed["status"] == "failed" and failed["failure_code"] == "observation_not_allowed", failed
+    assert failed["status"] == "failed" and failed["failure_code"] == "unsupported_investigation_tool", failed
     assert failed["evidence"] == [] and failed["tool_calls"] == []
     assert len(app.calls) == 2 and not app.reply_overflow
     assert "tcp_tls_check" not in {item["function"]["name"] for item in app.calls[1]["body"]["tools"]}
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         row = conn.execute("SELECT draft,pending_tool_call FROM investigations WHERE id=%s", (identifier,)).fetchone()
         assert row[0] == invalid_report
-        assert row[1]["tool_calls"][0]["id"] == "repair-tcp"
+        # Out-of-ToolSet calls never become pending executable decisions.
+        assert row[1] is None
         assert conn.execute("SELECT count(*) FROM tcp_tls_checks WHERE investigation_id=%s", (identifier,)).fetchone()[0] == 0
 
 @pytest.mark.parametrize("revoke_after_request", [False, True], ids=["chat-cannot-approve", "executor-rechecks-revocation"])
@@ -275,6 +276,7 @@ def test_pending_replay_bypasses_snapshot_model_and_compaction(app: Harness) -> 
     pending = ask("durable-pending-wait")["choices"][0]["message"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute("UPDATE investigations SET pending_tool_call=%s,model_context=%s WHERE id=%s", (Jsonb(pending), Jsonb([{"role": "user", "content": "oversized durable history " * 12000}]), identifier))
+        conn.execute("INSERT INTO investigation_tool_lifecycle(investigation_id,model_round,call_id,tool_name,arguments,state) VALUES (%s,1,%s,%s,%s,'pending')", (identifier, pending["tool_calls"][0]["id"], "ask_user", Jsonb(json.loads(pending["tool_calls"][0]["function"]["arguments"]))))
     app.replies = []
     # Even a DB snapshot read is forbidden before executing the durable decision.
     drain(app, "\ndef forbidden(*args, **kwargs): raise AssertionError('pending replay read snapshot')\nworker._tcp_tls_authorization_message = forbidden\n")
@@ -292,6 +294,7 @@ def test_pending_tcp_decision_executes_before_any_fresh_snapshot_or_model(app: H
     pending = tool("tcp_tls_check", {"authorization_id": active["id"], "host": active["host"], "port": active["port"], "tls": active["tls"]}, "persisted-tcp-decision")["choices"][0]["message"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute("UPDATE investigations SET pending_tool_call=%s WHERE id=%s", (Jsonb(pending), identifier))
+        conn.execute("INSERT INTO investigation_tool_lifecycle(investigation_id,model_round,call_id,tool_name,arguments,state) VALUES (%s,1,%s,%s,%s,'pending')", (identifier, pending["tool_calls"][0]["id"], "tcp_tls_check", Jsonb(json.loads(pending["tool_calls"][0]["function"]["arguments"]))))
 
     def after_replay(request: dict[str, Any]) -> dict[str, Any]:
         assert snapshot(request)[0]["authorization_id"] == active["id"]

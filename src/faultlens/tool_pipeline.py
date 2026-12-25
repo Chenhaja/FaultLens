@@ -192,12 +192,16 @@ async def execute_call(
     *,
     record: Recorder | None = None,
     defer_settlement: bool = False,
+    propagate_executor_errors: bool = False,
 ) -> ToolCall:
     """Validate and run one logical call, recording every externally visible state.
 
     ``defer_settlement`` is used by domain-owned executors: the shared pipeline
     admits and marks a call running, while the domain later commits its safe
     result and asks the persistence boundary to settle the lifecycle.
+    ``propagate_executor_errors`` lets durable domain integrations abort the
+    investigation on persistence failures after recording a safe envelope;
+    expected domain failures should be returned as explicit tool results.
     """
     _record(call, record)
     try:
@@ -220,6 +224,9 @@ async def execute_call(
     except Exception:
         call.state = CallState.FAILED
         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
+        if propagate_executor_errors:
+            _record(call, record)
+            raise
     _record(call, record)
     return call
 

@@ -109,7 +109,7 @@ async def _admit_tool_call(
         investigations.record_user_progress(pool, investigation_id, model_round, call_id, call.name)
     await execute_call(
         call, registry, toolset, executor,
-        record=record, defer_settlement=True,
+        record=record, defer_settlement=True, propagate_executor_errors=True,
     )
     observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
     if call.state is CallState.RUNNING and call.name in observation_names:
@@ -696,17 +696,23 @@ async def run() -> None:
                 items_by_id = {item.get("id"): item for item in calls}
                 pipeline_calls = [_tool_call_from_item(item, registry) for item in calls]
 
+                pipeline_errors: list[Exception] = []
+
                 async def admit_in_pipeline(tool_call: ToolCall) -> ToolCall:
                     item = items_by_id.get(tool_call.call_id)
                     if item is None:
                         tool_call.state = CallState.FAILED
                         tool_call.result = {"status": "failed", "error_code": "unknown_tool_call"}
                         return tool_call
-                    admitted = await _admit_tool_call(
-                        pool, identifier, model_round, item, registry, active_set,
-                        execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
-                        call=tool_call,
-                    )
+                    try:
+                        admitted = await _admit_tool_call(
+                            pool, identifier, model_round, item, registry, active_set,
+                            execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
+                            call=tool_call,
+                        )
+                    except Exception as exc:
+                        pipeline_errors.append(exc)
+                        raise
                     admitted_calls[admitted.call_id] = admitted
                     return admitted
 
@@ -716,6 +722,10 @@ async def run() -> None:
                     concurrency_limit=max(1, settings.conversation_concurrency),
                     runner=admit_in_pipeline,
                 )
+                if pipeline_errors:
+                    # Batch isolation must not turn persistence or ownership failures
+                    # into usable tool results and permit another model request.
+                    raise pipeline_errors[0]
                 # The pipeline returns calls in model order; keep the map for
                 # existing report and domain-specific continuation branches.
                 invalid_calls = {
