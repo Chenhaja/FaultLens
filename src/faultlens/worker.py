@@ -862,10 +862,13 @@ async def run() -> None:
                     else:
                         tool_result = saved
                     evidence_id = await asyncio.to_thread(investigations.record_http_health_evidence, pool, identifier, call["id"], arguments, tool_result, model_round=model_round)
+                    if not await asyncio.to_thread(investigations.execution_owner_active, pool, identifier, job_id, worker_run_id):
+                        return
                     tool_result = {key: value for key, value in tool_result.items() if key not in {"body", "response_body"}}
                     tool_result["evidence_ids"] = [evidence_id]
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
+                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result, job_id=job_id, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1
                     continue
@@ -892,11 +895,14 @@ async def run() -> None:
                     else:
                         tool_result = saved_tcp_result
                     evidence_id = await asyncio.to_thread(investigations.record_tcp_tls_evidence, pool, identifier, call["id"], arguments, tool_result, model_round=model_round)
+                    if not await asyncio.to_thread(investigations.execution_owner_active, pool, identifier, job_id, worker_run_id):
+                        return
                     if investigations.is_cancelled(pool, identifier):
                         with pool.connection() as conn:
                             conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status='cancelling'", (identifier,))
                         return
                     tool_result["evidence_ids"] = [evidence_id]
+                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result, job_id=job_id, worker_run_id=worker_run_id)
                     messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
