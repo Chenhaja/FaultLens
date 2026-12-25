@@ -236,7 +236,6 @@ def test_approved_tcp_check_runs_in_worker_and_persists_result(app: Harness) -> 
             listener.close()
 
     server = threading.Thread(target=serve, daemon=True)
-    server.start()
     app.start()
     created = app.client.post("/api/investigations", json={"question": "check controlled endpoint", "submission_id": str(uuid4())})
     assert created.status_code == 202, created.text
@@ -286,6 +285,8 @@ worker.main()
     while not started_path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert started_path.exists(), "worker must reach the post-authorization connection boundary"
+    # API/Worker startup must not consume the controlled listener's accept window.
+    server.start()
 
     def revoke_during_check() -> None:
         revoked = app.client.delete(f"/api/investigations/{investigation_id}/tcp-tls-authorizations/{authorization_id}")
@@ -330,11 +331,20 @@ worker.main()
     detail = {}
     while time.monotonic() < deadline:
         detail = app.client.get(f"/api/investigations/{investigation_id}").json()
-        if detail["evidence"]:
+        progress_ready = any(
+            item["call_id"] == "tcp-check" and item.get("observation") is not None
+            for item in detail.get("responsiveness", [])
+        )
+        if detail["evidence"] and progress_ready:
             break
         time.sleep(0.02)
     assert len(detail["evidence"]) == 1, detail
     evidence_id = detail["evidence"][0]["id"]
+    progress = next(item for item in detail["responsiveness"] if item["call_id"] == "tcp-check")
+    assert progress["rationale"]
+    assert progress["observation"] == "已取得 1 份观测材料。"
+    assert progress["next_step"]
+    assert "tcp-test.invalid" not in json.dumps(progress)
     assert detail["tool_calls"][-1]["tool_name"] == "tcp_tls_check", detail["tool_calls"]
     assert detail["tool_calls"][-1]["result"]["evidence_ids"] == [evidence_id]
     saved = app.client.get(f"/api/investigations/{investigation_id}/evidence/{evidence_id}")

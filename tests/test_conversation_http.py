@@ -560,13 +560,17 @@ def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> No
     app.delay = 5
     app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "10"
     app.start(worker=running)
+    if running:
+        app.wait_for_worker_startup(timeout=30)
     conversation = app.create()
-    turn = app.send(conversation).json()
+    accepted = app.send(conversation)
+    assert accepted.status_code == 202, accepted.text
+    turn = accepted.json()
     if running:
         deadline = time.monotonic() + 10
         while not app.calls and time.monotonic() < deadline:
             threading.Event().wait(0.02)
-        assert len(app.calls) == 1
+        assert len(app.calls) == 1, app.log_text()
     cancel_started = time.monotonic()
     cancelled = app.client.post(f"/api/conversations/{conversation}/cancel")
     assert cancelled.status_code == 202, cancelled.text
@@ -1216,6 +1220,9 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
     assert detail["status"] == "waiting_user", json.dumps(detail) + "\\n" + app.log_text()
     assert detail["waiting_question"]["question"] == "哪个集群出现错误？"
     assert detail["waiting_question"]["missing_information_significance"] == "集群范围决定查询目标，不提供会导致证据无法关联。"
+    progress = next(item for item in detail["responsiveness"] if item["call_id"] == "ask-user")
+    assert progress["rationale"] and progress["observation"] and progress["next_step"]
+    assert "等待你的回答" in progress["next_step"]
     question_id = detail["waiting_question"]["id"]
     assert len(app.calls) == 2
     stale = app.client.post(f"/api/investigations/{identifier}/answer", json={"question_id": str(uuid4()), "answer": "cluster-a"})
@@ -1311,7 +1318,7 @@ def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> N
     assert len(history["messages"]) == 1
     assert len(app.calls) == 2
     assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
-    assert [tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]] == ["tcp_tls_check", "http_health_check", "ask_user", "submit_report", "read_context_message"]
+    assert {tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]} == {"tcp_tls_check", "http_health_check", "ask_user", "submit_report", "read_context_message"}
 
 
 

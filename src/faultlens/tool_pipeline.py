@@ -1,7 +1,17 @@
-"""Shared Tool Execution Pipeline lifecycle and validation primitives."""
+"""Shared Tool Execution Pipeline lifecycle and validation primitives.
+
+The pipeline owns model-facing admission, logical-call identity, common lifecycle
+states, safe failure envelopes, and batch ordering. ``record`` is the synchronous
+handoff for each lifecycle boundary to a durable owner. Domain executors retain
+authorization, external I/O, business validation, evidence semantics, and domain
+settlement/recovery. A deferred call therefore remains ``running`` until that
+owner commits its terminal result; cancellation is ``unknown`` because execution
+may have reached the external system without a durable result.
+"""
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -165,7 +175,13 @@ def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, argu
 
 def _record(call: ToolCall, recorder: Recorder | None) -> None:
     if recorder is not None:
-        recorder(LifecycleRecord(call.call_id, call.name, dict(call.arguments) if isinstance(call.arguments, dict) else call.arguments, call.state, call.result))
+        recorder(LifecycleRecord(
+            call.call_id,
+            call.name,
+            copy.deepcopy(call.arguments),
+            call.state,
+            copy.deepcopy(call.result),
+        ))
 
 
 async def execute_call(
@@ -176,12 +192,16 @@ async def execute_call(
     *,
     record: Recorder | None = None,
     defer_settlement: bool = False,
+    propagate_executor_errors: bool = False,
 ) -> ToolCall:
     """Validate and run one logical call, recording every externally visible state.
 
     ``defer_settlement`` is used by domain-owned executors: the shared pipeline
     admits and marks a call running, while the domain later commits its safe
     result and asks the persistence boundary to settle the lifecycle.
+    ``propagate_executor_errors`` lets durable domain integrations abort the
+    investigation on persistence failures after recording a safe envelope;
+    expected domain failures should be returned as explicit tool results.
     """
     _record(call, record)
     try:
@@ -204,6 +224,9 @@ async def execute_call(
     except Exception:
         call.state = CallState.FAILED
         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
+        if propagate_executor_errors:
+            _record(call, record)
+            raise
     _record(call, record)
     return call
 

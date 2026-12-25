@@ -279,6 +279,61 @@ worker.main()
         fixture.close()
 
 
+@pytest.mark.parametrize("action", ["cancel", "replace"])
+@pytest.mark.parametrize("phase", ["rationale", "observation"])
+def test_telemetry_progress_rejects_cancelled_or_stale_owner(app: Harness, action: str, phase: str) -> None:
+    """Lose ownership immediately before a user-visible progress write."""
+    fixture = PrometheusFixture()
+    configure(app)
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.replies = [response(("telemetry-fence", "prometheus_query", {"query": "up", "mode": "instant"}))]
+    progress_args = 5 if phase == "rationale" else 6
+    replacement = str(uuid4())
+    try:
+        app.start()
+        identifier = enqueue(app)
+        source = ONCE + f'''
+from uuid import UUID
+original = worker.investigations.record_user_progress
+def progress(*args, **kwargs):
+    if args[3] == "telemetry-fence" and len(args) == {progress_args}:
+        if {action!r} == "cancel":
+            assert worker.investigations.cancel(args[0], args[1])["status"] == "cancelling"
+        else:
+            with args[0].connection() as conn:
+                conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=0,reconciled_at=now() WHERE reconciled_at IS NULL")
+                conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (UUID({replacement!r}),))
+                conn.execute("UPDATE investigations SET worker_run_id=%s WHERE id=%s", (UUID({replacement!r}), args[1]))
+    return original(*args, **kwargs)
+worker.investigations.record_user_progress = progress
+worker.main()
+'''
+        app.worker(source)
+        assert app.processes[-1].wait(timeout=45) == 0, app.log_text()
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        assert detail["status"] == ("cancelled" if action == "cancel" else "running"), detail
+        assert detail["report"] is None and detail["failure_code"] is None, detail
+        expected_evidence = 0 if phase == "rationale" else 1
+        assert len(detail["evidence"]) == len(fixture.calls) == expected_evidence, detail
+        assert len(app.calls) == 1 and not app.reply_overflow
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            progress = conn.execute(
+                "SELECT rationale,observation,next_step,user_visible FROM investigation_tool_lifecycle "
+                "WHERE investigation_id=%s AND call_id='telemetry-fence'", (identifier,),
+            ).fetchone()
+            if phase == "rationale":
+                assert progress == (None, None, None, False)
+                assert detail["responsiveness"] == [], detail
+            else:
+                assert progress is not None
+                rationale, observation, next_step, visible = progress
+                assert rationale and observation is None and next_step and visible, progress
+                assert len(detail["responsiveness"]) == 1, detail
+                assert detail["responsiveness"][0]["observation"] is None, detail
+    finally:
+        fixture.close()
+
+
 @pytest.mark.parametrize("protocol", ["http", "tcp"])
 @pytest.mark.parametrize("boundary", ["evidence", "progress"])
 @pytest.mark.parametrize("action", ["cancel", "replace"])

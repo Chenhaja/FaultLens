@@ -83,7 +83,11 @@ worker.main()
         detail: dict = {}
         while time.monotonic() < deadline:
             detail = app_fixture.client.get(f"/api/investigations/{investigation_id}").json()
-            if detail.get("evidence") or detail.get("status") == "failed":
+            progress_ready = any(
+                item["call_id"] == "http-check" and item.get("observation") is not None
+                for item in detail.get("responsiveness", [])
+            )
+            if (detail.get("evidence") and progress_ready) or detail.get("status") == "failed":
                 break
             time.sleep(0.05)
         worker_failures = [{key: event.get(key) for key in ("message", "event", "error_code", "exception_type", "stack")} for line in app_fixture.log_text().splitlines() if line.startswith("{") and '"event": "investigation_failed"' in line for event in [json.loads(line)]]
@@ -98,6 +102,12 @@ worker.main()
         assert len(snapshots[0]["data"]) == 1
         assert len(detail["evidence"]) == 1, detail
         evidence_id = detail["evidence"][0]["id"]
+        progress = next(item for item in detail["responsiveness"] if item["call_id"] == "http-check")
+        assert progress["rationale"]
+        assert progress["observation"] == "已取得 1 份观测材料。"
+        assert progress["next_step"]
+        assert "sensitive-body-canary" not in json.dumps(progress)
+        assert "private-cookie-canary" not in json.dumps(progress)
         assert detail["tool_calls"][-1]["tool_name"] == "http_health_check"
         assert detail["tool_calls"][-1]["result"]["status_code"] == 200
         assert detail["tool_calls"][-1]["result"]["body_bytes"] == len(body)

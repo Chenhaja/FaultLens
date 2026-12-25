@@ -3,9 +3,86 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from faultlens.investigations import _lifecycle_from_messages
 from faultlens.tool_pipeline import CallState, ExecutionMode, ToolCall, execute_batch, execute_call, validate_arguments
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
+
+
+def test_lifecycle_records_snapshot_nested_call_data_at_each_boundary():
+    events = []
+    registry = ToolRegistry([AgentTool(
+        "lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+        lambda: None,
+    )])
+    arguments = {"filters": {"service": "api"}}
+    result = {"status": "success", "evidence": {"ids": ["evidence-1"]}}
+    call = ToolCall("call-snapshot", "lookup", arguments)
+
+    async def execute(_: ToolCall):
+        arguments["filters"]["service"] = "mutated-after-admission"
+        result["evidence"]["ids"].append("evidence-2")
+        return result
+
+    async def exercise():
+        await execute_call(
+            call, registry, ToolSet("test", frozenset({"lookup"})),
+            execute, record=events.append,
+        )
+
+    asyncio.run(exercise())
+
+    assert events[0].arguments == {"filters": {"service": "api"}}
+    assert events[-1].result == {"status": "success", "evidence": {"ids": ["evidence-1", "evidence-2"]}}
+    assert events[-1].result is not result
+
+
+def test_cancelled_execution_records_unknown_without_failure_envelope():
+    events = []
+    registry = ToolRegistry([AgentTool(
+        "lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+        lambda: None,
+    )])
+    call = ToolCall("call-cancelled", "lookup", {})
+
+    async def cancel(_: ToolCall):
+        raise asyncio.CancelledError
+
+    async def exercise():
+        with pytest.raises(asyncio.CancelledError):
+            await execute_call(
+                call, registry, ToolSet("test", frozenset({"lookup"})),
+                cancel, record=events.append,
+            )
+
+    asyncio.run(exercise())
+
+    assert call.state is CallState.UNKNOWN
+    assert call.result is None
+    assert [event.state for event in events] == [CallState.PENDING, CallState.RUNNING, CallState.UNKNOWN]
+
+
+def test_deferred_settlement_keeps_call_running_until_domain_boundary_settles_it():
+    events = []
+    registry = ToolRegistry([AgentTool(
+        "lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+        lambda: None,
+    )])
+    call = ToolCall("call-deferred-contract", "lookup", {})
+
+    async def exercise():
+        await execute_call(
+            call, registry, ToolSet("test", frozenset({"lookup"})),
+            lambda _: asyncio.sleep(0, result={"status": "success"}),
+            record=events.append, defer_settlement=True,
+        )
+
+    asyncio.run(exercise())
+
+    assert call.state is CallState.RUNNING
+    assert call.result == {"status": "success"}
+    assert [event.state for event in events] == [CallState.PENDING, CallState.RUNNING, CallState.RUNNING]
 
 
 def test_pipeline_validates_schema_before_executor_and_emits_lifecycle():
@@ -179,3 +256,26 @@ def test_batch_rejects_reserved_conditional_mode_without_running_calls():
         raise AssertionError("conditional mode must remain reserved")
     assert invoked == []
     assert calls[0].state is CallState.PENDING
+
+
+def test_domain_owned_persistence_errors_propagate_with_safe_lifecycle_result():
+    events = []
+    registry = ToolRegistry([AgentTool(
+        "lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+        lambda: None,
+    )])
+    call = ToolCall("durable-failure", "lookup", {})
+
+    async def fail_persistence(_: ToolCall):
+        raise RuntimeError("private persistence details")
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="private persistence details"):
+            await execute_call(
+                call, registry, ToolSet("test", frozenset({"lookup"})), fail_persistence,
+                record=events.append, defer_settlement=True, propagate_executor_errors=True,
+            )
+
+    asyncio.run(exercise())
+    assert [event.state for event in events] == [CallState.PENDING, CallState.RUNNING, CallState.FAILED]
+    assert events[-1].result == {"status": "failed", "error_code": "tool_execution_failed"}
