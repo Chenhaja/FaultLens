@@ -886,7 +886,8 @@ _NO_PROGRESS_RESULT = object()
 
 
 def record_user_progress(pool: ConnectionPool[Any], investigation_id: UUID, model_round: int,
-                         call_id: str, tool_name: str, result: Any = _NO_PROGRESS_RESULT) -> None:
+                         call_id: str, tool_name: str, result: Any = _NO_PROGRESS_RESULT, *,
+                         job_id: int | None = None, worker_run_id: UUID | None = None) -> None:
     """Persist the allowlisted rationale/observation contract for a meaningful call.
 
     The first call is made before domain I/O, so a live client can explain why a
@@ -899,6 +900,8 @@ def record_user_progress(pool: ConnectionPool[Any], investigation_id: UUID, mode
     if progress is None:
         return
     with pool.connection() as conn:
+        if worker_run_id is not None:
+            _require_execution_owner(conn, investigation_id, job_id, worker_run_id)
         if before_execution:
             conn.execute(
                 "UPDATE investigation_tool_lifecycle SET rationale=%s,next_step=%s,user_visible=%s "
@@ -1172,6 +1175,18 @@ def _require_execution_owner(conn: Any, investigation_id: UUID, job_id: int,
     allowed = {"running", "cancelling", "cancelled"} if cancelling else {"running"}
     if row is None or row["status"] not in allowed:
         raise ValueError("investigation execution owner no longer active")
+
+
+def execution_owner_active(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, worker_run_id: UUID) -> bool:
+    """Check the current attempt before publishing post-execution user output."""
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT i.status FROM investigations i JOIN worker_runs w ON w.id=i.worker_run_id "
+            "WHERE i.id=%s AND i.job_id=%s AND i.worker_run_id=%s "
+            "AND w.exited_at IS NULL AND w.reconciled_at IS NULL",
+            (investigation_id, job_id, worker_run_id),
+        ).fetchone()
+    return row is not None and row["status"] == "running"
 
 
 def set_pending_tool_lifecycle_unknown(pool: ConnectionPool[Any], investigation_id: UUID, *,

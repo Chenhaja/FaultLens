@@ -277,3 +277,91 @@ worker.main()
         assert not app.reply_overflow
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize("protocol", ["http", "tcp"])
+@pytest.mark.parametrize("boundary", ["evidence", "progress"])
+@pytest.mark.parametrize("action", ["cancel", "replace"])
+def test_probe_publication_fences_cancelled_or_stale_owner(app: Harness, protocol: str, boundary: str, action: str) -> None:
+    """Real API/PG/Worker preserve the outcome but fence post-execution publication."""
+    configure(app)
+    app.start()
+    identifier = enqueue(app)
+    if protocol == "http":
+        approved = app.client.post(f"/api/investigations/{identifier}/http-health-authorizations", json={
+            "purpose": "Observe readiness", "safety_confirmed": True, "method": "GET", "scheme": "http",
+            "host": "probe.invalid", "port": 8080, "path": "/ready", "parameters": [], "credential_ref": None,
+        })
+        assert approved.status_code == 201, approved.text
+        name = "http_health_check"
+        arguments = {key: approved.json()[key] for key in ("id", "fingerprint")}
+        arguments["authorization_id"] = arguments.pop("id")
+    else:
+        target = {"host": "probe.invalid", "port": 8080, "tls": False}
+        approved = app.client.post(f"/api/investigations/{identifier}/tcp-tls-authorizations", json=target)
+        assert approved.status_code == 201, approved.text
+        name = "tcp_tls_check"
+        arguments = {"authorization_id": approved.json()["id"], **target}
+    app.replies = [response(("probe-fence", name, arguments))]
+    replacement = str(uuid4())
+    source = ONCE + f'''
+import socket
+from types import SimpleNamespace
+from uuid import UUID
+from faultlens import http_health_transport, tcp_tls
+# Replace network boundaries only; domain admission, WAL, evidence and queue are real.
+http_health_transport.request = lambda *a, **k: SimpleNamespace(
+    status_code=200, elapsed_ms=1, body_bytes=0, body_complete=True, headers={{}}, redirected=False)
+tcp_tls.tcp_dns.resolve = lambda host, port, deadline: [
+    (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.4", port))]
+tcp_tls._connect = lambda *a, **k: "connected"
+def interrupt(pool, identifier):
+    if {action!r} == "cancel":
+        assert worker.investigations.cancel(pool, identifier)["status"] == "cancelling"
+    else:
+        with pool.connection() as conn:
+            conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=0,reconciled_at=now() WHERE reconciled_at IS NULL")
+            conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (UUID({replacement!r}),))
+            conn.execute("UPDATE investigations SET worker_run_id=%s WHERE id=%s", (UUID({replacement!r}), identifier))
+if {boundary!r} == "evidence":
+    attribute = "record_http_health_evidence" if {protocol!r} == "http" else "record_tcp_tls_evidence"
+    original = getattr(worker.investigations, attribute)
+    def record(*args, **kwargs):
+        result = original(*args, **kwargs)
+        interrupt(args[0], args[1])
+        return result
+    setattr(worker.investigations, attribute, record)
+else:
+    original = worker.investigations.record_user_progress
+    def progress(*args, **kwargs):
+        if len(args) >= 6 and args[3] == "probe-fence":
+            interrupt(args[0], args[1])
+        return original(*args, **kwargs)
+    worker.investigations.record_user_progress = progress
+worker.main()
+'''
+    app.worker(source)
+    assert app.processes[-1].wait(timeout=45) == 0, app.log_text()
+    detail = app.client.get(f"/api/investigations/{identifier}").json()
+    assert detail["status"] == ("cancelled" if action == "cancel" else "running"), detail
+    assert detail["report"] is None and detail["failure_code"] is None, detail
+    assert len(detail["evidence"]) == 1, detail
+    assert len(app.calls) == 1 and not app.reply_overflow
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        saved = conn.execute(
+            "SELECT result,observation FROM investigation_tool_calls WHERE investigation_id=%s", (identifier,),
+        ).fetchall()
+        assert len(saved) == 1 and saved[0][0]["status"] == "succeeded", saved
+        assert saved[0][1] is None, saved
+        lifecycle = conn.execute(
+            "SELECT observation FROM investigation_tool_lifecycle WHERE investigation_id=%s AND call_id='probe-fence'",
+            (identifier,),
+        ).fetchone()
+        assert lifecycle == (None,), lifecycle
+        pending, model_round = conn.execute(
+            "SELECT pending_tool_call,model_round FROM investigations WHERE id=%s", (identifier,),
+        ).fetchone()
+        # HTTP progress follows its already committed transition; all earlier interrupts
+        # must retain the replay checkpoint instead of adopting the tool result.
+        if boundary == "evidence" or protocol == "tcp":
+            assert pending["tool_calls"][0]["id"] == "probe-fence" and model_round == 1
