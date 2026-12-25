@@ -18,6 +18,7 @@ def protocol_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 REFERENCE_CONTENT = "[Historical tool result; explicit read required.]"
+SUMMARY_PREFIX = "Historical context summary, not reasoning or a report."
 
 
 def identify_context(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -41,9 +42,28 @@ def summary_message(summary: dict[str, Any]) -> dict[str, Any]:
     """Render a persisted summary as context, never as a report or evidence."""
     return {
         "role": "system",
-        "content": "Historical context summary, not reasoning or a report. User statements are not observed evidence; explicitly read original materials when uncertain. "
+        "content": SUMMARY_PREFIX + " User statements are not observed evidence; explicitly read original materials when uncertain. "
         + json.dumps(summary, ensure_ascii=False),
     }
+
+
+def is_summary_message(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return message.get("role") == "system" and isinstance(content, str) and content.startswith(SUMMARY_PREFIX)
+
+
+def read_summary_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Read the legacy checkpoint format used by context compaction."""
+    from faultlens.model import ModelFailure
+
+    content = message["content"]
+    try:
+        summary = json.loads(content[content.index("{"):])
+        if not isinstance(summary, dict):
+            raise ValueError("summary must be an object")
+        return summary
+    except ValueError as exc:
+        raise ModelFailure("invalid_context_summary") from exc
 
 
 async def prepare_context(
@@ -54,6 +74,7 @@ async def prepare_context(
     anchor_message_id: str | None = None,
     request_local_messages: list[dict[str, Any]] | None = None,
     preserve_historical_tool_results: bool = False,
+    render_request: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Prepare bounded model context while retaining full source records.
 
@@ -64,18 +85,10 @@ async def prepare_context(
 
     original = identify_context(messages)
     summary = deepcopy(saved_summary)
-    embedded = [
-        item for item in original
-        if item.get("role") == "system" and isinstance(item.get("content"), str)
-        and item["content"].startswith("Historical context summary, not reasoning or a report.")
-    ]
+    embedded = [item for item in original if is_summary_message(item)]
     if embedded:
-        content = embedded[-1]["content"]
-        try:
-            summary = json.loads(content[content.index("{"):])
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise ModelFailure("invalid_context_summary") from exc
-        original = [item for item in original if item not in embedded]
+        summary = read_summary_message(embedded[-1])
+        original = [item for item in original if not is_summary_message(item)]
     if not embedded and summary and summary.get("retired_through_message_id"):
         boundary = next(
             (i for i, item in enumerate(original) if str(item.get("id")) == summary["retired_through_message_id"]),
@@ -88,10 +101,17 @@ async def prepare_context(
             ]
     current = ([summary_message(summary)] if summary else []) + original
 
-    def estimate_request_tokens(candidate: list[dict[str, Any]], request_tools: list[dict[str, Any]] | None = tools) -> int:
-        # Current authority consumes request capacity, but must never enter
-        # history, summary prompts, archived originals, or durable checkpoints.
-        bounded_candidate = [*candidate[:1], *(request_local_messages or []), *candidate[1:]] if request_tools else candidate
+    def estimate_request_tokens(
+        candidate: list[dict[str, Any]], *, summarizing: bool = False,
+    ) -> int:
+        request_tools = None if summarizing else tools
+        # Count the same request view that will be sent. Request-local data is
+        # outside the history passed to the summarizer or saved by the caller.
+        bounded_candidate = candidate
+        if not summarizing and render_request is not None:
+            bounded_candidate = render_request(candidate)
+        elif request_tools and request_local_messages:
+            bounded_candidate = [*candidate[:1], *request_local_messages, *candidate[1:]]
         request = {
             "model": settings.model_name, "messages": protocol_messages(bounded_candidate),
             "tools": request_tools or [], "stream": True,
@@ -157,7 +177,7 @@ async def prepare_context(
             + json.dumps(request, ensure_ascii=False, default=str),
         }]
 
-    while cut > 0 and estimate_request_tokens(summarization_input(original[:cut]), []) > settings.max_input_tokens:
+    while cut > 0 and estimate_request_tokens(summarization_input(original[:cut]), summarizing=True) > settings.max_input_tokens:
         cut -= 1
         while cut > 0 and original[cut].get("role") == "tool":
             cut -= 1
@@ -166,7 +186,7 @@ async def prepare_context(
     while 0 < cut < len(original):
         retired = original[:cut]
         prompt = summarization_input(retired)
-        if estimate_request_tokens(prompt, []) > settings.max_input_tokens:
+        if estimate_request_tokens(prompt, summarizing=True) > settings.max_input_tokens:
             break
         cards = compact_messages(
             original, anchor_message_id=anchor_message_id, recent_limit=len(original) - cut,

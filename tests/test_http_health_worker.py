@@ -15,7 +15,7 @@ import pytest
 from faultlens import http_health
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_conversation_http import Harness, app as app_fixture
+from test_conversation_http import Harness, app as app_fixture, runtime_items
 from test_recovery_http import ONCE, supervised
 
 
@@ -92,11 +92,10 @@ worker.main()
         worker_output = (app_fixture.tmp / "http-health-worker-1.log").read_text(errors="replace")
         assert len(seen) == 1, {"status": detail.get("status"), "calls": len(app_fixture.calls), "processes": [process.poll() for process in app_fixture.processes], "worker_output": worker_output}
         assert seen[0].startswith(b"GET /ready?mode=full HTTP/1.1")
-        assert any(
-            "HTTP health authorizations (request-local; not evidence)" in message.get("content", "")
-            for message in app_fixture.calls[0]["body"]["messages"]
-            if message["role"] == "system"
-        )
+        snapshots = runtime_items(app_fixture.calls[0]["body"], "http_health_authorizations")
+        assert len(snapshots) == 1
+        assert snapshots[0]["source"] == "investigation_authorization_db"
+        assert len(snapshots[0]["data"]) == 1
         assert len(detail["evidence"]) == 1, detail
         evidence_id = detail["evidence"][0]["id"]
         assert detail["tool_calls"][-1]["tool_name"] == "http_health_check"
