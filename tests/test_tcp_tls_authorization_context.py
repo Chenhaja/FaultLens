@@ -12,10 +12,10 @@ from psycopg.types.json import Jsonb
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_conversation_http import Harness, app
+from test_conversation_http import Harness, app, runtime_items
 
 
-SNAPSHOT_MARKER = "Current active TCP/TLS authorizations (request-local; not evidence):\n"
+SNAPSHOT_KIND = "tcp_tls_authorizations"
 ONCE = '''
 from procrastinate import App
 from faultlens import worker
@@ -53,9 +53,10 @@ def ask(call_id: str) -> dict[str, Any]:
 
 
 def snapshot(request: dict[str, Any]) -> list[dict[str, Any]]:
-    entries = [item for item in request["messages"] if item["role"] == "system" and item.get("content", "").startswith(SNAPSHOT_MARKER)]
+    entries = runtime_items(request, SNAPSHOT_KIND)
     assert len(entries) == 1, request
-    return json.loads(entries[0]["content"][len(SNAPSHOT_MARKER):])
+    assert entries[0]["source"] == "investigation_authorization_db"
+    return entries[0]["data"]
 
 
 def decide_from_snapshot(request: dict[str, Any]) -> dict[str, Any]:
@@ -112,7 +113,7 @@ def answer(app: Harness, identifier: str, question_id: str, text: str = "Continu
 def assert_not_durable(app: Harness, identifier: str) -> None:
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         context = conn.execute("SELECT model_context FROM investigations WHERE id=%s", (identifier,)).fetchone()[0]
-    assert SNAPSHOT_MARKER.rstrip() not in json.dumps(context)
+    assert SNAPSHOT_KIND not in json.dumps(context)
 
 
 def test_approval_waits_for_answer_and_fresh_snapshot_does_not_accumulate(app: Harness) -> None:
@@ -231,14 +232,15 @@ def test_report_repair_removes_tcp_and_denies_adversarial_fresh_observation(app:
     app.replies = [tool("submit_report", invalid_report, "invalid-report"), adversarial]
     drain(app, "\ndef unexpected(*args, **kwargs): raise AssertionError('repair attempted DNS')\ntcp_tls.tcp_dns.resolve = unexpected\n")
     failed = detail(app, identifier)
-    assert failed["status"] == "failed" and failed["failure_code"] == "observation_not_allowed", failed
+    assert failed["status"] == "failed" and failed["failure_code"] == "unsupported_investigation_tool", failed
     assert failed["evidence"] == [] and failed["tool_calls"] == []
     assert len(app.calls) == 2 and not app.reply_overflow
     assert "tcp_tls_check" not in {item["function"]["name"] for item in app.calls[1]["body"]["tools"]}
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         row = conn.execute("SELECT draft,pending_tool_call FROM investigations WHERE id=%s", (identifier,)).fetchone()
         assert row[0] == invalid_report
-        assert row[1]["tool_calls"][0]["id"] == "repair-tcp"
+        # Out-of-ToolSet calls never become pending executable decisions.
+        assert row[1] is None
         assert conn.execute("SELECT count(*) FROM tcp_tls_checks WHERE investigation_id=%s", (identifier,)).fetchone()[0] == 0
 
 @pytest.mark.parametrize("revoke_after_request", [False, True], ids=["chat-cannot-approve", "executor-rechecks-revocation"])
@@ -275,6 +277,7 @@ def test_pending_replay_bypasses_snapshot_model_and_compaction(app: Harness) -> 
     pending = ask("durable-pending-wait")["choices"][0]["message"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute("UPDATE investigations SET pending_tool_call=%s,model_context=%s WHERE id=%s", (Jsonb(pending), Jsonb([{"role": "user", "content": "oversized durable history " * 12000}]), identifier))
+        conn.execute("INSERT INTO investigation_tool_lifecycle(investigation_id,model_round,call_id,tool_name,arguments,state) VALUES (%s,1,%s,%s,%s,'pending')", (identifier, pending["tool_calls"][0]["id"], "ask_user", Jsonb(json.loads(pending["tool_calls"][0]["function"]["arguments"]))))
     app.replies = []
     # Even a DB snapshot read is forbidden before executing the durable decision.
     drain(app, "\ndef forbidden(*args, **kwargs): raise AssertionError('pending replay read snapshot')\nworker._tcp_tls_authorization_message = forbidden\n")
@@ -292,6 +295,7 @@ def test_pending_tcp_decision_executes_before_any_fresh_snapshot_or_model(app: H
     pending = tool("tcp_tls_check", {"authorization_id": active["id"], "host": active["host"], "port": active["port"], "tls": active["tls"]}, "persisted-tcp-decision")["choices"][0]["message"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute("UPDATE investigations SET pending_tool_call=%s WHERE id=%s", (Jsonb(pending), identifier))
+        conn.execute("INSERT INTO investigation_tool_lifecycle(investigation_id,model_round,call_id,tool_name,arguments,state) VALUES (%s,1,%s,%s,%s,'pending')", (identifier, pending["tool_calls"][0]["id"], "tcp_tls_check", Jsonb(json.loads(pending["tool_calls"][0]["function"]["arguments"]))))
 
     def after_replay(request: dict[str, Any]) -> dict[str, Any]:
         assert snapshot(request)[0]["authorization_id"] == active["id"]
@@ -340,7 +344,7 @@ def test_compaction_summarizes_durable_history_only_and_counts_exact_request(app
 
     def summarize(request: dict[str, Any]) -> dict[str, Any]:
         assert request["tools"] == []
-        assert SNAPSHOT_MARKER.rstrip() not in json.dumps(request)
+        assert SNAPSHOT_KIND not in json.dumps(request)
         return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Only historical facts; no authority."}}]}
 
     app.replies = [summarize, ask("compacted-wait")]
@@ -365,10 +369,9 @@ InputTokenCounter.estimate = estimate
     assert snapshot(primary) == [{"authorization_id": active["id"], "host": "tcp-test.invalid", "port": 443, "tls": False}]
     # #31 retains the original anchor and a recent suffix; only the retired
     # prefix is summarized. Distinct IDs/content distinguish those sources.
-    summary_messages = [item for item in primary["messages"] if item.get("content", "").startswith("Historical context summary, not reasoning or a report.")]
-    assert len(summary_messages) == 1
-    summary_content = summary_messages[0]["content"]
-    summary = json.loads(summary_content[summary_content.index("{"):])
+    summary_items = runtime_items(primary, "conversation_summary")
+    assert len(summary_items) == 1
+    summary = summary_items[0]["data"]
     assert summary["content"] == "Only historical facts; no authority."
     summary_request = app.calls[0]["body"]["messages"][0]["content"]
     material = json.loads(summary_request[summary_request.index("{"):])["messages"]
@@ -376,7 +379,7 @@ InputTokenCounter.estimate = estimate
     assert summary["source_message_ids"] == [item["source_message_id"] for item in material]
     assert summary["retired_through_message_id"] == material[-1]["source_message_id"]
     assert active["id"] not in json.dumps(material)
-    retained = [item["content"] for item in primary["messages"] if item["role"] == "user"]
+    retained = [item["content"] for item in primary["messages"][3:] if item["role"] == "user"]
     assert retained[0] == history[0]["content"]  # Original question anchor.
     assert retained[-6:] == [item["content"] for item in history[-6:]]
     retired_ids = set(summary["source_message_ids"])
@@ -387,7 +390,7 @@ InputTokenCounter.estimate = estimate
         originals = dict(conn.execute("SELECT id,message FROM investigation_context_originals WHERE investigation_id=%s", (identifier,)).fetchall())
     for item in history:
         assert originals[item["id"]] == item
-    assert SNAPSHOT_MARKER.rstrip() not in json.dumps(originals)
+    assert SNAPSHOT_KIND not in json.dumps(originals)
     estimates = [json.loads(line) for line in estimates_path.read_text().splitlines()]
     matching = [item for item in estimates if item["request"] == primary]
     # Worker fit_context and model preflight counted the identical wire request,

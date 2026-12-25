@@ -24,31 +24,39 @@ def test_historical_investigation_context_is_provenance_rich_and_leakage_free() 
         "service": "payments", "source": "tempo", "connection_id": "tempo-prod",
         "scope": None, "query_identifier": "candidate-only", "status": "candidate",
         "evidence_id": None, "recorded_at": "2024-01-02", "uncertainty": "unverified",
+    }, {
+        "service": "payments", "source": "prometheus", "connection_id": "prometheus-prod",
+        "scope": None, "query_identifier": "job=payments", "status": "verified",
+        "evidence_id": "evidence-prometheus", "recorded_at": "2024-01-02", "uncertainty": "asserted",
     }]
     context = _historical_topology_context(
-        request="Investigate checkout errors", connection_id="tempo-prod",
-        observations=history, mappings=mappings, configured_connections={"tempo-prod"},
+        connection_id="tempo-prod", observations=history, mappings=mappings,
+        configured_connections={"tempo-prod", "prometheus-prod"},
     )
-    assert "historical" in context.lower()
-    assert "trace-old" in context and "evidence-old" in context
-    assert "unknown" in context and "sampled_trace_not_complete_topology" in context
-    assert "service.name=payments" in context
-    assert "candidate-only" not in context
-    assert "Investigate checkout errors" not in context
-    assert "current" in context.lower()
-    assert "future-trace" not in context
+    assert context["kind"] == "historical_topology"
+    observation = context["data"]["observations"][0]
+    assert observation["trace_id"] == "trace-old" and observation["evidence_id"] == "evidence-old"
+    assert observation["absence"] == "unknown"
+    assert observation["limitations"] == ["sampled_trace_not_complete_topology"]
+    assert [row["query_identifier"] for row in context["data"]["verified_mappings"]] == ["service.name=payments"]
 
 
 def test_topology_context_never_suggests_unconfigured_neighbors() -> None:
     from faultlens.worker import _historical_topology_context
 
     context = _historical_topology_context(
-        request="Investigate checkout", connection_id="unconfigured",
-        observations=[{"edges": [{"caller": "checkout", "callee": "secret-neighbor"}]}],
-        mappings=[], configured_connections=set(),
+        connection_id="unconfigured",
+        observations=[{
+            "connection_id": "unconfigured",
+            "edges": [{"caller": "checkout", "callee": "secret-neighbor"}],
+        }],
+        mappings=[{
+            "connection_id": "prometheus-prod", "status": "verified", "scope": None,
+            "evidence_id": "evidence-prometheus",
+        }],
+        configured_connections={"prometheus-prod"},
     )
-    assert "secret-neighbor" not in context
-    assert "unavailable" in context.lower()
+    assert context["data"] == {"observations": [], "verified_mappings": []}
 
 
 from test_topology import database, save_evidence, trace_payload

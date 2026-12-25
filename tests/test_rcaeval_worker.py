@@ -11,7 +11,7 @@ from test_conversation_http import Harness, app
 from faultlens.investigations import SUBMIT_REPORT_TOOL
 
 
-def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifact=None, topology_source_id=None):
+def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifact=None, topology_source_id=None, worker_source=None):
     case = tmp_path / "case"
     case.mkdir()
     cid = "re2-ob-" + "4" * 32
@@ -46,7 +46,7 @@ def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifa
         FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm" if topology_artifact else "cold",
         **({"FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT": str(topology_artifact)}
            if topology_artifact else {}))
-    app.worker()
+    app.worker(worker_source or "import faultlens.rcaeval_worker as worker; worker.main()")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         detail = app.client.get("/api/investigations/" + iid).json()
@@ -87,7 +87,11 @@ def test_warm_evaluator_receives_case_id_agnostic_topology(tmp_path: Path, app: 
     assert "Historical topology (not current evidence)" in context
     assert "frontend" in context and "checkout" in context
     assert source_id not in context
-    assert "provenance" not in context
+    # Generic evidence-provenance instructions are stable prompt text, not a
+    # leak of the private topology artifact's serialized metadata.
+    for private_key in ("provenance", "source_case_id", "trace_sha256", "observation_start_us",
+                        "observation_end_us", "split_sha256", "generation"):
+        assert json.dumps(private_key) not in context
     assert result["topology_condition"] == "warm"
 
 
@@ -127,8 +131,8 @@ def test_input_token_limit_failure_persists_context_before_model_request(app: Ha
     snapshot = result["failure_context_snapshot"]
     assert snapshot["diagnostics"]["stage"] == "context_preparation"
     assert snapshot["diagnostics"]["failure_code"] == "input_token_limit"
-    assert snapshot["diagnostics"]["durable_message_count"] == 2
-    assert snapshot["diagnostics"]["request_message_count"] == 2
+    assert snapshot["diagnostics"]["durable_message_count"] == len(snapshot["durable_messages"])
+    assert snapshot["diagnostics"]["request_message_count"] == len(snapshot["model_request_messages"])
     assert snapshot["diagnostics"]["estimated_input_tokens"] > snapshot["diagnostics"]["max_input_tokens"]
     assert snapshot["diagnostics"]["token_reserve"] == 1
     assert snapshot["diagnostics"]["compaction_completed"] is False
@@ -216,7 +220,7 @@ def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_
     iid = created.json()["id"]
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker("import inspect, time; import faultlens.worker as worker; "
+    app.worker("import inspect, time; import faultlens.rcaeval_worker as worker; "
         "namespace = {}; exec(\"class Clock:\\n    started_case = False\\n    def monotonic(self):\\n        frame = inspect.currentframe()\\n        while frame is not None:\\n            if frame.f_code.co_name == 'execute_investigation_attempt':\\n                if not self.started_case:\\n                    self.started_case = True\\n                    return 0.0\\n                return 901.0\\n            frame = frame.f_back\\n        return time.monotonic()\", {'inspect': inspect, 'time': time}, namespace); "
         "worker.time = namespace['Clock'](); worker.main()")
     deadline = time.monotonic() + 30
@@ -267,7 +271,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     split = tmp_path / 'split.private.json'
     split.write_text(json.dumps({'splits': {'development': [cid], 'validation': [], 'test': []}}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case), FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     url = '/api/investigations/' + iid
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -339,7 +343,9 @@ def decision_limit_replies(app: Harness, final_reply):
     return counts
 
 
-@pytest.mark.parametrize("max_input_tokens", [8192, 7168], ids=["without-compaction", "with-compaction"])
+# Leave room for the stable prompt layers in the no-compaction fixture;
+# the constrained fixture still exercises compaction without changing budgets.
+@pytest.mark.parametrize("max_input_tokens", [16384, 7168], ids=["without-compaction", "with-compaction"])
 def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: Path, max_input_tokens: int):
     case = tmp_path / "report-only-stop-case"
     case.mkdir()
@@ -359,7 +365,7 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     iid = created.json()["id"]
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         detail = app.client.get("/api/investigations/" + iid).json()
@@ -369,7 +375,7 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     assert detail["status"] == "failed"
     assert len(app.calls) == 31 + counts["summaries"]
     assert counts["observations"] == 30 and counts["reports"] == 1
-    assert (counts["summaries"] > 0) == (max_input_tokens < 8192)
+    assert (counts["summaries"] > 0) == (max_input_tokens == 7168)
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     import psycopg
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -386,7 +392,9 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
     assert prediction_count == 0
 
 
-@pytest.mark.parametrize("max_input_tokens", [8192, 7168], ids=["without-compaction", "with-compaction"])
+# Leave room for the stable prompt layers in the no-compaction fixture;
+# the constrained fixture still exercises compaction without changing budgets.
+@pytest.mark.parametrize("max_input_tokens", [16384, 7168], ids=["without-compaction", "with-compaction"])
 def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path: Path, max_input_tokens: int):
     case = tmp_path / "round-limit-case"
     case.mkdir()
@@ -409,7 +417,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
-    app.worker()
+    app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         detail = app.client.get("/api/investigations/" + iid).json()
@@ -419,7 +427,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
     assert len(app.calls) == 31 + counts["summaries"]
     assert counts["observations"] == 30 and counts["reports"] == 1
-    assert (counts["summaries"] > 0) == (max_input_tokens < 8192)
+    assert (counts["summaries"] > 0) == (max_input_tokens == 7168)
     assert [tool["function"]["name"] for tool in app.calls[-1]["body"]["tools"]] == ["submit_report"]
     assert app.calls[-1]["body"]["tool_choice"] == {
         "type": "function", "function": {"name": "submit_report"}}
@@ -436,3 +444,128 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     assert result["model_call_events"][-1]["final_submission"] is True
     assert result["model_call_events"][-1]["response_tool_names"] == ["submit_report"]
     assert result["budget_trigger"] == "decision_round_limit"
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["fresh-response", "recovered-response"])
+def test_evaluator_response_batch_has_bounded_reader_concurrency(app: Harness, tmp_path: Path, replay: bool):
+    """Observe actual dispatch overlap, not merely accepted multi-call responses."""
+    audit = tmp_path / "batch-audit.json"
+    source = """
+import json
+import threading
+import time
+from pathlib import Path
+import faultlens.rcaeval_worker as worker
+from faultlens.rcaeval_reader import CaseReader
+original = CaseReader.dispatch
+lock = threading.Lock()
+barrier = threading.Barrier(4, timeout=3)
+active = peak = entered = 0
+finished = []
+def dispatch(self, name, arguments):
+    global active, peak, entered
+    with lock:
+        entered += 1
+        position = entered
+        active += 1
+        peak = max(peak, active)
+    try:
+        if position <= 4:
+            barrier.wait()
+        time.sleep(0.12 if name == 'describe_case' else 0.03)
+        if name == 'search_logs':
+            raise RuntimeError('private reader failure sentinel')
+        return original(self, name, arguments)
+    finally:
+        with lock:
+            active -= 1
+            finished.append(name)
+CaseReader.dispatch = dispatch
+try:
+    worker.main()
+finally:
+    Path(AUDIT_PATH).write_text(json.dumps({'peak': peak, 'entered': entered, 'active': active, 'finished': finished}))
+""".replace("AUDIT_PATH", repr(str(audit)))
+    names = ["describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph"]
+    batch = {"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": [
+            {"id": f"batch-{index}", "type": "function", "function": {
+                "name": name, "arguments": json.dumps({"name": "frontend_cpu"} if name == "get_metric" else {}),
+            }} for index, name in enumerate(names)
+        ],
+    }}]}
+    if replay:
+        # Simulate a crash after a single durable receipt, before the complete
+        # response transition; the remaining calls still need execution.
+        recovery = """
+original_claim = worker.investigations.claim
+def recover(pool, iid, job_id, run_id):
+    claimed = original_claim(pool, iid, job_id, run_id)
+    if claimed is None:
+        return None
+    assistant = BATCH_MESSAGE
+    worker.investigations.save_pending_tool_call(pool, iid, job_id, assistant, 1, worker_run_id=run_id)
+    worker.investigations.set_tool_lifecycle(pool, iid, 1, 'batch-0', 'running', job_id=job_id, worker_run_id=run_id)
+    reader = CaseReader(worker.rcaeval_run.EvaluatorRun.load().case_dir, worker.rcaeval_run.EvaluatorRun.load().case_id)
+    result = worker.rcaeval_run.record_result(pool, iid, job_id, run_id, 'batch-0', 'describe_case', {}, original(reader, 'describe_case', {}), 1, reader._case_id)
+    worker.investigations.set_tool_lifecycle(pool, iid, 1, 'batch-0', 'completed', result, job_id=job_id, worker_run_id=run_id)
+    claimed['pending_tool_call'] = assistant
+    claimed['model_round'] = 1
+    return claimed
+worker.investigations.claim = recover
+""".replace("BATCH_MESSAGE", repr(batch["choices"][0]["message"]))
+        source = source.replace("try:\n    worker.main()", recovery + "\ntry:\n    worker.main()")
+    responses = [report_reply()] if replay else [batch, report_reply()]
+    detail, result = run_case(app, tmp_path, responses, worker_source=source)
+    child = app.processes[-1]
+    assert child.wait(timeout=15) == 0, app.log_text()
+    observed = json.loads(audit.read_text())
+    assert observed["peak"] == 4, observed
+    assert observed["entered"] == (5 if replay else 6) and observed["active"] == 0
+    assert observed["finished"][0] != "describe_case", observed
+    assert detail["status"] == "completed_inconclusive", (detail, app.log_text())
+    assert result["tool_calls"] == result["evidence_count"] == 6
+    assert result["evidence_complete_count"] == 1
+    assert result["evidence_failed_count"] == 5
+    assert result["decision_rounds"] == result["total_api_calls"] == len(app.calls) == (1 if replay else 2)
+    assert not app.reply_overflow
+    results = [message for message in app.calls[-1]["body"]["messages"] if message.get("role") == "tool"]
+    assert [message["tool_call_id"] for message in results] == [f"batch-{index}" for index in range(6)]
+    failed = json.loads(results[3]["content"])
+    assert failed["error_code"] == "tool_execution_failed" and len(failed["evidence_ids"]) == 1
+    assert "private reader failure sentinel" not in json.dumps(results)
+    import psycopg
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        lifecycle = conn.execute(
+            "SELECT call_id,state,result FROM investigation_tool_lifecycle WHERE investigation_id=%s AND call_id LIKE 'batch-%%' ORDER BY call_id",
+            (detail["id"],),
+        ).fetchall()
+        assert len(lifecycle) == 6
+        assert lifecycle[0][1] == "completed"
+        assert lifecycle[3][1] == "failed"
+        assert all(row[2]["evidence_ids"] for row in lifecycle)
+        assert conn.execute("SELECT count(*) FROM investigation_evidence WHERE investigation_id=%s", (detail["id"],)).fetchone()[0] == 6
+
+
+def test_evaluator_batch_does_not_swallow_lifecycle_ownership_failure(app: Harness, tmp_path: Path):
+    source = """
+import faultlens.rcaeval_worker as worker
+original = worker.investigations.set_tool_lifecycle
+def fenced(*args, **kwargs):
+    if args[4] == 'running':
+        raise ValueError('evaluator attempt no longer owned')
+    return original(*args, **kwargs)
+worker.investigations.set_tool_lifecycle = fenced
+worker.main()
+"""
+    batch = reply("list_metrics")
+    batch["choices"][0]["message"]["tool_calls"].append({
+        "id": "call-graph-fenced", "type": "function",
+        "function": {"name": "call_graph", "arguments": "{}"},
+    })
+    detail, result = run_case(app, tmp_path, [batch], worker_source=source)
+    assert app.processes[-1].wait(timeout=15) == 0, app.log_text()
+    assert detail["status"] == "failed"
+    assert len(app.calls) == 1 and not app.reply_overflow
+    assert result["tool_calls"] == result["evidence_count"] == 0
+    assert result["delivery_status"] == "no_report"

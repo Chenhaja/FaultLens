@@ -157,3 +157,10 @@ def execute(pool: ConnectionPool[Any], investigation_id: UUID, authorization_id:
 
 
 __all__ = ["HTTP_HEALTH_TOOL", "HttpHealthFailure", "approve", "revoke", "listing", "execute", "MAX_ATTEMPTS_PER_TARGET", "MAX_ATTEMPTS_PER_INVESTIGATION", "MIN_ATTEMPT_INTERVAL_SECONDS"]
+
+
+def tool_declarations():
+    """Publish the approved HTTP check with its domain execution entry."""
+    from faultlens.tool_registry import AgentTool
+
+    return (AgentTool("http_health_check", HTTP_HEALTH_TOOL, execute, "http_health"),)

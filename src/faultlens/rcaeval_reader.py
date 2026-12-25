@@ -13,6 +13,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
+from threading import Lock
 from typing import Any, Callable, cast
 import importlib
 
@@ -123,6 +124,7 @@ class CaseReader:
     def __init__(self, case_dir: Path, case_id: str):
         self._root = Path(case_dir).resolve()
         self._cache: dict[str, Any] = {}
+        self._load_locks = {name: Lock() for name in ("metrics", "logs", "traces")}
         try:
             if not isinstance(case_id, str) or not re.fullmatch(r"re2-ob-[0-9a-f]{32}", case_id):
                 raise ValueError
@@ -160,6 +162,12 @@ class CaseReader:
         return path
 
     def _load(self, modality: str) -> Any:
+        # Concurrent readers share immutable cached telemetry. Single-flight each
+        # modality to avoid duplicate large allocations on a cold response batch.
+        with self._load_locks[modality]:
+            return self._load_locked(modality)
+
+    def _load_locked(self, modality: str) -> Any:
         if modality in self._cache:
             cached = self._cache[modality]
             if cached is None:
@@ -395,3 +403,14 @@ class CaseReader:
         ordered = sorted(edges.items(), key=lambda item: (-item[1], item[0]))
         return {"edges": [{"caller": c, "callee": s, "calls": n} for (c, s), n in ordered[:100]],
                 "n_edges": len(edges), "truncated": len(edges) > 100}
+
+
+def tool_declarations():
+    """Publish case-local tools; callers supply the authorized CaseReader instance."""
+    from faultlens.tool_registry import AgentTool, ExecutionMode
+
+    # All six handlers read case-local telemetry and build new result containers;
+    # no report submission, external mutation or cross-case capability is granted.
+    return tuple(AgentTool(schema["function"]["name"], schema, CaseReader.dispatch, "rcaeval_reader",
+                          execution_mode=ExecutionMode.CONCURRENT)
+                 for schema in BENCHMARK_TOOLS)

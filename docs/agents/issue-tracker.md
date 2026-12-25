@@ -23,7 +23,9 @@ GitHub 负责远端 issue 状态和依赖；checkpoint 负责本地 checkout/bra
 ## 实施授权
 
 - 对 GitHub subissue：对应票的验收标准全部满足、结果先记录后，自动发布简洁证据评论并关闭该 issue；无需另行询问。
-- 此自动授权不包含 commit、push、PR、改 branch protection、合并远端或其他不在 issue 验收流程中的远程操作；这些仍须用户明确授权。
+- 此自动授权不包含 push、PR、远程合并、改 branch protection 或其他项目集成流程操作；这些仍须用户明确授权。Subagent 可以在自己的隔离 ticket worktree/branch 创建本地 commit，用于保存和交接成果；本地 commit 不属于项目集成操作，由主 Agent 统一协调。
+- Subagent 不得自行 push、创建 PR 或将成果合并到 canonical/integration 分支。主 Agent 根据任务规格、验收结果和项目集成策略，决定并执行必要的集成操作，无需逐项向用户询问。
+- 远程操作和项目集成应遵循用户已经授予的项目权限及任务范围；超出既定授权范围、存在破坏性影响或需要改变项目治理策略时，才向用户确认。
 - 评论/关闭失败时核验远端状态；如状态未变，在 canonical 本地记录失败，不能声称已同步或关闭。
 
 - 不把聊天记录、session Task 或 agent metadata 当作当前进度，也不维护第二份“最新状态”清单。

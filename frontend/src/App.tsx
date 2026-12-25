@@ -15,13 +15,18 @@ interface Turn {
   error_message: string | null;
   attempt_id: string | null;
   investigation_id: string | null;
+  rationale: string | null;
+  observation: string | null;
+  next_step: string | null;
+  user_visible: boolean;
 }
 interface WaitingQuestion { id: string; question: string; missing_information_significance: string }
 interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; cursor: string }
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string; recovery_judgment?: { criterion_source: string; scope: string; status: 'met' | 'not_met' | 'insufficient'; evidence: string[] } }
-interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string }
+interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean }
+interface InvestigationResponsiveness { call_id: string; model_round: number; tool_name: string; state: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean; updated_at: string }
 interface InvestigationEvidence { id: string; source: string | null; target: string | null; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string | null; warnings: string[]; sensitive_processed: boolean | null; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }
-interface Investigation { id: string; waiting_question?: WaitingQuestion | null; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; report_available: boolean; report_unavailable_reason: 'expired' | 'capacity' | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; evidence: InvestigationEvidence[] }
+interface Investigation { id: string; waiting_question?: WaitingQuestion | null; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; report_available: boolean; report_unavailable_reason: 'expired' | 'capacity' | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; responsiveness?: InvestigationResponsiveness[]; evidence: InvestigationEvidence[] }
 interface TcpTlsLimits {
   max_tls_input_bytes: number;
   max_tls_output_bytes: number;
@@ -786,6 +791,7 @@ export default function App() {
               {!item.revoked_at && ['queued', 'running', 'waiting_user'].includes(investigation.status) && <button type="button" disabled={busy} onClick={() => void revokeHttpHealth(item.id)}>撤销 HTTP 授权</button>}
             </li>)}</ul>}
           </section>}
+          {investigation.responsiveness && investigation.responsiveness.length > 0 && <details open><summary>调查进度（{investigation.responsiveness.length}）</summary><ol>{investigation.responsiveness.map(item => <li key={`${item.model_round}-${item.call_id}`}><strong>{item.tool_name}</strong> · {item.rationale}{item.observation && ` 观察：${item.observation}`}{item.next_step && ` 下一步：${item.next_step}`}</li>)}</ol></details>}
           {investigation.tool_calls.length > 0 && <details open><summary>工具调用与证据链（{investigation.tool_calls.length}）</summary><ul>{investigation.tool_calls.map(call => <li key={call.id}><strong>{call.tool_name}</strong> · {call.status}{call.result.returned_after_cancel === true && call.result.used_for_analysis === false && <span> · 取消后返回；材料已保留，未用于分析</span>} · {call.result.evidence_ids instanceof Array ? `证据 ${call.result.evidence_ids.map(String).join(', ')}` : '无证据引用'}</li>)}</ul></details>}
           {investigation.evidence.length > 0 && <details><summary>证据快照与清理状态（{investigation.evidence.length}）</summary><ul>{investigation.evidence.map(item => <li key={item.id}>{item.available ? <><a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id}</a> · {item.source} · {item.target} · {item.completeness}</> : <>证据 {item.id} 已清理，无法回查（{item.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）</>}</li>)}</ul></details>}
           {investigation.status === 'failed' && <p className="turn-error" role="alert">调查失败：{investigation.failure_message ?? '未能交付有效报告。'}<small>{investigation.failure_code}</small></p>}
@@ -816,6 +822,7 @@ export default function App() {
             {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}
             {turn.status === 'cancelled' && <p className="status" role="status">已取消，未交付回答</p>}
             {turn.can_retry && <button type="button" disabled={busy || active || loading} onClick={() => void act('retry', turn)}>重试原消息</button>}
+            {turn.user_visible && turn.rationale && <section className="status" aria-label="处理进度"><p>{turn.rationale}</p>{turn.observation && <p>观察：{turn.observation}</p>}{turn.next_step && <p>下一步：{turn.next_step}</p>}</section>}
             {turn.status === 'handed_off' && turn.investigation_id && <p className="status">调查已可靠交接。<button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>查看调查报告</button></p>}
             {turn.status === 'queued' && <p className="status" role="status">已接收，等待后台处理</p>}
             {turn.status === 'running' && <p className="status" role="status">正在生成完整回答…</p>}
@@ -878,6 +885,9 @@ export default function App() {
             <span>工具调用：{inspectorInvestigation.tool_calls.length}</span>
             <span>证据快照：{inspectorInvestigation.evidence.length}</span>
           </section>
+          {inspectorInvestigation.responsiveness && inspectorInvestigation.responsiveness.length > 0 && <section className="inspector-section">
+            <h3>最近的调查活动</h3><ol className="inspector-activity">{inspectorInvestigation.responsiveness.slice(-4).map(item => <li key={`${item.model_round}-${item.call_id}`}><strong>{item.tool_name}</strong><span>{item.rationale}</span>{item.observation && <span>观察：{item.observation}</span>}{item.next_step && <span>下一步：{item.next_step}</span>}</li>)}</ol>
+          </section>}
           {inspectorInvestigation.tool_calls.length > 0 && <section className="inspector-section">
             <h3>最近的调查活动</h3><ol className="inspector-activity">{inspectorInvestigation.tool_calls.slice(-4).map(call => <li key={call.id}><strong>{call.tool_name}</strong><span>{call.status}</span></li>)}</ol>
           </section>}
