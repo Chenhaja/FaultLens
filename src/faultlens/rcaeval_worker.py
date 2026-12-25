@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -29,11 +29,11 @@ from faultlens.logging import configure_logging
 from faultlens.model import complete, ModelFailure, validate_response
 from faultlens.prompt import assemble_prompt
 from faultlens.queue import create_queue
-from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES, BENCHMARK_TOOLS, CaseReader
+from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES, BENCHMARK_TOOLS, CaseReader, tool_declarations as reader_declarations
 from faultlens.safety import SensitivePolicy
 from faultlens.supervisor import register_worker
-from faultlens.tool_pipeline import CallState, ToolCall, execute_call
-from faultlens.tool_registry import AgentTool, RCA_EVAL_TOOLSET, ToolRegistry, ToolSet, validate_tool_call
+from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call
+from faultlens.tool_registry import AgentTool, ExecutionMode, RCA_EVAL_TOOLSET, ToolRegistry, ToolSet, validate_tool_call
 
 
 @dataclass(frozen=True)
@@ -87,9 +87,9 @@ def create_orchestrator(run: rcaeval_run.EvaluatorRun, *, model_name: str,
 
 
 def _registry(reader: CaseReader) -> ToolRegistry:
-    declarations = [AgentTool(item["function"]["name"], item, reader.dispatch, "rcaeval_reader") for item in BENCHMARK_TOOLS]
+    declarations = [replace(tool, executor=reader.dispatch) for tool in reader_declarations()]
     declarations.append(AgentTool("submit_report", investigations.SUBMIT_REPORT_TOOL, lambda **_: None,
-                                  "investigations", schema_validation=False))
+                                  "investigations", schema_validation=False, execution_mode=ExecutionMode.SERIAL))
     return ToolRegistry(declarations)
 
 
@@ -137,7 +137,6 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
         if recovered_assistant is not None:
             if not isinstance(recovered_assistant, dict) or not isinstance(recovered_assistant.get("tool_calls"), list):
                 raise ModelFailure("invalid_pending_tool_checkpoint")
-            messages.append(recovered_assistant)
     except (ModelFailure, ValueError) as exc:
         code = exc.code if isinstance(exc, ModelFailure) else "rcaeval_initialization_failed"
         metrics.setdefault("failure_context_snapshot", {
@@ -276,6 +275,7 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
                 active_tools = [investigations.SUBMIT_REPORT_TOOL]
             else:
                 active_tools = orchestrator.schemas()
+            replaying = recovered_assistant is not None
             if recovered_assistant is None:
                 request = await fit(active_tools)
                 response = await call_model(request, active_tools,
@@ -308,50 +308,103 @@ async def _run_attempt(pool: Any, settings: Settings, policy: SensitivePolicy,
             for item in calls:
                 args = json.loads(item["function"]["arguments"])
                 validate_tool_call(registry, active_set, item["function"]["name"], args)
-            investigations.save_pending_tool_call(pool, investigation_id, job_id, assistant, model_round, worker_run_id=worker_run_id)
+            if not replaying:
+                investigations.save_pending_tool_call(pool, investigation_id, job_id, assistant, model_round, worker_run_id=worker_run_id)
             if all(item["function"]["name"] in BENCHMARK_TOOL_NAMES for item in calls):
                 messages.append(assistant)
-                call_ids: list[str] = []
-                for item in calls:
-                    args = json.loads(item["function"]["arguments"])
-                    tool_call = ToolCall(item["id"], item["function"]["name"], args)
-                    def record(event: Any) -> None:
-                        if event.state is CallState.RUNNING:
-                            investigations.set_tool_lifecycle(
-                                pool, investigation_id, model_round, event.call_id, "running",
-                                job_id=job_id, worker_run_id=worker_run_id,
-                            )
-                        elif event.state is CallState.FAILED:
-                            investigations.set_tool_lifecycle(
-                                pool, investigation_id, model_round, event.call_id, "failed", event.result,
-                                job_id=job_id, worker_run_id=worker_run_id,
-                            )
+                tool_calls = [
+                    ToolCall(item["id"], item["function"]["name"],
+                             json.loads(item["function"]["arguments"]),
+                             mode=registry.get(item["function"]["name"]).execution_mode)
+                    for item in calls
+                ]
 
-                    admitted = await execute_call(
-                        tool_call, registry, active_set,
-                        lambda call: asyncio.to_thread(reader.dispatch, call.name, call.arguments),
-                        record=record, defer_settlement=True,
-                    )
-                    result = admitted.result if admitted.state is not CallState.FAILED else admitted.result
-                    result = await asyncio.to_thread(rcaeval_run.record_result, pool, investigation_id, job_id,
-                                                     worker_run_id, item["id"], item["function"]["name"], args,
-                                                     result, model_round, evaluator.case_id)
-                    if admitted.state is CallState.FAILED:
+                def record(event: Any) -> None:
+                    # Receipt persistence owns terminal settlement. Recording a
+                    # failed dispatch here would prevent settling its safe receipt.
+                    if event.state in {CallState.RUNNING, CallState.UNKNOWN}:
                         investigations.set_tool_lifecycle(
-                            pool, investigation_id, model_round, item["id"], "failed", result,
-                            job_id=job_id, worker_run_id=worker_run_id,
+                            pool, investigation_id, model_round, event.call_id, event.state.value,
+                            event.result, job_id=job_id, worker_run_id=worker_run_id,
                         )
-                    else:
+
+                admission_errors: list[Exception] = []
+                replayed_ids: set[str] = set()
+
+                async def run_one(call: ToolCall) -> ToolCall:
+                    try:
+                        if replaying:
+                            # Reuse the case-bound durable receipt after recovery;
+                            # completed lifecycle rows must never re-enter running.
+                            with pool.connection() as conn:
+                                previous = conn.execute(
+                                    "SELECT tool_name,arguments,result FROM investigation_tool_calls "
+                                    "WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
+                                    (investigation_id, model_round, call.call_id),
+                                ).fetchone()
+                            if previous is not None:
+                                if previous["tool_name"] != call.name or previous["arguments"] != call.arguments:
+                                    raise ValueError("evaluator tool identity conflict")
+                                call.result = dict(previous["result"])
+                                call.state = (CallState.FAILED if rcaeval_run.classify_result(call.result) == "failed"
+                                              else CallState.COMPLETED)
+                                replayed_ids.add(call.call_id)
+                                return call
+                        return await execute_call(
+                            call, registry, active_set,
+                            lambda current: asyncio.to_thread(reader.dispatch, current.name, current.arguments),
+                            record=record, defer_settlement=True,
+                        )
+                    except Exception as exc:
+                        # Scheduler isolation applies to tool failures, not lost
+                        # ownership or broken durable lifecycle writes. Drain the
+                        # siblings, then abort before exposing uncommitted results.
+                        admission_errors.append(exc)
+                        raise
+
+                batch_task = asyncio.create_task(execute_batch(
+                    tool_calls, lambda call: asyncio.sleep(0),
+                    concurrency_limit=4, runner=run_one,
+                ))
+                try:
+                    while True:
+                        done, _ = await asyncio.wait({batch_task}, timeout=0.05)
+                        if investigations.is_cancelled(pool, investigation_id):
+                            raise ModelFailure("investigation_cancelled")
+                        if time.monotonic() - started >= rcaeval_policy.CASE_TIMEOUT_SECONDS:
+                            metrics.update(termination_reason="case_timeout", budget_trigger="timeout")
+                            raise ModelFailure("rcaeval_case_timeout")
+                        if done:
+                            batch = await batch_task
+                            break
+                finally:
+                    if not batch_task.done():
+                        batch_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await batch_task
+                if admission_errors:
+                    raise admission_errors[0]
+                call_ids: list[str] = []
+                # Database ownership fencing, evidence and metrics stay outside
+                # the scheduler's exception isolation and in model call order.
+                for admitted in batch.calls:
+                    result = await asyncio.to_thread(
+                        rcaeval_run.record_result, pool, investigation_id, job_id, worker_run_id,
+                        admitted.call_id, admitted.name, admitted.arguments, admitted.result,
+                        model_round, evaluator.case_id,
+                    )
+                    if admitted.call_id not in replayed_ids:
                         investigations.set_tool_lifecycle(
-                            pool, investigation_id, model_round, item["id"], "completed", result,
-                            job_id=job_id, worker_run_id=worker_run_id,
+                            pool, investigation_id, model_round, admitted.call_id,
+                            "failed" if admitted.state is CallState.FAILED or rcaeval_run.classify_result(result) == "failed" else "completed",
+                            result, job_id=job_id, worker_run_id=worker_run_id,
                         )
                     metrics["tool_calls"] += 1
                     metrics["evidence_count"] += 1
                     kind = rcaeval_run.classify_result(result, metrics=True)
                     metrics["evidence_failed_count" if kind == "failed" else "evidence_partial_count" if kind == "partial" else "evidence_complete_count"] += 1
-                    messages.append({"role": "tool", "tool_call_id": item["id"], "content": json.dumps(result, ensure_ascii=False)})
-                    call_ids.append(item["id"])
+                    messages.append({"role": "tool", "tool_call_id": admitted.call_id, "content": json.dumps(result, ensure_ascii=False)})
+                    call_ids.append(admitted.call_id)
                 investigations.save_tool_batch_transition(pool, investigation_id, job_id, messages, call_ids, 0, worker_run_id=worker_run_id)
                 model_round += 1
                 continue
