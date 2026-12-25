@@ -777,9 +777,18 @@ def test_upgrade_backfills_lifecycle_for_legacy_pending_tool_batch(app: Harness)
                 {"id": "legacy-b", "function": {"name": "loki_query_logs", "arguments": '{"limit":2}'}},
             ]}), investigation_id),
         )
-        # This random schema belongs solely to this regression. Schema 31 has no
-        # lifecycle table; remove only that test-owned table before replaying 32.
+        # This random schema belongs solely to this regression. Reconstruct 31:
+        # remove the lifecycle table added by 32 and the columns added by 33 to
+        # existing tables, preserving their legacy rows and constraints.
         conn.execute("DROP TABLE investigation_tool_lifecycle")
+        conn.execute(
+            "ALTER TABLE investigation_tool_calls DROP COLUMN rationale, "
+            "DROP COLUMN observation, DROP COLUMN next_step, DROP COLUMN user_visible"
+        )
+        conn.execute(
+            "ALTER TABLE turns DROP COLUMN rationale, "
+            "DROP COLUMN observation, DROP COLUMN next_step, DROP COLUMN user_visible"
+        )
         conn.execute("UPDATE faultlens_schema_version SET version=31")
     result = subprocess.run(
         [sys.executable, "-s", "-m", "faultlens.migrate"],
