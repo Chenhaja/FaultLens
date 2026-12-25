@@ -1,7 +1,17 @@
-"""Shared Tool Execution Pipeline lifecycle and validation primitives."""
+"""Shared Tool Execution Pipeline lifecycle and validation primitives.
+
+The pipeline owns model-facing admission, logical-call identity, common lifecycle
+states, safe failure envelopes, and batch ordering. ``record`` is the synchronous
+handoff for each lifecycle boundary to a durable owner. Domain executors retain
+authorization, external I/O, business validation, evidence semantics, and domain
+settlement/recovery. A deferred call therefore remains ``running`` until that
+owner commits its terminal result; cancellation is ``unknown`` because execution
+may have reached the external system without a durable result.
+"""
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -165,7 +175,13 @@ def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, argu
 
 def _record(call: ToolCall, recorder: Recorder | None) -> None:
     if recorder is not None:
-        recorder(LifecycleRecord(call.call_id, call.name, dict(call.arguments) if isinstance(call.arguments, dict) else call.arguments, call.state, call.result))
+        recorder(LifecycleRecord(
+            call.call_id,
+            call.name,
+            copy.deepcopy(call.arguments),
+            call.state,
+            copy.deepcopy(call.result),
+        ))
 
 
 async def execute_call(
