@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from faultlens.prompt import (
@@ -301,6 +303,45 @@ def test_aggregation_resolves_public_domain_executor_without_invoking_it(monkeyp
     assert INVESTIGATION_TOOLSET.schemas(registry)
     assert investigations.TCP_TLS_TOOL is tcp_tls.TCP_TLS_TOOL
     assert investigations.SUBMIT_SERVICE_MAPPING_TOOL is service_mappings.SUBMIT_SERVICE_MAPPING_TOOL
+
+
+def test_live_pipeline_invokes_declared_domain_executor(monkeypatch):
+    from faultlens import worker
+
+    calls = []
+
+    def executor(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"status": "completed", "evidence_ids": ["evidence-1"]}
+
+    monkeypatch.setattr(worker.investigations, "execute_prometheus_tool", executor)
+    registry = worker._worker_tool_registry()
+    toolset = ToolSet("investigation", frozenset({"prometheus_query"}))
+    call = worker.ToolCall("call-1", "prometheus_query", {"query": "up", "mode": "instant"})
+    result = asyncio.run(worker._execute_investigation_tool(
+        call, registry, toolset, object(), object(), object(), object(),
+        model_round=1, observations_allowed=True,
+    ))
+
+    assert result["evidence_ids"] == ["evidence-1"]
+    assert calls and calls[0][1]["model_round"] == 1
+
+
+def test_live_pipeline_rejects_tool_outside_selected_set_before_executor(monkeypatch):
+    from faultlens import worker
+
+    called = []
+    monkeypatch.setattr(worker.investigations, "execute_prometheus_tool", lambda *args, **kwargs: called.append(1))
+    registry = worker._worker_tool_registry()
+    call = worker.ToolCall("call-1", "prometheus_query", {"query": "up", "mode": "instant"})
+
+    with pytest.raises(ValueError, match="outside ToolSet"):
+        asyncio.run(worker._execute_investigation_tool(
+            call, registry, ToolSet("investigation", frozenset({"ask_user"})),
+            object(), object(), object(), object(), model_round=1,
+            observations_allowed=True,
+        ))
+    assert called == []
 
 
 def test_unknown_registry_tools_are_rejected_even_if_the_selected_set_names_them():

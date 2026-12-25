@@ -215,3 +215,65 @@ def test_stale_worker_cannot_settle_lifecycle_or_fail_replacement(app: Harness) 
             ).fetchone()[0] in {"running", "unknown"}
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize("requested", ["prometheus_query", "new_domain_tool", "describe_case"])
+def test_configured_live_worker_uses_declarations_without_exposing_registration(app: Harness, requested: str) -> None:
+    """Exercise advertisements, admission, actual domain execution and persistence."""
+    fixture = PrometheusFixture()
+    configure(app)
+    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
+    app.replies = [response(("domain-query", requested, {"query": "up", "mode": "instant"}))]
+    if requested == "prometheus_query":
+        app.replies.append(response(("domain-report", "submit_report", report())))
+    try:
+        app.start()
+        identifier = enqueue(app)
+        audit = app.tmp / "domain-entries.txt"
+        # Replace declaration entries, not the public execution symbols: a
+        # worker-local dispatcher would silently bypass these wrappers.
+        source = ONCE + f'''
+from dataclasses import replace
+from pathlib import Path
+from faultlens import investigations
+from faultlens.tool_registry import AgentTool
+original_declarations = investigations.tool_declarations
+audit = Path({str(audit)!r})
+def declarations():
+    result = []
+    for declaration in original_declarations():
+        if declaration.name in {{"prometheus_query", "submit_report"}}:
+            def audited(*args, _entry=declaration.executor, _name=declaration.name, **kwargs):
+                with audit.open("a", encoding="utf-8") as stream:
+                    stream.write(_name + "\\n")
+                return _entry(*args, **kwargs)
+            declaration = replace(declaration, executor=audited)
+        result.append(declaration)
+    result.append(AgentTool("new_domain_tool", {{"type": "function", "function": {{
+        "name": "new_domain_tool", "parameters": {{"type": "object"}}
+    }}}}, lambda **_: audit.write_text("unexpected execution", encoding="utf-8")))
+    return tuple(result)
+investigations.tool_declarations = declarations
+worker.main()
+'''
+        app.worker(source)
+        assert app.processes[-1].wait(timeout=45) == 0, app.log_text()
+        detail = app.client.get(f"/api/investigations/{identifier}").json()
+        names = {item["function"]["name"] for item in app.calls[0]["body"]["tools"]}
+        assert "prometheus_query" in names
+        assert not names & {"new_domain_tool", "describe_case", "create_investigation"}
+        if requested == "prometheus_query":
+            assert detail["status"] == "completed_inconclusive", detail
+            assert audit.read_text(encoding="utf-8").splitlines() == ["prometheus_query", "submit_report"]
+            assert len(fixture.calls) == 1
+            assert len(detail["evidence"]) == 1
+            assert len(app.calls) == 2
+        else:
+            assert detail["status"] == "failed", detail
+            assert not audit.exists()
+            assert fixture.calls == []
+            assert detail["evidence"] == []
+            assert len(app.calls) == 1
+        assert not app.reply_overflow
+    finally:
+        fixture.close()

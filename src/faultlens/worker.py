@@ -63,6 +63,29 @@ def _tool_call_from_item(item: dict[str, Any], registry: ToolRegistry) -> ToolCa
     return ToolCall(call_id, name, arguments, mode=mode)
 
 
+async def _execute_investigation_tool(
+    call: ToolCall, registry: ToolRegistry, toolset: ToolSet, pool: Any,
+    investigation_id: UUID, settings: Settings, policy: SensitivePolicy,
+    *, model_round: int, observations_allowed: bool,
+) -> Any:
+    """Invoke the validated owning-domain executor for a live investigation call."""
+    observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
+    declaration = validate_tool_call(registry, toolset, call.name, call.arguments)
+    if call.name not in observation_names:
+        return call.arguments
+    try:
+        return await asyncio.to_thread(
+            declaration.executor, pool, investigation_id, call.call_id,
+            call.name, call.arguments, settings, policy,
+            model_round=model_round, observations_allowed=observations_allowed,
+        )
+    except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
+        code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else (
+            "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
+            else "invalid_observation_arguments"
+        )
+        return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+
 async def _admit_tool_call(
     pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
     registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
@@ -357,7 +380,9 @@ async def run() -> None:
                 investigations.record_turn_progress(
                     pool, UUID(turn_id), attempt_id, worker_run_id, "create_investigation",
                 )
-                handoff_result = investigations.handoff(
+                handoff_result = validate_tool_call(
+                    chat_registry, chat_toolset, calls[0]["function"]["name"], arguments,
+                ).executor(
                     pool, investigation_task, conversation_id, UUID(turn_id), attempt_id, worker_run_id,
                     calls[0]["id"], arguments["question"], arguments["scope"], safe_context,
                     input_count + tool_count > 0,
@@ -484,9 +509,9 @@ async def run() -> None:
             if READ_CONTEXT_TOOL not in toolset:
                 toolset.append(READ_CONTEXT_TOOL)
             # Configured advertisements can narrow, never expand, a flow's policy.
-            toolset_for_schemas(
+            toolset = list(toolset_for_schemas(
                 "investigation", toolset,
-            ).validate(tool_registry)
+            ).schemas(tool_registry))
 
             async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
                 """Admit under the cancellation gate; stop the local HTTP task promptly."""
@@ -637,24 +662,10 @@ async def run() -> None:
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
 
                 async def execute_pipeline_domain(call: ToolCall) -> Any:
-                    """Bind request context to the validated domain execution entry."""
-                    if call.name in observation_names:
-                        declaration = validate_tool_call(registry, active_set, call.name, call.arguments)
-                        try:
-                            return await asyncio.to_thread(
-                                declaration.executor, pool, identifier, call.call_id,
-                                call.name, call.arguments, settings, policy,
-                                model_round=model_round, observations_allowed=observations_allowed,
-                            )
-                        except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
-                            code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else (
-                                "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
-                                else "invalid_observation_arguments"
-                            )
-                            return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
-                    # Control actions settle only after supplement/report checks below.
-                    # Admission is shared; their native signatures are bound at settlement.
-                    return call.arguments
+                    return await _execute_investigation_tool(
+                        call, registry, active_set, pool, identifier, settings, policy,
+                        model_round=model_round, observations_allowed=observations_allowed,
+                    )
                 validation_errors: list[dict[str, Any]] = []
                 try:
                     active_set.validate(registry)
@@ -1003,7 +1014,7 @@ async def run() -> None:
                     pending_tool_call = None
                     model_round += 1
                     continue
-                report_id = investigations.complete(
+                report_id = validate_tool_call(registry, active_set, name, arguments).executor(
                     pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier),
                     worker_run_id=worker_run_id)
                 if report_id is None:
