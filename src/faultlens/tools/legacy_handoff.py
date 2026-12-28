@@ -2,11 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from uuid import UUID
 
 from faultlens import investigations
+from faultlens.model import ModelFailure
 from faultlens.tool_registry import CHAT_TOOLSET, ToolRegistry, validate_tool_call
+
+
+def validate_legacy_handoff_response(response: dict[str, Any]) -> None:
+    """Enforce the ordinary conversation tool contract on a provider-validated reply."""
+    choice = response["choices"][0]
+    if choice["finish_reason"] == "tool_calls":
+        calls = choice["message"]["tool_calls"]
+        if len(calls) != 1 or calls[0]["function"]["name"] != "create_investigation":
+            raise ModelFailure("unsupported_tool_call")
+        arguments = json.loads(calls[0]["function"]["arguments"])
+        if set(arguments) != {"question", "scope"} or any(
+            not isinstance(value, str) or not value.strip() for value in arguments.values()
+        ):
+            raise ModelFailure("invalid_investigation_tool_arguments")
 
 
 class LegacyInvestigationHandoff:

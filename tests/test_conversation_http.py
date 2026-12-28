@@ -1330,14 +1330,19 @@ def test_investigation_context_compacts_between_completed_batches_not_while_wait
     assert "Investigate this exact independent anchor." in json.dumps(app.calls[-1]["body"])
 
 
-@pytest.mark.parametrize("multiple", [False, True], ids=["single", "multiple"])
-def test_legacy_handoff_keeps_one_independent_investigation(app: Harness, multiple: bool) -> None:
-    """Ordinary ReAct delivery must not materialize a second investigation."""
+@pytest.mark.parametrize(("case", "error_code"), [
+    ("single", None),
+    ("multiple", "unsupported_tool_call"),
+    ("other-tool", "unsupported_tool_call"),
+    ("blank-scope", "invalid_investigation_tool_arguments"),
+], ids=["single", "multiple", "other-tool", "blank-scope"])
+def test_legacy_handoff_keeps_one_independent_investigation(app: Harness, case: str, error_code: str | None) -> None:
+    """Accept one legacy handoff and reject incompatible tool requests before queuing."""
     create = {"id": "legacy-handoff", "type": "function", "function": {
-        "name": "create_investigation",
-        "arguments": json.dumps({"question": "Why is the service slow?", "scope": "User report only"}),
+        "name": "another_tool" if case == "other-tool" else "create_investigation",
+        "arguments": json.dumps({"question": "Why is the service slow?", "scope": "  " if case == "blank-scope" else "User report only"}),
     }}
-    calls = [create, {**create, "id": "second-legacy-handoff"}] if multiple else [create]
+    calls = [create, {**create, "id": "second-legacy-handoff"}] if case == "multiple" else [create]
     app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
         "role": "assistant", "content": None, "tool_calls": calls,
     }}]}]
@@ -1345,7 +1350,7 @@ def test_legacy_handoff_keeps_one_independent_investigation(app: Harness, multip
     conversation = app.create()
     accepted = app.send(conversation, "Why is the service slow?")
     assert accepted.status_code == 202
-    if not multiple:
+    if error_code is None:
         # Guard the legacy executor's durable input, not the new prompt envelope.
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             conn.execute("""CREATE FUNCTION require_handoff_source() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1367,13 +1372,14 @@ App.run_worker_async = conversation_only
 worker.main()
 ''')
     assert app.processes[-1].wait(timeout=20) == 0
+    assert len(app.calls) == 1
+    assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
 
-    if multiple:
+    if error_code is not None:
         rejected = app.history(conversation, "failed")
-        assert rejected["turns"][0]["error_code"] == "unsupported_tool_call"
+        assert rejected["turns"][0]["error_code"] == error_code
         assert rejected["turns"][0]["investigation_id"] is None
         assert rejected["active_investigation"] is None
-        assert len(app.calls) == 1
         return
     history = app.history(conversation, "handed_off")
     identifier = history["turns"][0]["investigation_id"]
@@ -1385,7 +1391,6 @@ worker.main()
     investigation = app.client.get(f"/api/investigations/{identifier}")
     assert investigation.status_code == 200
     assert investigation.json()["status"] == "queued"
-    assert len(app.calls) == 1
 
 
 def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:

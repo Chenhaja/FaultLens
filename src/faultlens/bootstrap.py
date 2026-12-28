@@ -17,7 +17,7 @@ from faultlens.persistence.postgres.conversation_repository import PostgresConve
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.safety import SensitivePolicy
 from faultlens.tool_registry import CHAT_TOOLSET, ToolRegistry
-from faultlens.tools.legacy_handoff import LegacyInvestigationHandoff
+from faultlens.tools.legacy_handoff import LegacyInvestigationHandoff, validate_legacy_handoff_response
 
 
 def assemble_claimed_turn(
@@ -32,13 +32,19 @@ def assemble_claimed_turn(
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+
+    def prepare_response(response: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        safe_response, count = prepare_turn_response(policy, response)
+        validate_legacy_handoff_response(safe_response)
+        return safe_response, count
+
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
         context=store,
         preparer=ConversationContextPreparerAdapter(settings, policy, partial(CHAT_TOOLSET.schemas, registry)),
         model=lambda messages, tools: complete(settings, messages, tools=tools),
-        prepare_response=partial(prepare_turn_response, policy),
+        prepare_response=prepare_response,
         gate=PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned),
         settle_cancel=partial(settle_cancel, turn_id, attempt_id),
         delivery=store,
