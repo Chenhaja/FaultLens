@@ -51,6 +51,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             message = choice.get("message") if isinstance(choice, dict) else None
             if not isinstance(message, dict):
                 return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_model_response")
+            finish = choice.get("finish_reason") if isinstance(choice, dict) else None
             if finish == "tool_calls":
                 if request_tools == []:
                     return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
@@ -73,6 +74,22 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     runtime.messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
                 continue
             content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                if runtime.messages and any(item.get("role") == "tool" for item in runtime.messages):
+                    return AgentRunResult(AgentRunStatus.FAILED, error_code="empty_report")
+                handoff_response = await runtime.model_call(runtime.messages, [])
+                handoff_choices = handoff_response.get("choices") if isinstance(handoff_response, dict) else None
+                handoff_choice = handoff_choices[0] if isinstance(handoff_choices, list) and handoff_choices else None
+                handoff_finish = handoff_choice.get("finish_reason") if isinstance(handoff_choice, dict) else None
+                handoff_message = handoff_choice.get("message") if isinstance(handoff_choice, dict) else None
+                if handoff_finish == "tool_calls":
+                    return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
+                handoff_content = handoff_message.get("content") if isinstance(handoff_message, dict) else None
+                if isinstance(handoff_content, str) and handoff_content.strip():
+                    return AgentRunResult(AgentRunStatus.HANDOFF, assistant_content=handoff_content)
+                return AgentRunResult(AgentRunStatus.FAILED, error_code="empty_final_content")
+            status = AgentRunStatus.REPORT if any(item.get("role") == "tool" for item in runtime.messages) else AgentRunStatus.NONE
+            return AgentRunResult(status, assistant_content=content)
     except asyncio.CancelledError:
         raise
     except Exception:
