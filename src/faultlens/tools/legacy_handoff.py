@@ -53,4 +53,5 @@ class LegacyInvestigationHandoff:
         investigations.record_turn_progress(
             self.pool, self.turn_id, self.attempt_id, self.worker_run_id, "create_investigation", result,
         )
-        return result
+        # ReAct serializes the tool receipt into its messages and checkpoint.
+        return {**result, "investigation_id": str(result["investigation_id"])}

@@ -10,6 +10,7 @@ import time
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
@@ -27,12 +28,12 @@ from faultlens.loki import LokiFailure
 from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import (
-    missing_report_event, referenced_reports, render_production_request,
+    missing_report_event, render_production_request,
     request_context_message, runtime_item, split_investigation_context,
 )
 from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
 from faultlens.tool_registry import (
-    CHAT_TOOLSET, ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
+    ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
 )
 from faultlens.logging import configure_logging
@@ -247,55 +248,25 @@ async def run() -> None:
             conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
         logger.info("会话处理已停止", extra={"event": "turn_cancelled", "turn_id": turn_id})
 
-    async def call_until_stopped(turn_id: str, attempt_id: UUID, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
-        """轮询取消信号并等待异步调用退出，不等待远端停止证明。
-
-        Args:
-            turn_id: 当前处理尝试身份。
-            attempt_id: 本次领取围栏身份。
-            messages: 允许外发的正式上下文。
-
-        Returns:
-            完整模型产物；已取消时返回空，不生成替代内容。
-
-        Raises:
-            ModelFailure: 模型调用失败。
-            RuntimeError: 处理记录缺失。
-        """
-        calling: asyncio.Task[dict[str, Any]] | None = None
+    def log_turn_outcome(turn_id: str, attempt_id: UUID, started: float, context: dict[str, Any],
+                         *, error_code: str | None = None) -> None:
+        # Observe the still-owned durable status; Harness may return even when
+        # cancellation or the execution fence prevented normal delivery.
         try:
-            # 同一会话锁覆盖最后准入和任务创建；清理也必须覆盖事务提交失败。
             with pool.connection() as conn:
-                conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-                turn = owned(conn, turn_id, attempt_id)
-                if turn is None:
-                    raise RuntimeError("处理记录缺失")
-                if turn["status"] == "cancelling":
-                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
-                    logger.info("调用准入前已取消", extra={"event": "turn_cancelled", "turn_id": turn_id})
-                    return None
-                if turn["status"] != "running":
-                    raise RuntimeError("处理不再允许模型调用")
-                calling = asyncio.create_task(complete(settings, messages, tools=tools))
-            while True:
-                done, _ = await asyncio.wait({calling}, timeout=0.05)
-                with pool.connection() as conn:
-                    turn = owned(conn, turn_id, attempt_id)
-                if turn is None:
-                    raise RuntimeError("处理记录缺失")
-                if turn["status"] == "cancelling":
-                    calling.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await calling
-                    settle_cancel(turn_id, attempt_id)
-                    return None
-                if done:
-                    return await calling
-        finally:
-            if calling is not None and not calling.done():
-                calling.cancel()
-                with suppress(asyncio.CancelledError):
-                    await calling
+                current = owned(conn, turn_id, attempt_id)
+        except PostgresError:
+            logger.warning("无法读取会话处理终态", extra={"event": "turn_outcome_unavailable", **context})
+            return
+        if current is None:
+            return
+        extra = {**context, "duration_ms": round((time.monotonic() - started) * 1000)}
+        if current["status"] in {"succeeded", "handed_off"}:
+            logger.info("会话处理及 Turn 交付完成", extra={"event": "turn_completed", **extra})
+        elif current["status"] == "failed":
+            logger.warning("会话处理失败，无重试或替代回答", extra={"event": "turn_failed", "error_code": error_code, **extra})
+        elif current["status"] == "cancelled":
+            logger.info("会话处理已停止", extra={"event": "turn_cancelled", **extra})
 
     async def execute(turn_id: str, job_id: int) -> None:
         """Claim one ordinary Turn; Harness owns the ReAct lifecycle."""
@@ -319,6 +290,7 @@ async def run() -> None:
                     return
                 conversation_id = turn["conversation_id"]
 
+            logger.info("会话处理开始", extra={"event": "turn_started", **context})
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
             result = await run_turn(assemble_claimed_turn(
                 pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
@@ -333,17 +305,16 @@ async def run() -> None:
                 if current is None or current["status"] == "cancelling":
                     settle_cancel(turn_id, attempt_id)
                     return
-            logger.info(
-                "会话处理及 Turn 交付完成",
-                extra={"event": "turn_completed", "duration_ms": round((time.monotonic() - started) * 1000), **context},
-            )
+            log_turn_outcome(turn_id, attempt_id, started, context, error_code=result.error_code)
         except ModelFailure as exc:
             if exc.code == "context_cancelled":
                 settle_cancel(turn_id, attempt_id)
                 return
             fail(turn_id, attempt_id, exc.code)
+            log_turn_outcome(turn_id, attempt_id, started, context, error_code=exc.code)
         except SensitiveFailure:
             fail(turn_id, attempt_id, "sensitive_processing_failed")
+            log_turn_outcome(turn_id, attempt_id, started, context, error_code="sensitive_processing_failed")
         except Exception:
             logger.exception(
                 "会话处理发生非预期错误",
@@ -351,10 +322,6 @@ async def run() -> None:
             )
             fail(turn_id, attempt_id, "internal_error")
             raise
-
-    async def execute_legacy_removed(turn_id: str, job_id: int) -> None:
-        """Compatibility name retained only for old stack traces."""
-        return await execute(turn_id, job_id)
 
     async def execute_investigation_attempt(investigation_id: str, job_id: int) -> None:
         """领取独立调查并提交 Agent 实际生成的正式报告。"""
