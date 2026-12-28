@@ -560,6 +560,11 @@ def create_app() -> FastAPI:
             raise HTTPException(422, "输入无法按部署规则安全处理") from None
         return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256((body.content + "\\0" + ",".join(sorted(str(item) for item in body.reference_ids)) + ("\\0" + str(body.investigation_id) + "\\0" + str(body.question_id) if body.investigation_id is not None or body.question_id is not None else "")).encode("utf-8")).hexdigest(), count > 0, body.reference_ids, investigation_task, body.investigation_id, body.question_id)
 
+    @app.post("/api/conversations/{conversation_id}/turns/{turn_id}/cancel", status_code=202)
+    def cancel_turn(conversation_id: UUID, turn_id: UUID, request: Request) -> dict[str, object]:
+        """Accept cancellation of exactly one ReAct Turn."""
+        return conversations.cancel_turn(request.app.state.pool, conversation_id, turn_id)
+
     @app.post("/api/conversations/{conversation_id}/cancel", status_code=202)
     def cancel(conversation_id: UUID, request: Request) -> dict[str, object]:
         """接受会话处理取消，不以 HTTP 返回冒充本地已停止。
