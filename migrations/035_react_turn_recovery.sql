@@ -13,4 +13,15 @@ UPDATE investigations SET turn_id = id WHERE turn_id IS NULL;
 ALTER TABLE investigations ALTER COLUMN turn_id SET NOT NULL;
 ALTER TABLE investigations ADD CONSTRAINT investigations_turn_id_unique UNIQUE(turn_id);
 
+-- A delivered report/handoff keeps its assistant timeline message while the
+-- investigation ownership is represented by status='handed_off'. Migration
+-- 034's original equivalence rejected that valid combination because it also
+-- required every handed-off Turn to have no assistant response.
+ALTER TABLE turns DROP CONSTRAINT turns_handoff_check;
+ALTER TABLE turns ADD CONSTRAINT turns_handoff_check CHECK (
+    (status IN ('succeeded','handed_off')) = (assistant_message_id IS NOT NULL AND response IS NOT NULL)
+    AND (status <> 'handed_off' OR investigation_id IS NOT NULL)
+    AND (investigation_id IS NULL OR status IN ('succeeded','handed_off'))
+);
+
 UPDATE faultlens_schema_version SET version=35;

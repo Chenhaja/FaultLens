@@ -48,7 +48,10 @@ async def run_turn(turn: TurnInput) -> AgentRunResult:
     try:
         await turn.deliver(turn.run.messages, result)
     except Exception:
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_delivery_failed")
+        return AgentRunResult(
+            AgentRunStatus.FAILED, error_code="turn_delivery_failed",
+            model_turn=result.model_turn,
+        )
     return result
 
 
@@ -119,5 +122,8 @@ async def recover_turn(
     try:
         await turn.deliver(turn.run.messages, result)
     except Exception:
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_delivery_failed")
+        return AgentRunResult(
+            AgentRunStatus.FAILED, error_code="turn_delivery_failed",
+            model_turn=result.model_turn,
+        )
     return result
