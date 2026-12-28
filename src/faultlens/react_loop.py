@@ -55,6 +55,7 @@ class AgentRunResult:
     model_response: dict[str, Any] | None = None
     model_turn: int = 0
     failure_message: str | None = None
+    preserve_checkpoint: bool = False
 
     @property
     def delivery_metadata(self) -> dict[str, Any]:

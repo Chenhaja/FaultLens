@@ -256,11 +256,14 @@ def deliver_turn(
                 )
                 conn.execute(
                     "UPDATE turns SET status='failed',response=%s,assistant_message_id=NULL,"
-                    "error_code=%s,error_message=%s,turn_checkpoint=%s,model_turn=%s "
+                    "error_code=%s,error_message=%s,"
+                    "turn_checkpoint=CASE WHEN %s THEN turn_checkpoint ELSE %s END,"
+                    "model_turn=CASE WHEN %s THEN model_turn ELSE %s END "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
                     (Jsonb(result_payload), result.error_code, error_message,
-                     Jsonb(messages), result.model_turn, turn_id, conversation_id),
+                     result.preserve_checkpoint, Jsonb(messages), result.preserve_checkpoint, result.model_turn,
+                     turn_id, conversation_id),
                 )
 
             if is_investigation_result:
@@ -319,7 +322,7 @@ def deliver_turn(
                     "VALUES (%s,%s,%s,%s)",
                     (investigation_id, turn_id, conversation_id, result.status.value),
                 )
-            elif result.status is AgentRunStatus.FAILED and active is not None:
+            elif result.status is AgentRunStatus.FAILED and active is not None and not result.preserve_checkpoint:
                 # Do not set turns.investigation_id: migration 005 couples it
                 # to status='handed_off'. The independent relation is enough to
                 # show the failed Turn while keeping Investigation running.
