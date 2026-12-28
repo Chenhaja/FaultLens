@@ -17,6 +17,11 @@ from faultlens import investigations, tcp_tls, http_health, service_mappings, re
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.harness import TurnInput, run_turn
+from faultlens.conversation_harness import (
+    ConversationTurnHarness, ConversationTurnInput, PostgresConversationContext,
+    PostgresConversationDelivery, PostgresConversationHandoff, PostgresConversationPreparer,
+    PostgresTurnModel,
+)
 from faultlens.investigation_view import deliver_turn
 from faultlens.recovery import RecoveryCall, RecoveryDecision
 from faultlens.react_loop import AgentRunInput, AgentRunStatus
@@ -299,7 +304,7 @@ async def run() -> None:
                     await calling
 
     async def execute(turn_id: str, job_id: int) -> None:
-        """Claim and run an ordinary conversation Turn through Harness."""
+        """Claim one ordinary Turn; Harness owns the ReAct lifecycle."""
         started = time.monotonic()
         context = {"turn_id": turn_id, "worker_run_id": str(worker_run_id), "job_id": job_id}
         attempt_id = uuid4()
@@ -319,99 +324,42 @@ async def run() -> None:
                 if turn is None:
                     return
                 conversation_id = turn["conversation_id"]
-                messages = [
-                    {"id": str(row["id"]), "role": row["role"], "content": row["content"]}
-                    for row in conn.execute(
-                        "SELECT id,role,content FROM messages WHERE conversation_id=%s ORDER BY seq",
-                        (conversation_id,),
-                    ).fetchall()
-                ]
-                summary_row = conn.execute(
-                    "SELECT context_summary FROM conversations WHERE id=%s", (conversation_id,),
-                ).fetchone()
-                if summary_row is None:
-                    raise RuntimeError("处理所属会话缺失")
-                saved_summary = summary_row["context_summary"]
-                referenced = conn.execute(
-                    "SELECT m.id AS message_id,i.id AS investigation_id,i.status,r.id AS report_id,r.content AS report "
-                    "FROM turns t JOIN message_investigation_references x ON x.message_id=t.user_message_id "
-                    "JOIN messages m ON m.id=x.message_id JOIN investigations i ON i.id=x.investigation_id "
-                    "JOIN investigation_reports r ON r.investigation_id=i.id WHERE t.id=%s ORDER BY x.investigation_id",
-                    (turn_id,),
-                ).fetchall()
 
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
-            safe_messages, input_count = policy.process(messages)
-            reference_data: list[dict[str, Any]] = []
-            if referenced:
-                safe_reports, reference_count = policy.process([{
-                    "message_id": str(row["message_id"]), "investigation_id": str(row["investigation_id"]),
-                    "status": row["status"], "report_id": str(row["report_id"]), "report": row["report"],
-                } for row in referenced])
-                reference_data.append(referenced_reports(safe_reports))
-                input_count += reference_count
-
-            def chat_request(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                return render_production_request(prepared, data=reference_data)
-
-            chat_registry = _worker_tool_registry()
-            chat_tools = CHAT_TOOLSET.schemas(chat_registry)
-            safe_messages, conversation_summary = await prepare_context(
-                safe_messages, settings=settings,
-                generate=lambda prompt: call_until_stopped(turn_id, attempt_id, prompt),
-                saved_summary=saved_summary, tools=chat_tools, render_request=chat_request,
+            registry = _worker_tool_registry()
+            context_source = PostgresConversationContext(
+                pool, conversation_id, turn_id, policy,
             )
-            run_messages = protocol_messages(chat_request(safe_messages))
-            sensitive_processed = input_count > 0
-
-            async def model_call(current: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
-                nonlocal sensitive_processed
-                response = await call_until_stopped(turn_id, attempt_id, current, tools)
-                if response is None:
-                    raise ModelFailure("context_cancelled")
-                safe_response, output_count = policy.process(response)
-                sensitive_processed = sensitive_processed or output_count > 0
-                return validate_response(safe_response)
-
-            async def execute_tool(call: dict[str, Any]) -> Any:
-                name = call.get("name")
-                arguments = call.get("arguments")
-                if name != "create_investigation" or not isinstance(arguments, dict):
-                    raise ValueError("unsupported ordinary conversation tool")
-                validate_tool_call(chat_registry, CHAT_TOOLSET, name, arguments)
-                handoff_context = [item for item in run_messages if item.get("role") != "system"]
-                result = investigations.handoff(
-                    pool, investigation_task, conversation_id, UUID(turn_id), attempt_id,
-                    worker_run_id, str(call.get("id", "")), arguments["question"], arguments["scope"],
-                    handoff_context, sensitive_processed,
-                )
-                return result
-
-            async def persist(messages_to_save: list[dict[str, Any]], result: Any) -> None:
-                if conversation_summary is not None:
-                    with pool.connection() as conn:
-                        conn.execute(
-                            "UPDATE conversations SET context_summary=%s WHERE id=%s",
-                            (Jsonb(conversation_summary), conversation_id),
-                        )
-                await asyncio.to_thread(
-                    deliver_turn, pool,
-                    conversation_id if isinstance(conversation_id, UUID) else UUID(str(conversation_id)),
-                    UUID(str(turn_id)), messages_to_save, result,
-                )
-
-            result = await run_turn(TurnInput(
-                run=AgentRunInput(
-                    run_messages, model_call, tools=chat_tools, execute_tool=execute_tool,
-                    conversation_id=str(conversation_id), turn_id=turn_id,
-                    worker_run_id=str(worker_run_id),
-                ),
-                deliver=persist, turn_id=turn_id, worker_run_id=str(worker_run_id),
+            model = PostgresTurnModel(
+                pool, settings, turn_id, attempt_id, worker_run_id,
+                complete, owned, settle_cancel, policy,
+            )
+            preparer = PostgresConversationPreparer(settings, policy, registry)
+            delivery = PostgresConversationDelivery(
+                pool, UUID(str(conversation_id)), UUID(turn_id),
+            )
+            handoff = PostgresConversationHandoff(
+                pool, investigation_task, UUID(str(conversation_id)), UUID(turn_id),
+                attempt_id, worker_run_id, registry,
+            )
+            result = await ConversationTurnHarness().run(ConversationTurnInput(
+                conversation_id=str(conversation_id), turn_id=turn_id,
+                context=context_source, preparer=preparer, model=model,
+                delivery=delivery, handoff=handoff,
             ))
             if result.status is AgentRunStatus.FAILED and result.error_code == "turn_delivery_failed":
                 fail(turn_id, attempt_id, result.error_code)
                 return
-            logger.info("会话处理及 Turn 交付完成", extra={"event": "turn_completed", "duration_ms": round((time.monotonic()-started)*1000), **context})
+            if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":
+                with pool.connection() as conn:
+                    current = owned(conn, turn_id, attempt_id)
+                if current is None or current["status"] == "cancelling":
+                    settle_cancel(turn_id, attempt_id)
+                    return
+            logger.info(
+                "会话处理及 Turn 交付完成",
+                extra={"event": "turn_completed", "duration_ms": round((time.monotonic() - started) * 1000), **context},
+            )
         except ModelFailure as exc:
             if exc.code == "context_cancelled":
                 settle_cancel(turn_id, attempt_id)
@@ -420,148 +368,16 @@ async def run() -> None:
         except SensitiveFailure:
             fail(turn_id, attempt_id, "sensitive_processing_failed")
         except Exception:
-            logger.exception("会话处理发生非预期错误", extra={"event": "turn_failed", "error_code": "internal_error", **context})
+            logger.exception(
+                "会话处理发生非预期错误",
+                extra={"event": "turn_failed", "error_code": "internal_error", **context},
+            )
             fail(turn_id, attempt_id, "internal_error")
             raise
 
     async def execute_legacy_removed(turn_id: str, job_id: int) -> None:
         """Compatibility name retained only for old stack traces."""
         return await execute(turn_id, job_id)
-    '''
-
-
-        Args:
-            turn_id: 处理标识。
-            job_id: 原生领取的任务标识，拒绝旧 job 唤醒新处理。
-
-        Raises:
-            Exception: 非预期故障安全记录且保存失败后继续向原生队列传播。
-        """
-        started = time.monotonic()
-        context = {"turn_id": turn_id, "worker_run_id": str(worker_run_id), "job_id": job_id}
-        logger.info("会话处理开始", extra={"event": "turn_started", **context})
-        try:
-            attempt_id = uuid4()
-            with pool.connection() as conn:
-                conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-                turn = conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s AND job_id=%s AND status='queued' AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL AND reconciled_at IS NULL) RETURNING conversation_id", (attempt_id, worker_run_id, turn_id, job_id, worker_run_id)).fetchone()
-                if turn is None:
-                    logger.info("处理已经领取或结束，不重复调用模型", extra={"event": "turn_completed", "count": 0, **context})
-                    return
-                conversation_id = turn["conversation_id"]
-                messages = conn.execute("SELECT id,role,content FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
-                summary_row = conn.execute("SELECT context_summary FROM conversations WHERE id=%s", (conversation_id,)).fetchone()
-                if summary_row is None:
-                    raise RuntimeError("处理所属会话缺失")
-                saved_summary = summary_row["context_summary"]
-                referenced = conn.execute("SELECT m.id AS message_id,i.id AS investigation_id,i.status,r.id AS report_id,r.content AS report FROM turns t JOIN message_investigation_references x ON x.message_id=t.user_message_id JOIN messages m ON m.id=x.message_id JOIN investigations i ON i.id=x.investigation_id JOIN investigation_reports r ON r.investigation_id=i.id WHERE t.id=%s ORDER BY x.investigation_id", (turn_id,)).fetchall()
-            save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
-            safe_messages, input_count = policy.process(messages)
-            reference_data: list[dict[str, Any]] = []
-            if referenced:
-                safe_reports, reference_count = policy.process([{
-                    "message_id": str(row["message_id"]), "investigation_id": str(row["investigation_id"]),
-                    "status": row["status"], "report_id": str(row["report_id"]), "report": row["report"],
-                } for row in referenced])
-                reference_data.append(referenced_reports(safe_reports))
-                input_count += reference_count
-
-            def chat_request(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                return render_production_request(prepared, data=reference_data)
-
-            async def summarize_context(prompt: list[dict[str, Any]]) -> dict[str, Any]:
-                try:
-                    response = await call_until_stopped(turn_id, attempt_id, prompt)
-                    if response is None:
-                        raise ModelFailure("context_cancelled")
-                    response, _ = policy.process(response)
-                    return validate_response(response)
-                except SensitiveFailure as exc:
-                    raise ModelFailure("sensitive_processing_failed") from exc
-
-            chat_registry = _worker_tool_registry()
-            chat_toolset = CHAT_TOOLSET
-            chat_tools = chat_toolset.schemas(chat_registry)
-            safe_messages, conversation_summary = await prepare_context(
-                safe_messages,
-                settings=settings,
-                generate=summarize_context,
-                saved_summary=saved_summary,
-                tools=chat_tools,
-                render_request=chat_request,
-            )
-            response = await call_until_stopped(
-                turn_id, attempt_id, protocol_messages(chat_request(safe_messages)), chat_tools,
-            )
-            if response is None:
-                return
-            if response["choices"][0]["finish_reason"] == "tool_calls":
-                calls = response["choices"][0]["message"]["tool_calls"]
-                try:
-                    if len(calls) != 1:
-                        raise ValueError("chat expects one tool call")
-                    arguments = json.loads(calls[0]["function"]["arguments"])
-                    validate_tool_call(chat_registry, chat_toolset, calls[0]["function"]["name"], arguments)
-                except (ValueError, TypeError, KeyError) as exc:
-                    raise ModelFailure("unsupported_tool_call") from exc
-                if set(arguments) != {"question", "scope"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "scope")):
-                    raise ModelFailure("invalid_investigation_tool_arguments")
-                agent_message = response["choices"][0]["message"]
-                agent_message.setdefault("content", None)
-                safe_context, tool_count = policy.process(safe_messages + [agent_message])
-                safe_context = [{"runtime_data": item} for item in reference_data] + safe_context
-                if conversation_summary is not None:
-                    with pool.connection() as conn:
-                        conn.execute("UPDATE conversations SET context_summary=%s WHERE id=%s", (Jsonb(conversation_summary), conversation_id))
-                investigations.record_turn_progress(
-                    pool, UUID(turn_id), attempt_id, worker_run_id, "create_investigation",
-                )
-                handoff_result = validate_tool_call(
-                    chat_registry, chat_toolset, calls[0]["function"]["name"], arguments,
-                ).executor(
-                    pool, investigation_task, conversation_id, UUID(turn_id), attempt_id, worker_run_id,
-                    calls[0]["id"], arguments["question"], arguments["scope"], safe_context,
-                    input_count + tool_count > 0,
-                )
-                investigations.record_turn_progress(
-                    pool, UUID(turn_id), attempt_id, worker_run_id, "create_investigation", handoff_result,
-                )
-                logger.info("调查已可靠创建并交接", extra={"event": "investigation_handed_off", "conversation_id": str(conversation_id), **context})
-                return
-            response, output_count = policy.process(response)
-            response = validate_response(response)
-            content = response["choices"][0]["message"]["content"]
-            # 任意正则无法证明未结束前缀安全，只发布完整验证并脱敏后的正文。
-            save_fragment(pool, turn_id, attempt_id, 2, content, "validated")
-            with pool.connection() as conn:
-                conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
-                active = owned(conn, turn_id, attempt_id)
-                if active is not None and active["status"] == "cancelling":
-                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
-                    logger.info("取消后返回的产物不发布为回答", extra={"event": "turn_cancelled", **context})
-                    return
-                if active is None or active["status"] != "running":
-                    raise RuntimeError("处理不再处于执行状态")
-                row = conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s RETURNING next_seq-1 AS seq", (conversation_id,)).fetchone()
-                if row is None:
-                    raise RuntimeError("处理所属会话缺失")
-                message_id = uuid4()
-                conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'assistant',%s,%s)", (message_id, conversation_id, content, row["seq"]))
-                if conversation_summary is not None:
-                    conn.execute("UPDATE conversations SET context_summary=%s WHERE id=%s", (Jsonb(conversation_summary), conversation_id))
-                conn.execute("UPDATE turns SET response=%s,assistant_message_id=%s,status='succeeded',sensitive_processed=sensitive_processed OR %s WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'", (Jsonb(response), message_id, input_count + output_count > 0, turn_id, attempt_id, worker_run_id))
-        except (ModelFailure, SensitiveFailure) as exc:
-            code = exc.code if isinstance(exc, ModelFailure) else "sensitive_processing_failed"
-            fail(turn_id, attempt_id, code)
-            logger.warning("会话处理失败，无重试或替代回答", exc_info=True, extra={"event": "turn_failed", "error_code": code, "duration_ms": round((time.monotonic()-started)*1000), **context})
-            return
-        except Exception:
-            logger.exception("会话处理发生非预期错误", extra={"event": "turn_failed", "error_code": "internal_error", **context})
-            fail(turn_id, attempt_id, "internal_error")
-            raise
-        logger.info("会话处理及完整产物保存完成", extra={"event": "turn_completed", "duration_ms": round((time.monotonic()-started)*1000), "count": 1, "output_bytes": len(content.encode()), **context})
-
-    '''
 
     async def execute_investigation_attempt(investigation_id: str, job_id: int) -> None:
         """领取独立调查并提交 Agent 实际生成的正式报告。"""

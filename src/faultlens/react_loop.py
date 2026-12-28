@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
+from faultlens.model import ModelFailure
 from faultlens.tool_pipeline import (
     AgentToolContext,
     CallState,
@@ -194,6 +195,10 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             return run_result(status, report=content, model_response=response)
     except asyncio.CancelledError:
         raise
+    except ModelFailure as exc:
+        if exc.code == "context_cancelled":
+            raise
+        return run_result(AgentRunStatus.FAILED, error_code=exc.code)
     except Exception:
         return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
     return run_result(AgentRunStatus.FAILED, error_code="max_model_turns_exhausted")
