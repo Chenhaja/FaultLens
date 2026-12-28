@@ -30,9 +30,18 @@ status: accepted
 - 回答内的逻辑工具调用保持稳定身份，可关联多条实际执行记录；恢复复用已有结果不制造新调用，新观测即使参数相同也使用新身份。未完整保存的流式文字仅临时展示，不作为正式历史、补充已纳入或完成依据；完整响应可靠保存后才登记正式消息，所属工具状态可继续更新。中断后不拼接两次未保存的生成片段。
 - 主动提问与等待遵循下面的持久化规则；状态与结束边界见本文生命周期合同。
 
-本轮[普通会话执行与模型接入的补充决议](https://github.com/Chenhaja/FaultLens/issues/17#issuecomment-7429980702)明确了原消息主动重试与网络重传的区别。普通会话中断、取消及调查创建竞争见 [ADR 0005](0005-application-frameworks-and-module-seams.md)，不将这些处理尝试混同调查执行尝试，也不由本票新增一套调查状态。上述新增路径尚未经过产品验收。
+## Issue #64 当前重构补充（2026-12-28）
 
-## 历史读取与实时接续
+本节覆盖当前重构对会话、ReAct Turn、Investigation 和报告交付的边界收窄；旧有 `waiting_user`、调查级队列状态及 `submit_report` 生产路径不作为新实现合同，历史数据和兼容读取可保留。
+
+- 会话是所有 Agent 交互的共同归属。ReAct Turn 由 Harness 创建；一个 Turn 可以包含多个 `model_turn`，最多 30 个正常 `model_turn`。Investigation 是一对多的用户展示聚合，通过 `investigation_turns` 关联 Turn；工具调用、WAL、证据和报告先归属于 `conversation_id + turn_id`。
+- Harness 在 Turn 内维护 `messages`；恢复时读取 checkpoint，Turn 执行前可由 Context Manager 生成压缩快照，Turn 结束后把 `AgentRunResult` 纳入 messages 并交由持久化组件保存。Context Manager 只组织模型可见上下文，不组织用户 Investigation 展示。
+- `AgentRunResult` 为 `none/report/handoff/failed`。首个 `model_turn` 无工具且返回正文通常为 `none`；本 Turn 曾执行调查工具后返回正文为 `report`；报告输出不可交付时最多额外发起一次 `tools=[]` 的 handoff 补偿，该补偿不计入 30 轮；补偿失败返回 `failed`，固定失败说明可以纳入已有 Investigation 的 Turn 展示，但不伪装为 handoff。
+- `report/handoff` 的 assistant 消息是会话时间线中的正式消息。`report` 物化或更新 Investigation 并完成它；`handoff` 关联当前 Turn 并保持 Investigation running；`none` 不创建或关联 Investigation；Turn failed 不自动把 Investigation 改为 failed。生产调查保留 `ask_user` Agent Tool：它返回问题回执并结束当前 ReAct Turn、保存问题 assistant 消息，但不进入 `waiting_user` Investigation 状态；后续普通用户消息创建新的 ReAct Turn。生产调查不再使用 `submit_report`；报告由 `AgentRunResult.report` 的 assistant 正文交付，RCAEval 可保留独立的 `submit_report` 合同。Investigation 状态收窄为 `running/completed/failed/cancelled`，其中 failed 暂无自动进入路径。
+- UI 分别提供取消当前 Turn和取消 Investigation。单独取消 Turn 不影响 Investigation；取消 Investigation 可同时取消当前 Turn，但状态不互相推导。取消后的 Investigation 保留展示和 `active_investigation_id`，不接受新 Turn；迟到结果只能保留历史，不改变其终态。事务提交前的相关业务写入按持久化组件的交付事务整体回滚，提交后事件发布失败不回滚。
+- 现有普通 HTTP、持久变化游标和 SSE 接续合同保留。实时事件不使用 PostgreSQL LISTEN/NOTIFY；Worker 的事件经 Harness/持久化路径形成正式变化，API 继续按现有持久游标读取并通过 SSE 发送。
+
+本节是设计补充，不代表完整产品验收通过；Issue #64 的测试决议为验收真源。
 
 - 首期使用普通 HTTP 提交操作及读取历史，SSE 单向推送回答片段、工具进度、回执和状态，不同时建设 WebSocket。关闭连接不取消调查，重连不启动执行恢复或重提输入。
 - 历史读取返回一致的当前视图及变更游标；SSE 从该游标之后补齐持久变化，再持续推送，不能在加载与订阅之间遗漏更新。游标覆盖新增消息以及已有消息的工具状态、回执和调查状态变化，不另建状态真源。

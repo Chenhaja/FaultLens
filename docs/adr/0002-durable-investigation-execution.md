@@ -33,4 +33,16 @@ status: accepted
 
 具体应用框架、共享业务 Module、普通会话 job、数据访问及跨进程 SSE 传输见 [ADR 0005](0005-application-frameworks-and-module-seams.md)。其为本执行架构的补充，不改变本 ADR 的调查执行尝试与工具独立 task 合同。
 
+## Issue #64 当前重构补充（2026-12-28）
+
+本节记录当前重构对本 ADR 执行边界的收窄；与本节冲突的旧有“调查专用队列、LangGraph 运行时真源、工具结果必须阻塞交付”表述不再作为新路径合同。历史实验和已有数据兼容仍保留。
+
+- ReAct Turn 由 Harness 创建并交给 ReAct Loop；Investigation 不是 ReAct 执行前必须存在的队列任务。Harness 持有当前 Turn 的内存 `messages`，checkpoint 仅在恢复时读取；Turn 结束后才把 `AgentRunResult` 纳入 `messages` 并委托持久化组件保存。
+- Tool Pipeline 负责逐工具 WAL，发送一次批次 `Start`、逐调用 `Running` 和 `End` 事件。事件由 Harness 通过同步回调交给持久化组件；回调必须返回，但写入异常只记日志，不阻止工具或当前 Turn。End 写入失败不补写、不重跑，当前 Turn 可继续使用内存结果。WAL 定位为 `conversation_id + turn_id + model_turn + call_id`；`worker_run_id` 只作执行权围栏。
+- Tool WAL 是工具恢复依据，不是工具执行成功门禁，也不声称覆盖所有执行窗口。checkpoint 保存会话/Turn 交付材料；恢复时读取 checkpoint，再结合 WAL 与工具领域记录判断。探测无法确认时不重复发出，返回未知结果说明；只读查询按集成规则有限重查。
+- Harness 在 ReAct Loop 返回后调用一个面向结果的持久化交付接口。接口按 `none/report/handoff/failed` 处理 Turn、Investigation、`investigation_turns` 和 `active_investigation_id`。在一个交付事务中有业务必要性的写入必须整体成功或回滚；事务提交后事件发布失败不回滚已提交数据。持久化组件不管理 Harness 内存状态、执行控制流或能力装配。
+- 取消采用条件更新和执行权围栏：单独取消 Turn 不改变 Investigation；显式取消 Investigation 可同时取消当前 Turn，但两类状态分别记录。取消后的 Investigation 不接受新 Turn，迟到结果可以保留在 Turn 历史但不能恢复或完成该 Investigation。
+
+本节不宣称上述重构已运行验收；验收以 Issue #64 的测试决议为准。
+
 本次协议决议见[方案 A 如何交接执行权并保持检查点与业务一致](https://github.com/Chenhaja/FaultLens/issues/7)；原型证据及选择见[验证 ToolNode 与独立任务的部分工具结果恢复粒度](https://github.com/Chenhaja/FaultLens/issues/13#issuecomment-7372446504)。
