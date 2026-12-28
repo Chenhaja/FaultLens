@@ -16,15 +16,9 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from faultlens import investigations, tcp_tls, http_health, service_mappings, refresh as topology_refresh, topology
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
-from faultlens.harness import TurnInput, run_turn
-from faultlens.conversation_harness import (
-    ConversationTurnHarness, ConversationTurnInput, PostgresConversationContext,
-    PostgresConversationDelivery, PostgresConversationHandoff, PostgresConversationPreparer,
-    PostgresTurnModel,
-)
-from faultlens.investigation_view import deliver_turn
-from faultlens.recovery import RecoveryCall, RecoveryDecision
-from faultlens.react_loop import AgentRunInput, AgentRunStatus
+from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.harness import run_turn
+from faultlens.react_loop import AgentRunStatus
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
@@ -326,26 +320,11 @@ async def run() -> None:
                 conversation_id = turn["conversation_id"]
 
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
-            registry = _worker_tool_registry()
-            context_source = PostgresConversationContext(
-                pool, conversation_id, turn_id, policy,
-            )
-            model = PostgresTurnModel(
-                pool, settings, turn_id, attempt_id, worker_run_id,
-                complete, owned, settle_cancel, policy,
-            )
-            preparer = PostgresConversationPreparer(settings, policy, registry)
-            delivery = PostgresConversationDelivery(
-                pool, UUID(str(conversation_id)), UUID(turn_id),
-            )
-            handoff = PostgresConversationHandoff(
-                pool, investigation_task, UUID(str(conversation_id)), UUID(turn_id),
-                attempt_id, worker_run_id, registry,
-            )
-            result = await ConversationTurnHarness().run(ConversationTurnInput(
-                conversation_id=str(conversation_id), turn_id=turn_id,
-                context=context_source, preparer=preparer, model=model,
-                delivery=delivery, handoff=handoff,
+            result = await run_turn(assemble_claimed_turn(
+                pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
+                conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
+                worker_run_id=worker_run_id, investigation_task=investigation_task,
+                complete=complete, owned=owned, settle_cancel=settle_cancel,
             ))
             if result.status is AgentRunStatus.FAILED and result.error_code == "turn_delivery_failed":
                 fail(turn_id, attempt_id, result.error_code)

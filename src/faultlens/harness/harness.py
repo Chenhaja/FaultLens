@@ -4,10 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import copy
 import json
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Coroutine, Mapping, Sequence
 
+from faultlens.context.request import ConversationContextPreparer
+from faultlens.model import ModelFailure
+from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
 from faultlens.recovery import RecoveryCall, RecoveryDecision, reconcile_checkpoint, reconcile_call
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
+
+from .cancellation import ModelExecutionGate, call_until_stopped
 
 
 DeliverResult = Callable[[list[dict[str, Any]], AgentRunResult], Awaitable[None]]
@@ -35,13 +40,69 @@ class TurnInput:
     worker_run_id: str | None = None
 
 
-async def run_turn(turn: TurnInput) -> AgentRunResult:
+ModelRequest = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Coroutine[Any, Any, dict[str, Any]]]
+ResponsePreparation = Callable[[dict[str, Any]], tuple[dict[str, Any], int]]
+LegacyHandoff = Callable[[dict[str, Any], list[dict[str, Any]], bool], Awaitable[Any]]
+
+
+@dataclass(slots=True)
+class ClaimedTurnInput:
+    """Capabilities for assembling an already claimed production Turn."""
+
+    conversation_id: str
+    turn_id: str
+    context: ConversationContextSource
+    preparer: ConversationContextPreparer
+    model: ModelRequest
+    prepare_response: ResponsePreparation
+    gate: ModelExecutionGate
+    settle_cancel: Callable[[], None]
+    delivery: ConversationDelivery
+    handoff: LegacyHandoff
+
+
+async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
+    async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
+
+    history = await turn.context.load()
+    prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
+    messages = prepared.messages
+    sensitive_processed = prepared.sensitive_processed
+
+    async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
+        nonlocal sensitive_processed
+        response = await complete(messages, tools)
+        if response is None:
+            raise ModelFailure("context_cancelled")
+        response, output_count = turn.prepare_response(response)
+        sensitive_processed = sensitive_processed or output_count > 0
+        return response
+
+    async def execute_tool(call: dict[str, Any]) -> Any:
+        return await turn.handoff(call, messages, sensitive_processed)
+
+    async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
+        await turn.delivery.deliver(messages, result, summary=prepared.summary)
+
+    return TurnInput(
+        run=AgentRunInput(
+            messages, model_call, tools=prepared.tools, execute_tool=execute_tool,
+            conversation_id=turn.conversation_id, turn_id=turn.turn_id,
+        ),
+        deliver=deliver, turn_id=turn.turn_id,
+    )
+
+
+async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
     """Run one Turn, append its formal assistant result, and deliver it.
 
     A failed result describes this Turn's undelivered outcome only. Persistence
     owns any Investigation transition and may reject delivery without implying
     a domain-level Investigation failure.
     """
+    if isinstance(turn, ClaimedTurnInput):
+        turn = await _assemble_turn(turn)
     result = await react_loop(turn.run)
     if result.assistant_content:
         turn.run.messages.append({"role": "assistant", "content": result.assistant_content})

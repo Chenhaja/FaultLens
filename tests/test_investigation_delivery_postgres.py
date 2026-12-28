@@ -11,7 +11,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from procrastinate.schema import SchemaManager
 
-from faultlens.investigation_view import deliver_turn
+from faultlens.persistence.postgres.conversation_repository import deliver_turn
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
 ROOT = Path(__file__).resolve().parents[1]

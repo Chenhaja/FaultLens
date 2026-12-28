@@ -1,0 +1,33 @@
+"""Compatibility executor for the existing create_investigation tool."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from uuid import UUID
+
+from faultlens import investigations
+from faultlens.tool_registry import CHAT_TOOLSET, ToolRegistry, validate_tool_call
+
+
+class LegacyInvestigationHandoff:
+    """Adapt the ordinary create-investigation capability only."""
+
+    def __init__(self, pool: Any, task: Any, conversation_id: UUID, turn_id: UUID, attempt_id: UUID, worker_run_id: UUID, registry: ToolRegistry) -> None:
+        self.pool, self.task, self.conversation_id = pool, task, conversation_id
+        self.turn_id, self.attempt_id, self.worker_run_id, self.registry = turn_id, attempt_id, worker_run_id, registry
+
+    async def __call__(self, call: dict[str, Any], messages: list[dict[str, Any]], sensitive_processed: bool) -> Any:
+        name, arguments = call.get("name"), call.get("arguments")
+        if name != "create_investigation" or not isinstance(arguments, dict):
+            raise ValueError("unsupported ordinary conversation tool")
+        validate_tool_call(self.registry, CHAT_TOOLSET, name, arguments)
+        return await asyncio.to_thread(
+            self._create, str(call.get("id", "")), arguments, [item for item in messages if item.get("role") != "system"], sensitive_processed,
+        )
+
+    def _create(self, call_id: str, arguments: dict[str, Any], messages: list[dict[str, Any]], sensitive_processed: bool) -> Any:
+        return investigations.handoff(
+            self.pool, self.task, self.conversation_id, self.turn_id, self.attempt_id,
+            self.worker_run_id, call_id, arguments["question"], arguments["scope"],
+            messages, sensitive_processed,
+        )
