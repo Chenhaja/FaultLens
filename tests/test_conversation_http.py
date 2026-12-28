@@ -876,6 +876,7 @@ def test_total_model_deadline_visible_failure(app: Harness) -> None:
     data = app.history(conversation, "failed")
     assert time.monotonic() - started < 4
     assert data["turns"][0]["error_code"] == "model_timeout"
+    assert data["turns"][0]["error_message"] == "处理失败，未保存助手回答（model_timeout）"
     assert len(data["messages"]) == 1
     assert len(app.calls) == 1
     deadline = time.monotonic() + 2
