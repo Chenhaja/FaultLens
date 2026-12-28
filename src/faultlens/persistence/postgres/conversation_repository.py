@@ -60,6 +60,17 @@ class PostgresConversationRepository:
         )
 
 
+def running_investigation_context(pool: ConnectionPool[Any], conversation_id: UUID) -> UUID | None:
+    """Read the active running candidate; delivery must recheck under lock."""
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT i.id FROM conversations c JOIN investigations i "
+            "ON i.id=c.active_investigation_id AND i.conversation_id=c.id "
+            "WHERE c.id=%s AND i.status='running'", (conversation_id,),
+        ).fetchone()
+    return row["id"] if row is not None else None
+
+
 def deliver_turn(
     pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID,
     messages: list[dict[str, Any]], result: AgentRunResult, *,
@@ -68,11 +79,9 @@ def deliver_turn(
 ) -> UUID | None:
     """Atomically persist one Turn and any Investigation materialization.
 
-    ``turns.status='handed_off'`` is the schema-level representation for both
-    report and handoff results because migration 005 requires every Turn with
-    an ``investigation_id`` to have that status.  A failed Turn may still be
-    included in ``investigation_turns`` without changing the Investigation or
-    violating that ownership check.
+    The origin keeps the legacy handoff representation. Continuations use
+    ``investigation_turns`` because the legacy pointer requires the immutable
+    source user message, not the continuation's own user message.
     """
     investigation_id: UUID | None = None
     content = result.assistant_content if result.assistant_content.strip() else ""
@@ -209,12 +218,11 @@ def deliver_turn(
             active_id = conversation["active_investigation_id"]
             active = (
                 conn.execute(
-                    "SELECT id,status FROM investigations WHERE id=%s FOR UPDATE",
-                    (active_id,),
+                    "SELECT id,status,source_turn_id FROM investigations "
+                    "WHERE id=%s AND conversation_id=%s AND status='running' FOR UPDATE",
+                    (active_id, conversation_id),
                 ).fetchone() if active_id else None
             )
-            if active is not None and active["status"] != "running":
-                active = None
 
             if is_investigation_result:
                 if active is not None:
@@ -249,18 +257,22 @@ def deliver_turn(
                         (investigation_id, conversation_id),
                     )
 
-                # The ownership FK in migration 005 requires this status and
-                # also keeps both formal timeline messages in the investigation.
+                # Only the source Turn can use the legacy ownership pointer.
+                # Continuations keep their own messages and link at delivery.
+                is_origin = active is None or active["source_turn_id"] == turn_id
+                if is_origin:
+                    conn.execute(
+                        "UPDATE messages SET investigation_id=%s "
+                        "WHERE conversation_id=%s AND id IN (%s,%s)",
+                        (investigation_id, conversation_id, turn["user_message_id"], assistant_id),
+                    )
                 conn.execute(
-                    "UPDATE messages SET investigation_id=%s WHERE id=%s OR id=%s",
-                    (investigation_id, turn["user_message_id"], assistant_id),
-                )
-                conn.execute(
-                    "UPDATE turns SET investigation_id=%s,status='handed_off',"
+                    "UPDATE turns SET investigation_id=%s,status=%s,"
                     "response=%s,assistant_message_id=%s,error_code=NULL,error_message=NULL,"
                     "turn_checkpoint=%s,model_turn=%s WHERE id=%s AND conversation_id=%s",
-                    (investigation_id, Jsonb(result_payload), assistant_id, Jsonb(messages),
-                     result.model_turn, turn_id, conversation_id),
+                    (investigation_id if is_origin else None,
+                     "handed_off" if is_origin else "succeeded", Jsonb(result_payload),
+                     assistant_id, Jsonb(messages), result.model_turn, turn_id, conversation_id),
                 )
                 conn.execute(
                     "INSERT INTO investigation_turns("

@@ -3,15 +3,22 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 from procrastinate.schema import SchemaManager
 
-from faultlens.persistence.postgres.conversation_repository import deliver_turn
+from faultlens import migrate
+from faultlens.db import create_pool
+from faultlens.investigation_view import investigation_view
+from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports, detail
+from faultlens.persistence.postgres.conversation_repository import deliver_turn, running_investigation_context
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,45 +33,43 @@ def _schema_dsn(schema: str) -> str:
 
 
 @pytest.fixture
-def delivery_db():
+def isolated_delivery_settings(monkeypatch):
     schema = "delivery_" + uuid4().hex
     try:
-        with psycopg.connect(DSN, autocommit=True) as conn:
-            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-            with psycopg.connect(_schema_dsn(schema)) as isolated:
-                isolated.execute(SchemaManager.get_schema())
-                isolated.execute("CREATE TABLE faultlens_schema_version (version integer PRIMARY KEY)")
-                isolated.execute("INSERT INTO faultlens_schema_version VALUES (0)")
-                for number in range(1, 37):
-                    migration = ROOT / "migrations" / f"{number:03d}_*.sql"
-                    files = list(migration.parent.glob(migration.name))
-                    assert len(files) == 1
-                    isolated.execute(files[0].read_text(encoding="utf-8"))
-                isolated.execute("UPDATE faultlens_schema_version SET version=36")
-        from psycopg_pool import ConnectionPool
-        pool = ConnectionPool(_schema_dsn(schema), min_size=1, max_size=1, open=True, kwargs={"row_factory": dict_row})
-        pool.wait(timeout=10)
-    except (OSError, psycopg.Error) as exc:
+        admin = psycopg.connect(DSN, autocommit=True)
+    except psycopg.OperationalError as exc:
+        if os.environ.get("FAULTLENS_INVESTIGATION_VIEW_DSN"):
+            raise
         pytest.skip(f"PostgreSQL acceptance endpoint unavailable: {type(exc).__name__}")
-    try:
+    with admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        settings = SimpleNamespace(dsn=_schema_dsn(schema))
+        monkeypatch.setattr(migrate.Settings, "load", lambda: settings)
+        try:
+            yield settings
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.fixture
+def delivery_db(isolated_delivery_settings):
+    migrate.main()
+    with create_pool(isolated_delivery_settings) as pool:
         yield pool
-    finally:
-        pool.close()
-        with psycopg.connect(DSN, autocommit=True) as conn:
-            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-def _seed_turn(pool) -> tuple[UUID, UUID, UUID]:
-    conversation_id, message_id, turn_id = uuid4(), uuid4(), uuid4()
+def _seed_turn(pool, conversation_id: UUID | None = None, *, content: str = "why is the service down?") -> tuple[UUID, UUID, UUID]:
+    message_id, turn_id = uuid4(), uuid4()
     with pool.connection() as conn:
-        conn.execute("INSERT INTO conversations(id) VALUES (%s)", (conversation_id,))
+        if conversation_id is None:
+            conversation_id = uuid4()
+            conn.execute("INSERT INTO conversations(id) VALUES (%s)", (conversation_id,))
         conn.execute(
-            "INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user','why is the service down?',1)",
-            (message_id, conversation_id),
+            "INSERT INTO messages(id,conversation_id,role,content,seq) "
+            "SELECT %s,id,'user',%s,next_seq FROM conversations WHERE id=%s",
+            (message_id, content, conversation_id),
         )
-        conn.execute(
-            "UPDATE conversations SET next_seq=2 WHERE id=%s", (conversation_id,),
-        )
+        conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
         job_id = conn.execute(
             "INSERT INTO procrastinate_jobs(queue_name,task_name,args) VALUES ('test','test','{}') RETURNING id"
         ).fetchone()["id"]
@@ -126,6 +131,24 @@ def test_report_materializes_completed_investigation_and_turn_relation(delivery_
     assert _row(delivery_db, "SELECT investigation_id FROM messages WHERE id=%s", (message_id,))["investigation_id"] == investigation_id
 
 
+def test_report_is_readable_from_the_investigation_view(delivery_db) -> None:
+    conversation_id, _, turn_id = _seed_turn(delivery_db)
+    body = "## API outage\nThe upstream response timed out."
+
+    investigation_id = deliver_turn(
+        delivery_db, conversation_id, turn_id, [],
+        AgentRunResult(AgentRunStatus.REPORT, report=body, model_turn=2),
+    )
+
+    view = investigation_view(delivery_db, investigation_id)
+    assert view["status"] == "completed"
+    assert view["display_name"] == "API outage"
+    assert view["report"] == body
+    assert [(turn["id"], turn["result_type"], turn["assistant_content"]) for turn in view["turns"]] == [
+        (turn_id, "report", body),
+    ]
+
+
 def test_handoff_materializes_running_investigation_and_question_receipt(delivery_db) -> None:
     conversation_id, _, turn_id = _seed_turn(delivery_db)
     receipt = {"status": "question", "question_id": "q1", "question": "which region?"}
@@ -142,6 +165,103 @@ def test_handoff_materializes_running_investigation_and_question_receipt(deliver
     assert turn["investigation_id"] == investigation_id
     assert turn["response"]["question_receipt"] == receipt
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == investigation_id
+
+
+def test_first_handoff_title_falls_back_to_source_message(delivery_db) -> None:
+    conversation_id, _, turn_id = _seed_turn(delivery_db, content="Source user question")
+    investigation_id = deliver_turn(
+        delivery_db, conversation_id, turn_id, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="\n## \n", model_turn=1),
+    )
+    view = investigation_view(delivery_db, investigation_id)
+    assert view["status"] == "running"
+    assert view["display_name"] == "Source user question"
+    assert view["report"] is None
+
+
+def test_follow_up_handoff_and_report_share_the_original_investigation(delivery_db) -> None:
+    conversation_id, original_message, original_turn = _seed_turn(delivery_db)
+    investigation_id = deliver_turn(
+        delivery_db, conversation_id, original_turn, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Which region?", model_turn=1),
+    )
+    _, follow_up_message, follow_up_turn = _seed_turn(delivery_db, conversation_id, content="EU")
+    assert deliver_turn(
+        delivery_db, conversation_id, follow_up_turn, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Which cluster?", model_turn=1),
+    ) == investigation_id
+    assert investigation_view(delivery_db, investigation_id)["status"] == "running"
+
+    _, final_message, final_turn = _seed_turn(delivery_db, conversation_id, content="Cluster A")
+    assert len({original_message, follow_up_message, final_message}) == 3
+    assert deliver_turn(
+        delivery_db, conversation_id, final_turn, [],
+        AgentRunResult(AgentRunStatus.REPORT, report="EU cluster A outage", model_turn=2),
+    ) == investigation_id
+
+    view = investigation_view(delivery_db, investigation_id)
+    assert view["status"] == "completed"
+    assert view["display_name"] == "Which region?"
+    assert view["report"] == "EU cluster A outage"
+    assert [(turn["id"], turn["result_type"], turn["assistant_content"]) for turn in view["turns"]] == [
+        (original_turn, "handoff", "Which region?"),
+        (follow_up_turn, "handoff", "Which cluster?"),
+        (final_turn, "report", "EU cluster A outage"),
+    ]
+    for turn in view["turns"][1:]:
+        assert turn["status"] == "succeeded"
+        assert _row(delivery_db, "SELECT investigation_id FROM turns WHERE id=%s", (turn["id"],))["investigation_id"] is None
+    assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == investigation_id
+
+
+def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db) -> None:
+    conversation_id, _, first_turn = _seed_turn(delivery_db)
+    assert running_investigation_context(delivery_db, conversation_id) is None
+    first_id = deliver_turn(
+        delivery_db, conversation_id, first_turn, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="First investigation", model_turn=1),
+    )
+    assert running_investigation_context(delivery_db, conversation_id) == first_id
+
+    _, _, second_turn = _seed_turn(delivery_db, conversation_id)
+    assert deliver_turn(
+        delivery_db, conversation_id, second_turn, [],
+        AgentRunResult(AgentRunStatus.REPORT, report="First report", model_turn=1),
+    ) == first_id
+    assert running_investigation_context(delivery_db, conversation_id) is None
+    assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == first_id
+
+    _, _, third_turn = _seed_turn(delivery_db, conversation_id)
+    second_id = deliver_turn(
+        delivery_db, conversation_id, third_turn, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Separate investigation", model_turn=1),
+    )
+    assert second_id is not None and second_id != first_id
+    assert running_investigation_context(delivery_db, conversation_id) == second_id
+    assert investigation_view(delivery_db, first_id)["report"] == "First report"
+
+
+def test_cancelled_active_investigation_remains_visible_but_is_not_context(delivery_db) -> None:
+    conversation_id, _, original_turn = _seed_turn(delivery_db)
+    original = deliver_turn(
+        delivery_db, conversation_id, original_turn, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Original handoff", model_turn=1),
+    )
+    assert running_investigation_context(delivery_db, conversation_id) == original
+    assert cancel(delivery_db, original)["status"] == "cancelled"
+    assert running_investigation_context(delivery_db, conversation_id) is None
+    assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == original
+
+    _, _, new_turn = _seed_turn(delivery_db, conversation_id)
+    new = deliver_turn(
+        delivery_db, conversation_id, new_turn, [],
+        AgentRunResult(AgentRunStatus.REPORT, report="Different investigation", model_turn=2),
+    )
+    assert new is not None and new != original
+    old_view = investigation_view(delivery_db, original)
+    assert old_view["status"] == "cancelled"
+    assert [turn["id"] for turn in old_view["turns"]] == [original_turn]
+    assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == new
 
 
 def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_db) -> None:
@@ -167,11 +287,228 @@ def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == active_id
 
 
+def test_claimed_turn_failure_uses_legacy_safe_history_text(delivery_db) -> None:
+    conversation_id, _, turn_id = _seed_turn(delivery_db)
+    attempt, worker = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, turn_id))
+    result = AgentRunResult(AgentRunStatus.FAILED, error_code="model_timeout", model_turn=1)
+
+    assert deliver_turn(delivery_db, conversation_id, turn_id, [], result, owner=(uuid4(), worker)) is None
+    assert _row(delivery_db, "SELECT status FROM turns WHERE id=%s", (turn_id,))["status"] == "running"
+    assert deliver_turn(delivery_db, conversation_id, turn_id, [], result, owner=(attempt, worker)) is None
+    assert _row(delivery_db, "SELECT status,error_code,error_message FROM turns WHERE id=%s", (turn_id,)) == {
+        "status": "failed", "error_code": "model_timeout", "error_message": "处理失败，未保存助手回答（model_timeout）",
+    }
+
+
+def test_view_preserves_legacy_origin_when_a_failed_turn_is_linked(delivery_db) -> None:
+    conversation_id, source_message, origin_turn = _seed_turn(delivery_db, content="Original incident question")
+    investigation_id, legacy_call, legacy_evidence = uuid4(), uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute(
+            "INSERT INTO investigations(id,turn_id,conversation_id,source_message_id,source_turn_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,'running','[]')",
+            (investigation_id, origin_turn, conversation_id, source_message, origin_turn),
+        )
+        conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s WHERE id=%s", (investigation_id, origin_turn))
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))
+        conn.execute(
+            "INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+            "VALUES (%s,%s,'legacy-call','query','{}','succeeded','{}')", (legacy_call, investigation_id),
+        )
+        conn.execute(
+            "INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,completeness,value) "
+            "VALUES (%s,%s,%s,'prometheus','legacy-api','complete','{}')", (legacy_evidence, investigation_id, legacy_call),
+        )
+    _, _, ordinary_turn = _seed_turn(delivery_db, conversation_id, content="Ordinary question")
+    assert deliver_turn(delivery_db, conversation_id, ordinary_turn, [], AgentRunResult(AgentRunStatus.NONE, report="Ordinary answer")) is None
+    _, _, failed_turn = _seed_turn(delivery_db, conversation_id, content="Follow-up")
+    assert deliver_turn(delivery_db, conversation_id, failed_turn, [], AgentRunResult(AgentRunStatus.FAILED, error_code="model_error")) == investigation_id
+
+    view = investigation_view(delivery_db, investigation_id)
+    assert view["status"] == "running"
+    assert view["display_name"] == "Original incident question"
+    assert view["report"] is None
+    assert [(turn["id"], turn["result_type"]) for turn in view["turns"]] == [(origin_turn, "handoff"), (failed_turn, "failed")]
+    assert view["turns"][1]["error_code"] == "model_error"
+    assert [call["id"] for call in view["tool_calls"]] == [legacy_call]
+    assert [item["id"] for item in view["evidence"]] == [legacy_evidence]
+
+
+def test_view_preserves_structured_report_for_legacy_independent_investigation(delivery_db) -> None:
+    investigation_id = uuid4()
+    report = {"conclusion": "Insufficient evidence", "evidence": []}
+    with delivery_db.connection() as conn:
+        conn.execute(
+            "INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_inconclusive','[]')",
+            (investigation_id, investigation_id),
+        )
+        conn.execute(
+            "INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)",
+            (uuid4(), investigation_id, Jsonb(report)),
+        )
+
+    view = investigation_view(delivery_db, investigation_id)
+    assert view["status"] == "completed_inconclusive"
+    assert view["report"] == report
+    assert view["turns"] == []
+    assert investigation_view(delivery_db, uuid4()) is None
+
+
+def test_view_collects_only_linked_turn_tools_and_evidence(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    outsider, _, foreign = _seed_turn(delivery_db)
+    origin_calls, origin_evidence = _seed_turn_records(delivery_db, conversation, origin)
+    _seed_turn_records(delivery_db, outsider, foreign)
+    assert _row(delivery_db, "SELECT count(*) AS n FROM investigations")["n"] == 0
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need regional details", model_turn=3),
+    )
+    _, _, ordinary = _seed_turn(delivery_db, conversation)
+    _seed_turn_records(delivery_db, conversation, ordinary)
+    deliver_turn(delivery_db, conversation, ordinary, [], AgentRunResult(AgentRunStatus.NONE, report="No change"))
+    _, _, continuation = _seed_turn(delivery_db, conversation)
+    next_calls, next_evidence = _seed_turn_records(delivery_db, conversation, continuation)
+    deliver_turn(delivery_db, conversation, continuation, [], AgentRunResult(AgentRunStatus.REPORT, report="Report", model_turn=3))
+
+    view = investigation_view(delivery_db, investigation)
+    assert [turn["id"] for turn in view["turns"]] == [origin, continuation]
+    assert [(row["id"], row["turn_id"], row["model_turn"], row["call_id"]) for row in view["tool_calls"]] == [
+        (ids[index], turn, model_turn, call_id)
+        for turn, ids in [(origin, origin_calls), (continuation, next_calls)]
+        for index, (model_turn, call_id) in enumerate([(1, "z-first"), (1, "a-second"), (2, "z-first")])
+    ]
+    assert [(row["status"], row["result"]) for row in view["tool_calls"][:3]] == [
+        ("completed", {"cpu": 40}), ("failed", {"error": "unavailable"}), ("unknown", None),
+    ]
+    assert {(row["id"], row["turn_id"], row["model_turn"], row["call_id"]) for row in view["evidence"]} == {
+        (origin_evidence, origin, 3, "no-wal"), (next_evidence, continuation, 3, "no-wal"),
+    }
+
+
+def _seed_turn_records(pool, conversation_id: UUID, turn_id: UUID) -> tuple[list[UUID], UUID]:
+    first, second, later, evidence = [uuid4() for _ in range(4)]
+    with pool.connection() as conn:
+        for row_id, model_turn, index, call_id, status, result in (
+            (second, 1, 1, "a-second", "failed", Jsonb({"error": "unavailable"})),
+            (later, 2, 0, "z-first", "unknown", None),
+            (first, 1, 0, "z-first", "completed", Jsonb({"cpu": 40})),
+        ):
+            conn.execute(
+                "INSERT INTO investigation_tool_calls(id,conversation_id,turn_id,model_turn,call_index,call_id,"
+                "tool_name,arguments,status,result,completed_at) VALUES (%s,%s,%s,%s,%s,%s,'query','{}',%s,%s,now())",
+                (row_id, conversation_id, turn_id, model_turn, index, call_id, status, result),
+            )
+        conn.execute(
+            "INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,completeness,value) "
+            "VALUES (%s,%s,%s,3,'no-wal','prometheus','service','complete','{}')",
+            (evidence, conversation_id, turn_id),
+        )
+    return [first, second, later], evidence
+
+
+def test_investigation_links_and_active_selection_enforce_same_conversation(delivery_db) -> None:
+    conversation, _, first_turn = _seed_turn(delivery_db)
+    outsider, _, foreign_turn = _seed_turn(delivery_db)
+    closed = deliver_turn(delivery_db, conversation, first_turn, [], AgentRunResult(AgentRunStatus.REPORT, report="Closed"))
+    _, _, second_turn = _seed_turn(delivery_db, conversation)
+    active = deliver_turn(delivery_db, conversation, second_turn, [], AgentRunResult(AgentRunStatus.HANDOFF, report="New"))
+
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="investigation_turns_turn_owner_fk"):
+        with delivery_db.connection() as conn:
+            conn.execute(
+                "INSERT INTO investigation_turns(investigation_id,turn_id,conversation_id,result_type) "
+                "VALUES (%s,%s,%s,'failed')", (active, foreign_turn, conversation),
+            )
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="investigation_turns_investigation_owner_fk"):
+        with delivery_db.connection() as conn:
+            conn.execute(
+                "INSERT INTO investigation_turns(investigation_id,turn_id,conversation_id,result_type) "
+                "VALUES (%s,%s,%s,'failed')", (active, foreign_turn, outsider),
+            )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with delivery_db.connection() as conn:
+            conn.execute(
+                "INSERT INTO investigation_turns(investigation_id,turn_id,conversation_id,result_type) "
+                "VALUES (%s,%s,%s,'failed')", (closed, second_turn, conversation),
+            )
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="conversations_active_investigation_owner_fk"):
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (active, outsider))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="turn_evidence_turn_owner_fk"):
+        with delivery_db.connection() as conn:
+            conn.execute(
+                "INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,completeness,value) "
+                "VALUES (%s,%s,%s,1,'call','prometheus','service','complete','{}')", (uuid4(), conversation, foreign_turn),
+            )
+    assert running_investigation_context(delivery_db, outsider) is None
+    assert [turn["id"] for turn in investigation_view(delivery_db, active)["turns"]] == [second_turn]
+
+
+def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_delivery_settings) -> None:
+    migrations = ROOT / "migrations"
+    with psycopg.connect(isolated_delivery_settings.dsn) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version (version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for number in range(1, 38):
+            path, = migrations.glob(f"{number:03d}_*.sql")
+            conn.execute(path.read_text(encoding="utf-8"))
+        conn.execute("UPDATE faultlens_schema_version SET version=37")
+
+    # Populate existing link/active rows and legacy artifacts before migration.
+    legacy, legacy_call, evidence, report = (uuid4() for _ in range(4))
+    with ConnectionPool(isolated_delivery_settings.dsn, kwargs={"row_factory": dict_row}, open=True) as pool:
+        conversation, _, turn = _seed_turn(pool)
+        canonical = deliver_turn(pool, conversation, turn, [], AgentRunResult(AgentRunStatus.REPORT, report="Formal report"))
+        with pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_inconclusive','[]')",
+                (legacy, legacy),
+            )
+            conn.execute(
+                "INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                "VALUES (%s,%s,'legacy-call','query','{}','succeeded','{}')", (legacy_call, legacy),
+            )
+            conn.execute(
+                "INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,completeness,value) "
+                "VALUES (%s,%s,%s,'prometheus','legacy-api','complete','{}')", (evidence, legacy, legacy_call),
+            )
+            conn.execute(
+                "INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,'{\"conclusion\":\"Legacy\"}')",
+                (report, legacy),
+            )
+
+    migrate.main()
+    migrate.main()
+    with create_pool(isolated_delivery_settings) as pool:
+        calls, turn_evidence = _seed_turn_records(pool, conversation, turn)
+        assert _row(pool, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation,)) == {
+            "active_investigation_id": canonical,
+        }
+        assert investigation_view(pool, legacy)["report"] == {"conclusion": "Legacy"}
+        assert [row["id"] for row in investigation_view(pool, legacy)["evidence"]] == [evidence]
+        assert cleanup_evidence(pool, retention_seconds=3600, max_bytes=0) == 1
+        assert cleanup_reports(pool, retention_seconds=3600, max_bytes=0) == 1
+        old = detail(pool, legacy)
+        assert old["report_id"] == report and old["report_unavailable_reason"] == "capacity"
+        assert [(row["id"], row["available"], row["unavailable_reason"]) for row in old["evidence"]] == [
+            (evidence, False, "capacity"),
+        ]
+        view = investigation_view(pool, canonical)
+        assert view["report"] == "Formal report"
+        assert [row["id"] for row in view["tool_calls"]] == calls
+        assert [row["id"] for row in view["evidence"]] == [turn_evidence]
+
+
 def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
     conversation_id, message_id, turn_id = _seed_turn(delivery_db)
     with delivery_db.connection() as conn:
         conn.execute("CREATE FUNCTION reject_delivery() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delivery rejected'; END $$")
-        conn.execute("CREATE TRIGGER reject_delivery BEFORE INSERT ON investigations FOR EACH ROW EXECUTE FUNCTION reject_delivery()")
+        conn.execute("CREATE TRIGGER reject_delivery BEFORE INSERT ON investigation_turns FOR EACH ROW EXECUTE FUNCTION reject_delivery()")
 
     with pytest.raises(psycopg.Error):
         deliver_turn(
