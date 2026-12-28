@@ -145,7 +145,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         receipt.setdefault("question", question)
                         return AgentRunResult(
                             AgentRunStatus.HANDOFF,
-                            assistant_content=question,
+                            report=question,
                             question_receipt=receipt,
                         )
                 continue
