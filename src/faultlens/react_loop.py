@@ -67,6 +67,13 @@ class AgentRunInput:
     conversation_id: str = ""
     turn_id: str = ""
     worker_run_id: str | None = None
+    model_turn_start: int = 0
+    recovery_count: int = 0
+
+    @property
+    def execution_generation(self) -> tuple[str, int]:
+        """Stable ReAct identity; worker identity is intentionally excluded."""
+        return self.turn_id, self.recovery_count
 
 
 async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
@@ -78,7 +85,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     """
     tools = runtime.tools
     try:
-        model_turn = 0
+        model_turn = runtime.model_turn_start
         while model_turn < runtime.max_model_turns:
             model_turn += 1
             request_tools = [] if model_turn == runtime.max_model_turns else tools

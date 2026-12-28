@@ -77,9 +77,9 @@ def deliver_turn(
                 else:
                     investigation_id = uuid4()
                     conn.execute(
-                        "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,request_id,request_fingerprint,job_id,status,model_context,display_name) "
+                        "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,request_id,request_fingerprint,job_id,status,model_context,display_name) "
                         "VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s)",
-                        (investigation_id, conversation_id, turn["user_message_id"], turn_id, uuid4(), "turn:" + str(turn_id),
+                        (investigation_id, conversation_id, turn["user_message_id"], turn_id, turn_id, uuid4(), "turn:" + str(turn_id),
                          "completed" if result.status is AgentRunStatus.REPORT else "running", Jsonb(messages), _display_name(content, fallback)),
                     )
                     conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))

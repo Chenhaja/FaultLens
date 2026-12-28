@@ -27,6 +27,7 @@ from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.prompt import referenced_reports
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.tool_pipeline import UserProgress, user_progress
+from faultlens.recovery import UNKNOWN_PROBE_MESSAGE
 
 
 
@@ -711,8 +712,10 @@ def _saved_tool_result(conn: Any, investigation_id: UUID, model_round: int, call
     ).fetchone()
     if previous is None:
         return None
-    if previous["tool_name"] != tool_name or previous["arguments"] != arguments or previous["status"] != "succeeded" or previous["result"] is None:
+    if previous["tool_name"] != tool_name or previous["arguments"] != arguments or previous["result"] is None:
         raise ValueError("已保存的工具调用与恢复请求不匹配")
+    if previous["status"] not in {"succeeded", "failed"}:
+        return None
     return dict(previous["result"])
 
 
@@ -1103,8 +1106,8 @@ def handoff(
             tool_result = {"role": "tool", "tool_call_id": call_id, "content": json.dumps({"investigation_id": str(investigation_id), "status": "queued"}, ensure_ascii=False)}
             complete_context = [*context, tool_result]
             conn.execute(
-                "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s)",
-                (investigation_id, conversation_id, turn["user_message_id"], turn_id, uuid4(), fingerprint, job_id, Jsonb(complete_context)),
+                "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s)",
+                (investigation_id, conversation_id, turn["user_message_id"], turn_id, turn_id, uuid4(), fingerprint, job_id, Jsonb(complete_context)),
             )
             conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))
             conn.execute(
