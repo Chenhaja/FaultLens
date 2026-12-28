@@ -1189,26 +1189,47 @@ def create_independent(
                 )
             return {"id": investigation_id, "status": "queued"}
 def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
-    """接受调查取消；Worker 在下一模型或工具边界停止推进。"""
+    """Explicitly cancel an Investigation and its current Turn independently.
+
+    The Investigation row is the linearization point.  Its active Turn, when
+    present, is conditionally fenced by its own attempt and worker identity;
+    no late Turn write can transition the cancelled Investigation or create a
+    new active association.
+    """
     with pool.connection() as conn:
         with conn.transaction():
-            row = conn.execute("SELECT id,status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
+            row = conn.execute(
+                "SELECT id,status,conversation_id,source_turn_id FROM investigations "
+                "WHERE id=%s FOR UPDATE", (investigation_id,),
+            ).fetchone()
             if row is None:
                 raise HTTPException(404, "调查不存在")
-            if row["status"] in {"queued", "waiting_user", "recovering"}:
-                conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s", (investigation_id,))
-                row["status"] = "cancelled"
-            elif row["status"] == "running":
-                conn.execute("UPDATE investigations SET status='cancelling' WHERE id=%s", (investigation_id,))
-                row["status"] = "cancelling"
-            if row["status"] in {"cancelling", "cancelled"}:
-                conn.execute("UPDATE investigation_supplements SET status='not_included',status_reason='investigation_cancelled',request_id=NULL WHERE investigation_id=%s AND status IN ('pending','in_flight')", (investigation_id,))
+            status = row["status"]
+            if status in {"queued", "waiting_user", "recovering", "running", "cancelling"}:
+                updated = conn.execute(
+                    "UPDATE investigations SET status='cancelled' WHERE id=%s "
+                    "AND status IN ('queued','waiting_user','recovering','running','cancelling') "
+                    "RETURNING id,status", (investigation_id,),
+                ).fetchone()
+                if updated is not None:
+                    status = updated["status"]
+            if row["conversation_id"] is not None:
                 conn.execute(
-                    "UPDATE investigation_tool_lifecycle SET state='unknown',result=%s,updated_at=now() "
-                    "WHERE investigation_id=%s AND state IN ('pending','running')",
-                    (Jsonb({"status": "cancelled", "error_code": "investigation_cancelled"}), investigation_id),
+                    "UPDATE turns SET status='cancelled' "
+                    "WHERE investigation_id=%s AND status IN ('queued','running','cancelling') "
+                    "AND worker_run_id IS NOT DISTINCT FROM (SELECT worker_run_id FROM investigations WHERE id=%s)",
+                    (investigation_id, investigation_id),
                 )
-            return dict(row)
+            conn.execute(
+                "UPDATE investigation_supplements SET status='not_included',status_reason='investigation_cancelled',request_id=NULL "
+                "WHERE investigation_id=%s AND status IN ('pending','in_flight')", (investigation_id,),
+            )
+            conn.execute(
+                "UPDATE investigation_tool_lifecycle SET state='unknown',result=%s,updated_at=now() "
+                "WHERE investigation_id=%s AND state IN ('pending','running')",
+                (Jsonb({"status": "cancelled", "error_code": "investigation_cancelled"}), investigation_id),
+            )
+            return {"id": investigation_id, "status": status}
 
 
 def _require_execution_owner(conn: Any, investigation_id: UUID, job_id: int,
