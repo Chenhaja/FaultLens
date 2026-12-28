@@ -370,6 +370,7 @@ async def run() -> None:
                 item["data"], data_count = policy.process(item["data"])
                 input_count += data_count
             toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL]
+            toolset.append(investigations.SUBMIT_REPORT_TOOL)
             historical_mappings: list[dict[str, Any]] = []
             historical_observations: list[dict[str, Any]] = []
             configured_connections = {value for value in (settings.tempo_url, settings.prometheus_url, settings.loki_url) if value}
@@ -402,7 +403,6 @@ async def run() -> None:
             repair_attempts = int(missing_report)
             model_round = claimed["model_round"]
             normal_model_turns = 0
-            handoff_attempted = False
             pending_tool_call = claimed["pending_tool_call"]
             observations_allowed = not missing_report or pending_tool_call is not None
             supplement_seq = claimed["supplement_seq"]
@@ -423,13 +423,15 @@ async def run() -> None:
             if READ_CONTEXT_TOOL not in toolset:
                 toolset.append(READ_CONTEXT_TOOL)
             # Configured advertisements can narrow, never expand, a flow's policy.
-            toolset = list(toolset_for_schemas(
-                "investigation", toolset,
-            ).schemas(tool_registry))
+            legacy_flow = "legacy_investigation"
+            toolset = list(toolset_for_schemas(legacy_flow, toolset).schemas(tool_registry))
 
             def report_repair_tools() -> list[dict[str, Any]]:
-                """Converge with no production tools; report is assistant正文."""
-                return []
+                """Keep old material reads and the report, never new observations."""
+                observations = (set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES)
+                                | set(investigations.TEMPO_TOOL_NAMES) | {"tcp_tls_check", "http_health_check"})
+                reads = {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}
+                return [tool for tool in toolset if tool["function"]["name"] not in observations - reads]
 
             async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
                 """Admit under the cancellation gate; stop the local HTTP task promptly."""
@@ -483,7 +485,7 @@ async def run() -> None:
                 runtime_data = [*snapshots, *topology_data, *(item["runtime_data"] for item in local_records)]
 
                 def investigation_request(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    return render_production_request(candidate, investigation=True, data=runtime_data)
+                    return render_production_request(candidate, investigation=True, data=runtime_data, legacy_report=True)
 
                 prepared, summary = await prepare_context(
                     original_history, settings=settings, generate=summarize_investigation,
@@ -562,11 +564,11 @@ async def run() -> None:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
                     return
                 if response["choices"][0]["finish_reason"] != "tool_calls":
-                    if handoff_attempted:
+                    if repair_attempts:
                         raise ModelFailure("missing_agent_report")
-                    handoff_attempted = True
+                    repair_attempts = 1
                     observations_allowed = False
-                    toolset = []
+                    toolset = report_repair_tools()
                     messages.extend([
                         response["choices"][0]["message"],
                         {"runtime_data": missing_report_event()},
@@ -586,7 +588,7 @@ async def run() -> None:
                 # Keep the owning declaration (schema, executor and execution mode)
                 # authoritative. Configuration selects names; it must not redeclare tools.
                 registry = tool_registry
-                active_set = toolset_for_schemas("investigation", toolset)
+                active_set = toolset_for_schemas(legacy_flow, toolset)
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
 
                 async def execute_pipeline_domain(call: ToolCall) -> Any:
