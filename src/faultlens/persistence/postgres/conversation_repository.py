@@ -193,12 +193,16 @@ def deliver_turn(
                 )
 
             elif result.status is AgentRunStatus.FAILED:
+                error_message = (
+                    f"处理失败，未保存助手回答（{result.error_code}）"
+                    if owner is not None else "Turn failed"
+                )
                 conn.execute(
                     "UPDATE turns SET status='failed',response=%s,assistant_message_id=NULL,"
                     "error_code=%s,error_message=%s,turn_checkpoint=%s,model_turn=%s "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
-                    (Jsonb(result_payload), result.error_code, "Turn failed",
+                    (Jsonb(result_payload), result.error_code, error_message,
                      Jsonb(messages), result.model_turn, turn_id, conversation_id),
                 )
 
