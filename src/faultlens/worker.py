@@ -325,10 +325,8 @@ async def run() -> None:
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
                 worker_run_id=worker_run_id, investigation_task=investigation_task,
                 complete=complete, owned=owned, settle_cancel=settle_cancel,
+                publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
-            if result.status is AgentRunStatus.FAILED and result.error_code == "turn_delivery_failed":
-                fail(turn_id, attempt_id, result.error_code)
-                return
             if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":
                 with pool.connection() as conn:
                     current = owned(conn, turn_id, attempt_id)

@@ -27,10 +27,11 @@ def assemble_claimed_turn(
     complete: Callable[..., Coroutine[Any, Any, dict[str, Any]]],
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
+    publish_validated: Callable[[str], None],
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
-    store = PostgresConversationRepository(pool, conversation_id, turn_uuid)
+    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
@@ -42,4 +43,5 @@ def assemble_claimed_turn(
         settle_cancel=partial(settle_cancel, turn_id, attempt_id),
         delivery=store,
         handoff=LegacyInvestigationHandoff(pool, investigation_task, conversation_id, turn_uuid, attempt_id, worker_run_id, registry),
+        publish_validated=publish_validated,
     )

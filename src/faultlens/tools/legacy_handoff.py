@@ -22,12 +22,19 @@ class LegacyInvestigationHandoff:
             raise ValueError("unsupported ordinary conversation tool")
         validate_tool_call(self.registry, CHAT_TOOLSET, name, arguments)
         return await asyncio.to_thread(
-            self._create, str(call.get("id", "")), arguments, [item for item in messages if item.get("role") != "system"], sensitive_processed,
+            self._create, str(call.get("id", "")), arguments, messages, sensitive_processed,
         )
 
     def _create(self, call_id: str, arguments: dict[str, Any], messages: list[dict[str, Any]], sensitive_processed: bool) -> Any:
-        return investigations.handoff(
+        investigations.record_turn_progress(
+            self.pool, self.turn_id, self.attempt_id, self.worker_run_id, "create_investigation",
+        )
+        result = investigations.handoff(
             self.pool, self.task, self.conversation_id, self.turn_id, self.attempt_id,
             self.worker_run_id, call_id, arguments["question"], arguments["scope"],
             messages, sensitive_processed,
         )
+        investigations.record_turn_progress(
+            self.pool, self.turn_id, self.attempt_id, self.worker_run_id, "create_investigation", result,
+        )
+        return result

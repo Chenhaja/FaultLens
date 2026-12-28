@@ -199,8 +199,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
         if exc.code == "context_cancelled":
             raise
         return run_result(AgentRunStatus.FAILED, error_code=exc.code)
-    except Exception:
-        return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
+    # Unexpected runtime faults (e.g. loss of model admission) belong to the
+    # caller's fenced error path, not to normal Agent result delivery.
     return run_result(AgentRunStatus.FAILED, error_code="max_model_turns_exhausted")
 
 

@@ -59,6 +59,7 @@ class ClaimedTurnInput:
     settle_cancel: Callable[[], None]
     delivery: ConversationDelivery
     handoff: LegacyHandoff
+    publish_validated: Callable[[str], None] | None = None
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
@@ -80,10 +81,18 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         return response
 
     async def execute_tool(call: dict[str, Any]) -> Any:
-        return await turn.handoff(call, messages, sensitive_processed)
+        # Keep stable source IDs and local context records for the independent
+        # investigation, with only this Turn's tool request added to that history.
+        return await turn.handoff(call, [*prepared.handoff_context, messages[-1]], sensitive_processed)
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
-        await turn.delivery.deliver(messages, result, summary=prepared.summary)
+        if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
+            # Temporary SSE fragments are only emitted after full validation and
+            # redaction; they are not a recovery checkpoint or formal answer.
+            turn.publish_validated(result.assistant_content)
+        await turn.delivery.deliver(
+            messages, result, summary=prepared.summary, sensitive_processed=sensitive_processed,
+        )
 
     return TurnInput(
         run=AgentRunInput(
@@ -101,14 +110,22 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
     owns any Investigation transition and may reject delivery without implying
     a domain-level Investigation failure.
     """
-    if isinstance(turn, ClaimedTurnInput):
-        turn = await _assemble_turn(turn)
+    claimed = isinstance(turn, ClaimedTurnInput)
+    prepared_turn = await _assemble_turn(turn) if isinstance(turn, ClaimedTurnInput) else turn
+    return await _run_and_deliver(prepared_turn, propagate_delivery_error=claimed)
+
+
+async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = False) -> AgentRunResult:
     result = await react_loop(turn.run)
-    if result.assistant_content:
+    if result.assistant_content and result.status is not AgentRunStatus.FAILED:
         turn.run.messages.append({"role": "assistant", "content": result.assistant_content})
     try:
         await turn.deliver(turn.run.messages, result)
     except Exception as exc:
+        if propagate_delivery_error:
+            # The owning Worker must keep the established fenced failure and
+            # queue semantics when the formal transaction did not commit.
+            raise
         import logging
         logging.getLogger("faultlens.harness").exception("Turn delivery failed", exc_info=exc)
         return AgentRunResult(
@@ -179,16 +196,4 @@ async def recover_turn(
             "tool_call_id": call.call_id,
             "content": json.dumps(decision.result, ensure_ascii=False),
         })
-    result = await react_loop(turn.run)
-    if result.assistant_content:
-        turn.run.messages.append({"role": "assistant", "content": result.assistant_content})
-    try:
-        await turn.deliver(turn.run.messages, result)
-    except Exception as exc:
-        import logging
-        logging.getLogger("faultlens.harness").exception("Turn delivery failed", exc_info=exc)
-        return AgentRunResult(
-            AgentRunStatus.FAILED, error_code="turn_delivery_failed",
-            model_turn=result.model_turn,
-        )
-    return result
+    return await _run_and_deliver(turn)

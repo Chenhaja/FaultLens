@@ -35,12 +35,12 @@ def delivery_db():
                 isolated.execute(SchemaManager.get_schema())
                 isolated.execute("CREATE TABLE faultlens_schema_version (version integer PRIMARY KEY)")
                 isolated.execute("INSERT INTO faultlens_schema_version VALUES (0)")
-                for number in range(1, 36):
+                for number in range(1, 37):
                     migration = ROOT / "migrations" / f"{number:03d}_*.sql"
                     files = list(migration.parent.glob(migration.name))
                     assert len(files) == 1
                     isolated.execute(files[0].read_text(encoding="utf-8"))
-                isolated.execute("UPDATE faultlens_schema_version SET version=35")
+                isolated.execute("UPDATE faultlens_schema_version SET version=36")
         from psycopg_pool import ConnectionPool
         pool = ConnectionPool(_schema_dsn(schema), min_size=1, max_size=1, open=True, kwargs={"row_factory": dict_row})
         pool.wait(timeout=10)
@@ -145,7 +145,15 @@ def test_handoff_materializes_running_investigation_and_question_receipt(deliver
 
 
 def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_db) -> None:
-    conversation_id, _, turn_id = _seed_turn(delivery_db)
+    conversation_id, message_id, turn_id = _seed_turn(delivery_db)
+    active_id = uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute(
+            "INSERT INTO investigations(id,turn_id,conversation_id,source_message_id,source_turn_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,'running','[]')",
+            (active_id, turn_id, conversation_id, message_id, turn_id),
+        )
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (active_id, conversation_id))
 
     deliver_turn(delivery_db, conversation_id, turn_id, [], AgentRunResult(AgentRunStatus.FAILED, error_code="model_error", model_turn=1))
 
@@ -155,6 +163,8 @@ def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_
     assert turn["error_code"] == "model_error"
     assert turn["error_message"] == "Turn failed"
     assert turn["investigation_id"] is None
+    assert _row(delivery_db, "SELECT status FROM investigations WHERE id=%s", (active_id,))["status"] == "running"
+    assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == active_id
 
 
 def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
@@ -168,6 +178,7 @@ def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
             delivery_db, conversation_id, turn_id,
             [{"role": "tool", "content": "observation"}],
             AgentRunResult(AgentRunStatus.REPORT, report="report", model_turn=1),
+            summary={"summary": "must roll back with the Turn"},
         )
 
     turn = _row(delivery_db, "SELECT status,assistant_message_id,turn_checkpoint,model_turn FROM turns WHERE id=%s", (turn_id,))
@@ -175,5 +186,7 @@ def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
     assert turn["assistant_message_id"] is None
     assert turn["turn_checkpoint"] is None
     assert turn["model_turn"] == 0
+    conversation = _row(delivery_db, "SELECT active_investigation_id,context_summary FROM conversations WHERE id=%s", (conversation_id,))
+    assert conversation == {"active_investigation_id": None, "context_summary": None}
     assert _row(delivery_db, "SELECT count(*) AS n FROM investigations")["n"] == 0
     assert _row(delivery_db, "SELECT count(*) AS n FROM messages WHERE conversation_id=%s", (conversation_id,))["n"] == 1

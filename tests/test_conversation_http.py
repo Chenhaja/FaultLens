@@ -351,7 +351,7 @@ def app(tmp_path: Path) -> Iterator[Harness]:
 
 
 def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
-    """An already migrated schema 30 remains accepted on subsequent migration runs."""
+    """An already migrated schema remains accepted on subsequent migration runs."""
     for _ in range(2):
         result = subprocess.run(
             [sys.executable, "-s", "-m", "faultlens.migrate"],
@@ -359,7 +359,7 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (33,)
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (36,)
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
@@ -774,6 +774,8 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     history = app.history(conversation, "succeeded")
     assert [(m["role"], m["content"], m["seq"]) for m in history["messages"]] == [("user", "第一问", 1), ("assistant", "模型审计回答", 2)]
     assert history["turns"][0]["assistant_message_id"] == history["messages"][1]["id"]
+    assert history["turns"][0]["investigation_id"] is None
+    assert history["active_investigation"] is None
     assert "不应展示的推理" not in json.dumps(history, ensure_ascii=False)
     assert len(app.calls) == 1
     call = app.calls[0]
@@ -1171,6 +1173,7 @@ def test_unpersistable_input_is_rejected_before_enqueue(app: Harness, content: s
 
 def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harness) -> None:
     """用提交约束检查完整响应与助手消息同事务，业务验收仍只通过 HTTP。"""
+    app.reply["choices"][0]["message"]["content"] = "  模型审计回答\n"
     app.reply["usage"] = {"prompt_tokens": 17, "completion_tokens": 8, "total_tokens": 25, "prompt_cache_hit_tokens": 0}
     app.start()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -1283,6 +1286,64 @@ def test_investigation_context_compacts_between_completed_batches_not_while_wait
     assert summaries
     assert all(not request["tools"] for request in summaries)
     assert "Investigate this exact independent anchor." in json.dumps(app.calls[-1]["body"])
+
+
+@pytest.mark.parametrize("multiple", [False, True], ids=["single", "multiple"])
+def test_legacy_handoff_keeps_one_independent_investigation(app: Harness, multiple: bool) -> None:
+    """Ordinary ReAct delivery must not materialize a second investigation."""
+    create = {"id": "legacy-handoff", "type": "function", "function": {
+        "name": "create_investigation",
+        "arguments": json.dumps({"question": "Why is the service slow?", "scope": "User report only"}),
+    }}
+    calls = [create, {**create, "id": "second-legacy-handoff"}] if multiple else [create]
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": calls,
+    }}]}]
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation, "Why is the service slow?")
+    assert accepted.status_code == 202
+    if not multiple:
+        # Guard the legacy executor's durable input, not the new prompt envelope.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("""CREATE FUNCTION require_handoff_source() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.model_context->0->>'id' IS DISTINCT FROM NEW.source_message_id::text
+                    OR NEW.model_context->0->>'role' IS DISTINCT FROM 'user' THEN
+                        RAISE EXCEPTION 'legacy model context lost its original source';
+                    END IF;
+                    RETURN NEW;
+                END $$""")
+            conn.execute("CREATE TRIGGER require_handoff_source BEFORE INSERT ON investigations FOR EACH ROW EXECUTE FUNCTION require_handoff_source()")
+    app.worker('''
+from procrastinate import App
+from faultlens import worker
+original = App.run_worker_async
+async def conversation_only(self, **kwargs):
+    return await original(self, **dict(kwargs, queues=["conversations"], wait=False))
+App.run_worker_async = conversation_only
+worker.main()
+''')
+    assert app.processes[-1].wait(timeout=20) == 0
+
+    if multiple:
+        rejected = app.history(conversation, "failed")
+        assert rejected["turns"][0]["error_code"] == "unsupported_tool_call"
+        assert rejected["turns"][0]["investigation_id"] is None
+        assert rejected["active_investigation"] is None
+        assert len(app.calls) == 1
+        return
+    history = app.history(conversation, "handed_off")
+    identifier = history["turns"][0]["investigation_id"]
+    assert identifier is not None
+    assert history["active_investigation"]["id"] == identifier
+    assert history["turns"][0]["assistant_message_id"] is None
+    assert history["turns"][0]["observation"] == "调查已可靠排队。"
+    assert [message["role"] for message in history["messages"]] == ["user"]
+    investigation = app.client.get(f"/api/investigations/{identifier}")
+    assert investigation.status_code == 200
+    assert investigation.json()["status"] == "queued"
+    assert len(app.calls) == 1
 
 
 def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:

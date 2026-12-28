@@ -20,5 +20,6 @@ class ConversationContextSource(Protocol):
 
 class ConversationDelivery(Protocol):
     async def deliver(
-        self, messages: list[dict[str, Any]], result: AgentRunResult, *, summary: dict[str, Any] | None,
+        self, messages: list[dict[str, Any]], result: AgentRunResult, *,
+        summary: dict[str, Any] | None, sensitive_processed: bool,
     ) -> None: ...

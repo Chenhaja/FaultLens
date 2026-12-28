@@ -19,6 +19,8 @@ class PostgresConversationRepository:
     pool: ConnectionPool[Any]
     conversation_id: UUID
     turn_id: UUID
+    attempt_id: UUID
+    worker_run_id: UUID
 
     async def load(self) -> ConversationHistory:
         with self.pool.connection() as conn:
@@ -48,21 +50,21 @@ class PostgresConversationRepository:
         )
 
     async def deliver(
-        self, messages: list[dict[str, Any]], result: AgentRunResult, *, summary: dict[str, Any] | None,
+        self, messages: list[dict[str, Any]], result: AgentRunResult, *,
+        summary: dict[str, Any] | None, sensitive_processed: bool,
     ) -> None:
-        # Preserve the existing summary commit before formal Turn delivery.
-        if summary is not None:
-            with self.pool.connection() as conn:
-                conn.execute(
-                    "UPDATE conversations SET context_summary=%s WHERE id=%s",
-                    (Jsonb(summary), self.conversation_id),
-                )
-        await asyncio.to_thread(deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result)
+        await asyncio.to_thread(
+            deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
+            owner=(self.attempt_id, self.worker_run_id), summary=summary,
+            sensitive_processed=sensitive_processed,
+        )
 
 
 def deliver_turn(
     pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID,
-    messages: list[dict[str, Any]], result: AgentRunResult,
+    messages: list[dict[str, Any]], result: AgentRunResult, *,
+    owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
+    sensitive_processed: bool = False,
 ) -> UUID | None:
     """Atomically persist one Turn and any Investigation materialization.
 
@@ -73,7 +75,9 @@ def deliver_turn(
     violating that ownership check.
     """
     investigation_id: UUID | None = None
-    content = result.assistant_content.strip() if isinstance(result.assistant_content, str) else ""
+    content = result.assistant_content if result.assistant_content.strip() else ""
+    if result.status is AgentRunStatus.FAILED:
+        content = ""
     legacy_response = dict(result.model_response) if result.model_response else None
     result_payload: dict[str, Any] = legacy_response or {
         "status": result.status.value,
@@ -97,12 +101,24 @@ def deliver_turn(
             if conversation is None:
                 raise ValueError("conversation not found")
             turn = conn.execute(
-                "SELECT id,user_message_id,status,investigation_id FROM turns "
+                "SELECT id,user_message_id,status,investigation_id,attempt_id,worker_run_id FROM turns "
                 "WHERE id=%s AND conversation_id=%s FOR UPDATE",
                 (turn_id, conversation_id),
             ).fetchone()
             if turn is None:
                 raise ValueError("turn not found")
+            if owner is not None:
+                if (turn["attempt_id"], turn["worker_run_id"]) != owner:
+                    return None
+                live_worker = conn.execute(
+                    "SELECT id FROM worker_runs WHERE id=%s AND exited_at IS NULL "
+                    "AND reconciled_at IS NULL FOR SHARE", (owner[1],),
+                ).fetchone()
+                if live_worker is None:
+                    return None
+            elif turn["attempt_id"] is not None or turn["worker_run_id"] is not None:
+                # Unclaimed delivery (the stand-alone seam) cannot bypass a claim.
+                return None
             user = conn.execute(
                 "SELECT content FROM messages WHERE id=%s AND conversation_id=%s",
                 (turn["user_message_id"], conversation_id),
@@ -115,8 +131,8 @@ def deliver_turn(
             if turn["status"] in {"cancelled", "cancelling"}:
                 late_payload = {**result_payload, "faultlens_delivery": {**delivery_metadata, "late": True}}
                 conn.execute(
-                    "UPDATE turns SET response=%s,error_code=%s,error_message=%s "
-                    "WHERE id=%s AND conversation_id=%s "
+                    "UPDATE turns SET response=%s,error_code=%s,error_message=%s,"
+                    "status='cancelled' WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('cancelled','cancelling')",
                     (Jsonb(late_payload), result.error_code,
                      "Turn result arrived after cancellation", turn_id, conversation_id),
@@ -127,17 +143,29 @@ def deliver_turn(
             # creates the queued Investigation and fences the Turn before the
             # Harness delivery callback runs.  Persist the ReAct checkpoint here
             # without materializing a second Investigation.
-            handed_off_id = None
-            if result.handoff is not None:
-                raw_id = result.handoff.get("investigation_id")
-                if raw_id is not None:
-                    handed_off_id = UUID(str(raw_id))
+            if result.handoff is not None and result.handoff.get("investigation_id") is not None:
+                handed_off_id = UUID(str(result.handoff["investigation_id"]))
+                if turn["status"] == "handed_off" and turn["investigation_id"] == handed_off_id:
+                    if summary is not None:
+                        conn.execute(
+                            "UPDATE conversations SET context_summary=%s WHERE id=%s",
+                            (Jsonb(summary), conversation_id),
+                        )
                     conn.execute(
                         "UPDATE turns SET turn_checkpoint=%s,model_turn=%s "
                         "WHERE id=%s AND conversation_id=%s AND status='handed_off'",
                         (Jsonb(messages), result.model_turn, turn_id, conversation_id),
                     )
                     return handed_off_id
+                return None
+
+            if turn["status"] != ("running" if owner is not None else "queued"):
+                return None
+            if summary is not None and result.status is not AgentRunStatus.FAILED:
+                conn.execute(
+                    "UPDATE conversations SET context_summary=%s WHERE id=%s",
+                    (Jsonb(summary), conversation_id),
+                )
 
             assistant_id: UUID | None = None
             if content:
@@ -155,17 +183,13 @@ def deliver_turn(
             is_investigation_result = result.status in {
                 AgentRunStatus.REPORT, AgentRunStatus.HANDOFF,
             }
-            turn_status = "failed" if result.status is AgentRunStatus.FAILED else (
-                "handed_off" if is_investigation_result else "succeeded"
-            )
-            error_message = "Turn failed" if result.status is AgentRunStatus.FAILED else None
             if result.status is AgentRunStatus.NONE:
                 conn.execute(
                     "UPDATE turns SET status='succeeded',response=%s,assistant_message_id=%s,"
-                    "turn_checkpoint=%s,model_turn=%s WHERE id=%s AND conversation_id=%s "
-                    "AND status IN ('queued','running','handed_off')",
+                    "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
+                    "WHERE id=%s AND conversation_id=%s",
                     (Jsonb(result_payload), assistant_id, Jsonb(messages),
-                     result.model_turn, turn_id, conversation_id),
+                     result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
 
             elif result.status is AgentRunStatus.FAILED:
