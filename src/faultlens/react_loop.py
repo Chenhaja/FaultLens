@@ -172,7 +172,9 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 identity = (runtime.wal_identity_factory(model_turn, parsed_calls[0].call_id)
                             if runtime.wal_identity_factory is not None and parsed_calls
                             else ToolWalIdentity(runtime.conversation_id, runtime.turn_id, model_turn, "", runtime.worker_run_id))
-                runtime.messages.append(message)
+                # A streamed tool-only reply can omit the null content delta.
+                # Conversation history needs the explicit null when replayed.
+                runtime.messages.append({"content": None, **message})
                 batch = await execute_batch(
                     parsed_calls, lambda call: run_tool(call), runner=run_tool,
                     context_factory=runtime.tool_context_factory,
