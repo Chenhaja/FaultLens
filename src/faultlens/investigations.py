@@ -1514,6 +1514,44 @@ def complete(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, rep
     return report_id
 
 
+def complete_assistant_report(
+    pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, report: str,
+    *, worker_run_id: UUID | None = None,
+) -> UUID | None:
+    """Persist an assistant正文 report without a production report schema.
+
+    RCAEval continues to use ``complete`` and its structured submit_report
+    contract. Production investigation reports are plain assistant text, stored
+    as a JSON string only because the historical column is JSONB.
+    """
+    if not isinstance(report, str) or not report.strip():
+        raise ValueError("assistant report must be non-empty")
+    report_id = uuid4()
+    with pool.connection() as conn:
+        with conn.transaction():
+            _require_execution_owner(conn, investigation_id, job_id, worker_run_id)
+            row = conn.execute(
+                "SELECT status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE",
+                (investigation_id, job_id),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                raise ValueError("调查执行身份已失效")
+            if conn.execute(
+                "SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1",
+                (investigation_id,),
+            ).fetchone():
+                return None
+            conn.execute(
+                "INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)",
+                (report_id, investigation_id, Jsonb(report)),
+            )
+            conn.execute(
+                "UPDATE investigations SET status='completed',draft=NULL WHERE id=%s AND job_id=%s AND status='running'",
+                (investigation_id, job_id),
+            )
+    return report_id
+
+
 def execute_tempo_tool(pool: ConnectionPool[Any], investigation_id: UUID, call_id: str, tool_name: str, arguments: Any, settings: Settings, policy: SensitivePolicy, *, model_round: int = 1, observations_allowed: bool = True) -> dict[str, Any]:
     """运行受控 Tempo 调用并在交给 Agent 前保存快照及历史记录。"""
     from faultlens.tempo import TempoAdapter, TempoFailure

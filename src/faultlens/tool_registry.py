@@ -194,7 +194,7 @@ INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
     "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
     "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
-    "tcp_tls_check", "http_health_check", "ask_user", "submit_service_mapping", "submit_report",
+    "tcp_tls_check", "http_health_check", "ask_user", "submit_service_mapping",
     "read_context_message",
 }))
 RCAEval_TOOLSET = ToolSet("rcaeval", frozenset({
