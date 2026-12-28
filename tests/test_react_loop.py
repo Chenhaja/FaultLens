@@ -5,6 +5,50 @@ import asyncio
 import pytest
 
 from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
+from faultlens.tool_pipeline import AgentToolContext, CallState, ToolWalEventKind
+
+
+def test_tool_context_reaches_execution_and_failed_end_does_not_lose_the_in_memory_result() -> None:
+    contexts = []
+    events = []
+    messages = []
+    context = AgentToolContext({"tempo": {"url": "stub"}}, {}, {})
+
+    async def model(history, tools):
+        if not history:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "Look for a trace.", "tool_calls": [
+                    {"id": "c1", "function": {"name": "lookup", "arguments": "{}"}},
+                ],
+            }}]}
+        assert history[-1]["role"] == "tool"
+        assert history[-1]["content"] == '{"status": "denied", "error_code": "authorization_required"}'
+        return {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "Trace access was denied.",
+        }}]}
+
+    async def execute(call):
+        contexts.append(call["context"])
+        return {"status": "denied", "error_code": "authorization_required"}
+
+    def recorder(event):
+        events.append(event)
+        if event.kind is ToolWalEventKind.END:
+            raise OSError("database down")
+
+    result = asyncio.run(react_loop(AgentRunInput(
+        messages, model, tools=[{"name": "lookup"}], execute_tool=execute,
+        tool_context_factory=lambda _: context, tool_wal=recorder,
+        conversation_id="convo", turn_id="turn", worker_run_id="worker", model_turn_start=3,
+    )))
+
+    assert contexts == [context]
+    assert result.status is AgentRunStatus.REPORT
+    start, running, end = events
+    assert start.assistant_content == "Look for a trace."
+    assert running.identity.logical_key == end.identity.logical_key == ("convo", "turn", 4, "c1")
+    assert end.state is CallState.FAILED
+    assert end.result == {"status": "denied", "error_code": "authorization_required"}
 
 
 def test_tool_result_turn_is_report() -> None:

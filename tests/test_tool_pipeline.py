@@ -56,36 +56,78 @@ def test_tool_context_isolated_per_call_and_contains_only_tool_capabilities():
     assert not hasattr(seen[0], "messages")
 
 
+def test_bad_context_for_one_tool_is_a_call_failure_not_a_missing_batch():
+    events = []
+    executed = []
+    context = AgentToolContext({}, {}, {})
+
+    def context_for(call):
+        if call.call_id == "bad":
+            raise RuntimeError("integration details")
+        return context
+
+    async def execute(call):
+        assert call.context is context
+        executed.append(call.call_id)
+        return "ok"
+
+    result = asyncio.run(execute_batch(
+        [ToolCall("bad", "lookup", {}), ToolCall("good", "lookup", {})],
+        execute, context_factory=context_for, wal=events.append,
+    ))
+
+    assert events[0].call_ids == ("bad", "good")
+    assert executed == ["good"]
+    assert result.calls[0].result == {"status": "failed", "error_code": "tool_execution_failed"}
+    assert result.calls[1].result == "ok"
+
+
 def test_tool_wal_emits_one_batch_start_then_running_and_end_per_call():
     events = []
     identity = ToolWalIdentity("conversation-1", "turn-1", 4, "unused", "worker-1")
-    calls = [ToolCall("wal-1", "lookup", {}), ToolCall("wal-2", "lookup", {})]
+    calls = [ToolCall("wal-2", "lookup", {"labels": ["api"]}), ToolCall("wal-1", "stats", {})]
 
     async def execute(call: ToolCall):
+        if call.name == "lookup":
+            call.arguments["labels"].append("mutated by executor")
         return {"status": "success", "call": call.call_id}
 
-    asyncio.run(execute_batch(calls, execute, wal=events.append, wal_identity=identity))
+    asyncio.run(execute_batch(
+        calls, execute, wal=events.append, wal_identity=identity, assistant_content="Check both sources.",
+    ))
 
     assert [event.kind for event in events] == [
         ToolWalEventKind.START, ToolWalEventKind.RUNNING, ToolWalEventKind.END,
         ToolWalEventKind.RUNNING, ToolWalEventKind.END,
     ]
-    assert events[0].call_ids == ("wal-1", "wal-2")
-    assert [event.identity.logical_key for event in events[1:]] == [
-        ("conversation-1", "turn-1", 4, "wal-1"),
-        ("conversation-1", "turn-1", 4, "wal-1"),
-        ("conversation-1", "turn-1", 4, "wal-2"),
-        ("conversation-1", "turn-1", 4, "wal-2"),
+    assert events[0].assistant_content == "Check both sources."
+    assert events[0].call_ids == ("wal-2", "wal-1")
+    assert [(spec.call_id, spec.tool_name, spec.arguments) for spec in events[0].calls] == [
+        ("wal-2", "lookup", {"labels": ["api"]}), ("wal-1", "stats", {}),
     ]
+    assert [event.identity.logical_key for event in events[1:]] == [
+        ("conversation-1", "turn-1", 4, "wal-2"),
+        ("conversation-1", "turn-1", 4, "wal-2"),
+        ("conversation-1", "turn-1", 4, "wal-1"),
+        ("conversation-1", "turn-1", 4, "wal-1"),
+    ]
+    assert [event.state for event in events[1:]] == [
+        CallState.RUNNING, CallState.COMPLETED, CallState.RUNNING, CallState.COMPLETED,
+    ]
+    assert events[2].result == {"status": "success", "call": "wal-2"}
     assert events[1].identity.worker_run_id == "worker-1"
 
 
-def test_tool_wal_recorder_failures_are_logged_and_do_not_stop_execution(caplog):
+@pytest.mark.parametrize("failed_event", list(ToolWalEventKind))
+def test_tool_wal_recorder_failures_are_logged_and_do_not_stop_execution(caplog, failed_event):
     calls = [ToolCall("wal-failure", "lookup", {})]
     executed = []
+    attempted = []
 
     def broken_recorder(event):
-        raise RuntimeError("persistence unavailable")
+        attempted.append(event.kind)
+        if event.kind is failed_event:
+            raise RuntimeError("private persistence detail: secret parameter")
 
     async def execute(call: ToolCall):
         executed.append(call.call_id)
@@ -96,7 +138,32 @@ def test_tool_wal_recorder_failures_are_logged_and_do_not_stop_execution(caplog)
 
     assert result.calls[0].result == "ok"
     assert executed == ["wal-failure"]
-    assert "tool WAL event persistence failed" in caplog.text
+    assert attempted == [ToolWalEventKind.START, ToolWalEventKind.RUNNING, ToolWalEventKind.END]
+    assert caplog.text.count(f"tool WAL event persistence failed ({failed_event.value})") == 1
+    assert "secret parameter" not in caplog.text
+
+
+def test_tool_wal_snapshot_failure_does_not_change_or_retry_a_completed_call(caplog):
+    events = []
+
+    class Result:
+        def __deepcopy__(self, memo):
+            raise ValueError("result cannot be snapshotted")
+
+    receipt = Result()
+    executions = []
+
+    async def execute(call):
+        executions.append(call.call_id)
+        return receipt
+
+    result = asyncio.run(execute_batch([ToolCall("call", "lookup", {})], execute, wal=events.append))
+
+    assert executions == ["call"]
+    assert result.calls[0].state is CallState.COMPLETED
+    assert result.calls[0].result is receipt
+    assert [event.kind for event in events] == [ToolWalEventKind.START, ToolWalEventKind.RUNNING]
+    assert caplog.text.count("tool WAL event persistence failed (end)") == 1
 
 
 def test_tool_wal_identity_does_not_change_when_worker_run_changes():
