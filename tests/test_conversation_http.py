@@ -634,6 +634,11 @@ def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> No
     done = app.history(conversation, "succeeded")
     assert len(done["messages"]) == 3
     assert len(app.calls) == int(running) + 1
+    if running:
+        events = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        turn_events = {line["event"] for line in events if line.get("turn_id") == turn["id"]}
+        assert "turn_cancelled" in turn_events
+        assert not turn_events & {"turn_completed", "turn_failed"}
 
 
 def test_cancel_before_model_admission_starts_no_call(app: Harness) -> None:
@@ -873,7 +878,16 @@ def test_total_model_deadline_visible_failure(app: Harness) -> None:
     assert data["turns"][0]["error_code"] == "model_timeout"
     assert len(data["messages"]) == 1
     assert len(app.calls) == 1
-    failure_logs = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+    deadline = time.monotonic() + 2
+    while True:
+        failure_logs = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        turn_events = [line for line in failure_logs if line.get("turn_id") == data["turns"][0]["id"]]
+        outcome = next((line for line in turn_events if line["event"] in {"turn_failed", "turn_completed", "turn_cancelled"}), None)
+        if outcome is not None or time.monotonic() >= deadline:
+            break
+        threading.Event().wait(0.05)
+    assert outcome is not None and outcome["event"] == "turn_failed", turn_events
+    assert outcome["error_code"] == "model_timeout"
     model_failure = next(line for line in failure_logs if line["event"] == "model_failed")
     assert model_failure["exception_type"] == "ModelFailure"
     assert model_failure["stack"]
@@ -1391,6 +1405,20 @@ worker.main()
     investigation = app.client.get(f"/api/investigations/{identifier}")
     assert investigation.status_code == 200
     assert investigation.json()["status"] == "queued"
+    # The legacy enqueue can commit before Harness returns; handed_off alone
+    # does not prove that the originating job delivered its ReAct checkpoint.
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        job_status, model_turn, checkpoint = conn.execute(
+            "SELECT j.status, t.model_turn, t.turn_checkpoint "
+            "FROM turns t JOIN procrastinate_jobs j ON j.id=t.job_id WHERE t.id=%s",
+            (history["turns"][0]["id"],),
+        ).fetchone()
+    assert job_status == "succeeded", app.log_text()
+    assert model_turn == 1
+    receipt = checkpoint[-1]
+    assert receipt["role"] == "tool"
+    assert receipt["tool_call_id"] == "legacy-handoff"
+    assert json.loads(receipt["content"]) == {"investigation_id": identifier, "status": "queued"}
 
 
 def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:
