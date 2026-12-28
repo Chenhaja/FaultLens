@@ -851,7 +851,9 @@ async def run() -> None:
                 if name == "ask_user":
                     if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
                         raise ModelFailure("invalid_ask_user_arguments")
-                    receipt = {"status": "question", "question_id": str(uuid4()), "question": arguments["question"], "missing_information_significance": arguments["missing_information_significance"], "call_id": call["id"]}
+                    receipt = validate_tool_call(registry, active_set, name, arguments).executor(
+                        arguments, call["id"],
+                    )
                     investigations.record_user_progress(
                         pool, identifier, model_round, call["id"], name, receipt,
                         job_id=job_id, worker_run_id=worker_run_id,
