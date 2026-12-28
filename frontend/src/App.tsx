@@ -159,6 +159,7 @@ export default function App() {
     : null;
   const active = (conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false)
     || (conversation?.supplements.some(receipt => receipt.status === 'pending_supplement') ?? false);
+  const currentTurn = [...(conversation?.turns ?? [])].reverse().find(turn => ['queued', 'running', 'cancelling'].includes(turn.status));
 
   useEffect(() => {
     let stopped = false;
@@ -706,6 +707,7 @@ export default function App() {
       <header><div><span className="eyebrow">{investigationId ? 'INVESTIGATION' : 'CONVERSATION'}</span><h1>{investigationId ? '调查详情' : directInvestigation ? '新建独立调查' : selected ? '普通会话' : '开始一次交流'}</h1></div>
         {investigationId && investigation?.conversation_id && <button className="subtle" onClick={() => select(investigation.conversation_id!)}>返回发起会话</button>}
         {investigationId && investigation && ['queued', 'running', 'recovering'].includes(investigation.status) && <button className="subtle" disabled={busy} onClick={() => void cancelInvestigation()}>取消调查</button>}
+        {selected && currentTurn && <button className="subtle" disabled={busy} onClick={() => void act('cancel_turn', currentTurn)}>取消本轮</button>}
         <button className="subtle" disabled={busy} onClick={() => { setError(''); setReload(current => current + 1); }}>重新读取</button>
       </header>
       {error && <div className="error" role="alert">{error}</div>}
