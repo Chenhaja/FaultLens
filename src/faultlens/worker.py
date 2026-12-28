@@ -506,6 +506,7 @@ async def run() -> None:
             missing_report = any(item["kind"] == "report_missing" for item in saved_data)
             repair_attempts = int(missing_report)
             model_round = claimed["model_round"]
+            normal_model_turns = 0
             handoff_attempted = False
             pending_tool_call = claimed["pending_tool_call"]
             observations_allowed = not missing_report or pending_tool_call is not None
@@ -653,6 +654,9 @@ async def run() -> None:
                         supplement_message_ids, supplement_seq, messages,
                     )
                     response = await call_investigation_model(request_view, tools=toolset)
+                    normal_model_turns += 1
+                    if normal_model_turns == 30:
+                        toolset = []
                     response, output_count = policy.process(response)
                     response = validate_response(response)
                 else:
