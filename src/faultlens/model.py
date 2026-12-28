@@ -374,7 +374,7 @@ async def _request(settings: Settings, messages: list[dict[str, Any]], tools: li
                             "response_chunks_observed": chunks,
                         })
                     try:
-                        return _assemble_stream(bytes(buffer))
+                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated)
                     except ModelFailure as exc:
                         if response_capture_path is not None:
                             captured = bytes(buffer[:RESPONSE_CAPTURE_MAX_BYTES])
