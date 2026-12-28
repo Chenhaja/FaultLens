@@ -363,6 +363,48 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
+def test_upgrade_preserves_a_legacy_handoff_without_assistant_body(app: Harness) -> None:
+    """Upgrading from before ReAct recovery keeps existing independent handoffs readable."""
+    from procrastinate.schema import SchemaManager
+
+    conversation_id, message_id, turn_id, investigation_id = (uuid4() for _ in range(4))
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version(version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for migration in sorted((ROOT / "migrations").glob("*.sql")):
+            version = int(migration.name.split("_", 1)[0])
+            if version > 34:
+                break
+            conn.execute(migration.read_text(encoding="utf-8"))
+            conn.execute("UPDATE faultlens_schema_version SET version=%s", (version,))
+        conn.execute("INSERT INTO conversations(id,next_seq) VALUES (%s,2)", (conversation_id,))
+        conn.execute(
+            "INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user','Legacy question',1)",
+            (message_id, conversation_id),
+        )
+        turn_job, investigation_job = [conn.execute(
+            "INSERT INTO procrastinate_jobs(queue_name,task_name,args) VALUES (%s,'test','{}') RETURNING id", (queue,)
+        ).fetchone()[0] for queue in ("conversations", "investigations")]
+        conn.execute(
+            "INSERT INTO turns(id,conversation_id,user_message_id,job_id,status) VALUES (%s,%s,%s,%s,'queued')",
+            (turn_id, conversation_id, message_id, turn_job),
+        )
+        conn.execute(
+            "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,job_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,'queued','[]')",
+            (investigation_id, conversation_id, message_id, turn_id, investigation_job),
+        )
+        conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s WHERE id=%s", (investigation_id, turn_id))
+
+    app.start()
+    history = app.history(str(conversation_id), "handed_off")
+    assert history["turns"][0]["investigation_id"] == str(investigation_id)
+    assert history["turns"][0]["assistant_message_id"] is None
+    assert [message["content"] for message in history["messages"]] == ["Legacy question"]
+    assert app.calls == []
+
+
 @pytest.mark.parametrize("started", [False, True], ids=["pending-task", "started-task"])
 def test_admission_commit_failure_never_sends_model_request(app: Harness, started: bool) -> None:
     """准入事务真实提交失败后，旧调用退出才允许新发送。

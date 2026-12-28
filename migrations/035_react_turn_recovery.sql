@@ -22,6 +22,6 @@ ALTER TABLE turns ADD CONSTRAINT turns_handoff_check CHECK (
     (status IN ('succeeded','handed_off')) = (assistant_message_id IS NOT NULL AND response IS NOT NULL)
     AND (status <> 'handed_off' OR investigation_id IS NOT NULL)
     AND (investigation_id IS NULL OR status IN ('succeeded','handed_off'))
-);
+) NOT VALID; -- 036 replaces and validates this check, including legacy bodyless handoffs.
 
 UPDATE faultlens_schema_version SET version=35;
