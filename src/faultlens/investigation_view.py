@@ -43,9 +43,19 @@ def deliver_turn(
     """
     investigation_id: UUID | None = None
     content = result.assistant_content.strip() if isinstance(result.assistant_content, str) else ""
-    result_payload: dict[str, Any] = {"status": result.status.value, "report": content or None}
+    legacy_response = dict(result.model_response) if result.model_response else None
+    result_payload: dict[str, Any] = legacy_response or {
+        "status": result.status.value,
+        "report": content or None,
+        "choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": content or None,
+        }}],
+    }
+    delivery_metadata = result.delivery_metadata
     if result.question_receipt is not None:
         result_payload["question_receipt"] = result.question_receipt
+    # Delivery metadata is persisted through turns.status/error_code/model_turn
+    # and turn_checkpoint, keeping the legacy model response byte-for-byte intact.
 
     with pool.connection() as conn:
         with conn.transaction():
@@ -72,7 +82,7 @@ def deliver_turn(
             # but never create messages, investigations, or active-pointer
             # changes after cancellation was accepted.
             if turn["status"] in {"cancelled", "cancelling"}:
-                late_payload = {**result_payload, "late": True}
+                late_payload = {**result_payload, "faultlens_delivery": {**delivery_metadata, "late": True}}
                 conn.execute(
                     "UPDATE turns SET response=%s,error_code=%s,error_message=%s "
                     "WHERE id=%s AND conversation_id=%s "
@@ -81,6 +91,22 @@ def deliver_turn(
                      "Turn result arrived after cancellation", turn_id, conversation_id),
                 )
                 return None
+
+            # create_investigation is a domain handoff: its executor atomically
+            # creates the queued Investigation and fences the Turn before the
+            # Harness delivery callback runs.  Persist the ReAct checkpoint here
+            # without materializing a second Investigation.
+            handed_off_id = None
+            if result.handoff is not None:
+                raw_id = result.handoff.get("investigation_id")
+                if raw_id is not None:
+                    handed_off_id = UUID(str(raw_id))
+                    conn.execute(
+                        "UPDATE turns SET turn_checkpoint=%s,model_turn=%s "
+                        "WHERE id=%s AND conversation_id=%s AND status='handed_off'",
+                        (Jsonb(messages), result.model_turn, turn_id, conversation_id),
+                    )
+                    return handed_off_id
 
             assistant_id: UUID | None = None
             if content:
