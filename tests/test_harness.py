@@ -33,3 +33,30 @@ def test_harness_does_not_deliver_or_append_when_turn_is_cancelled() -> None:
 
 def test_result_vocabulary_includes_handoff_and_failed_is_turn_scoped() -> None:
     assert {status.value for status in AgentRunStatus} == {"none", "report", "handoff", "failed"}
+
+
+def test_harness_persists_question_as_assistant_timeline_message() -> None:
+    delivered = []
+
+    async def model(messages, tools):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{"id": "q", "function": {
+                "name": "ask_user", "arguments": '{"question":"Which cluster?","missing_information_significance":"scope"}'
+            }}],
+        }}]}
+
+    async def execute(call):
+        return {"status": "question", "question_id": "q1", "question": "Which cluster?"}
+
+    async def deliver(messages, result):
+        delivered.append((messages, result))
+
+    messages = [{"role": "user", "content": "Investigate this"}]
+    result = asyncio.run(run_turn(TurnInput(
+        AgentRunInput(messages, model, tools=[{"name": "ask_user"}], execute_tool=execute), deliver,
+    )))
+
+    assert result.status is AgentRunStatus.HANDOFF
+    assert messages[-1] == {"role": "assistant", "content": "Which cluster?"}
+    assert delivered[0][0] is messages
+    assert delivered[0][1].question_receipt["question_id"] == "q1"

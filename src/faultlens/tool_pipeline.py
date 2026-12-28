@@ -162,9 +162,9 @@ def user_progress(name: str, result: Any = None) -> UserProgress | None:
         count = len(result["evidence_ids"]) if isinstance(result["evidence_ids"], list) else 1
         observation = f"已取得 {count} 份观测材料。"
         next_step = "下一步将结合这些材料与已有上下文继续判断。"
-    elif name == "ask_user" and status == "waiting_user":
+    elif name == "ask_user" and status in {"question", "waiting_user"}:
         observation = "需要的补充信息已明确。"
-        next_step = "下一步等待你的回答后继续调查。"
+        next_step = "下一步将在你的普通会话消息中开始新的调查轮次。"
     else:
         observation = "工具已返回结果。"
         next_step = "下一步将结合该结果与已有上下文继续判断。"

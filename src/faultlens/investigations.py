@@ -117,7 +117,7 @@ ASK_USER_TOOL = {
     "type": "function",
     "function": {
         "name": "ask_user",
-        "description": "当缺失的用户信息会显著影响调查目标或结论时，持久等待用户回答。说明需要什么以及缺失的影响。",
+        "description": "当缺失的用户信息会显著影响调查目标或结论时，向用户提出一个问题；用户的下一条普通会话消息将开始新的调查轮次。说明需要什么以及缺失的影响。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -131,36 +131,81 @@ ASK_USER_TOOL = {
 }
 
 
+def ask_user_receipt(arguments: dict[str, Any], call_id: str) -> dict[str, Any]:
+    """Build the safe question receipt returned through the shared Tool Pipeline."""
+    if not call_id or set(arguments) != {"question", "missing_information_significance"}:
+        raise ValueError("ask_user 参数无效")
+    if any(not isinstance(arguments[key], str) or not arguments[key].strip()
+           for key in arguments):
+        raise ValueError("ask_user 参数无效")
+    return {
+        "status": "question",
+        "question_id": str(uuid4()),
+        "question": arguments["question"],
+        "missing_information_significance": arguments["missing_information_significance"],
+        "call_id": call_id,
+    }
+def persist_question_message(pool: ConnectionPool[Any], conversation_id: UUID, investigation_id: UUID,
+                             question: str, receipt: dict[str, Any]) -> UUID:
+    """Persist an ask_user question as a formal assistant timeline message."""
+    with pool.connection() as conn:
+        with conn.transaction():
+            conversation = conn.execute(
+                "SELECT next_seq FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,),
+            ).fetchone()
+            if conversation is None:
+                raise ValueError("会话不存在")
+            existing = conn.execute(
+                "SELECT m.id FROM messages m JOIN investigations i ON i.conversation_id=m.conversation_id "
+                "WHERE i.id=%s AND m.role='assistant' AND m.content=%s ORDER BY m.seq DESC LIMIT 1",
+                (investigation_id, question),
+            ).fetchone()
+            if existing is not None:
+                return existing["id"]
+            message_id = uuid4()
+            conn.execute(
+                "INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'assistant',%s,%s)",
+                (message_id, conversation_id, question, conversation["next_seq"]),
+            )
+            conn.execute("UPDATE conversations SET next_seq=next_seq+1,active_investigation_id=%s WHERE id=%s",
+                         (investigation_id, conversation_id))
+            conn.execute(
+                "UPDATE turns SET assistant_message_id=%s,response=%s "
+                "WHERE id=(SELECT source_turn_id FROM investigations WHERE id=%s) AND status='handed_off'",
+                (message_id, Jsonb({"status": "handoff", "question_receipt": receipt}), investigation_id),
+            )
+            return message_id
+
+
 def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str,
                   significance: str, assistant_message: dict[str, Any], call_id: str, *,
                   worker_run_id: UUID | None = None) -> str:
-    """Publish the waiting question and its tool progress in one owned transaction."""
-    if not question.strip() or not significance.strip() or not call_id:
-        raise ValueError("ask_user 参数无效")
-    question_id = str(uuid4())
-    result = {"status": "waiting_user", "question_id": question_id}
+    """Persist a question handoff without entering the legacy waiting state."""
+    receipt = ask_user_receipt({
+        "question": question,
+        "missing_information_significance": significance,
+    }, call_id)
     with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT conversation_id,model_round,status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE",
+            (investigation_id, job_id),
+        ).fetchone()
+        if row is None or row["status"] != "running":
+            raise ValueError("调查执行身份已失效")
+        if row["conversation_id"] is None:
+            raise ValueError("调查交接缺少会话")
+        message_id = persist_question_message(pool, row["conversation_id"], investigation_id, question, receipt)
         with conn.transaction():
-            _require_execution_owner(conn, investigation_id, job_id, worker_run_id)
-            row = conn.execute("SELECT status,model_context,model_round FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE", (investigation_id, job_id)).fetchone()
-            if row is None or row["status"] != "running":
-                raise ValueError("调查执行身份已失效")
-            if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1", (investigation_id,)).fetchone():
-                return "supplement_pending"
-            waiting_question = {"id": question_id, "question": question, "missing_information_significance": significance, "tool_call_id": call_id}
-            context = list(row["model_context"])
-            context.append(assistant_message)
-            conn.execute("UPDATE investigations SET model_context=%s,waiting_question=%s,pending_tool_call=NULL,status='waiting_user' WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id))
             conn.execute(
                 "UPDATE investigation_tool_lifecycle SET state='completed',result=%s,updated_at=now() "
-                "WHERE investigation_id=%s AND model_round=%s "
-                "AND call_id=%s AND state IN ('pending','running','unknown')",
-                (Jsonb(result), investigation_id, row["model_round"], call_id),
+                "WHERE investigation_id=%s AND model_round=%s AND call_id=%s "
+                "AND state IN ('pending','running','unknown')",
+                (Jsonb(receipt), investigation_id, row["model_round"], call_id),
             )
-            progress = user_progress("ask_user", result)
+            progress = user_progress("ask_user", receipt)
             if progress is not None:
                 _write_result_progress(conn, investigation_id, row["model_round"], call_id, progress)
-    return question_id
+    return str(receipt["question_id"])
 
 
 def answer_question(pool: ConnectionPool[Any], task: Task[Any, Any, Any], investigation_id: UUID, question_id: str, answer: str) -> dict[str, Any]:
@@ -1061,6 +1106,7 @@ def handoff(
                 "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,%s,%s,%s,'queued',%s)",
                 (investigation_id, conversation_id, turn["user_message_id"], turn_id, uuid4(), fingerprint, job_id, Jsonb(complete_context)),
             )
+            conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))
             conn.execute(
                 "INSERT INTO investigation_reference_lineage(investigation_id,referenced_investigation_id,source_message_id) SELECT %s,investigation_id,%s FROM message_investigation_references WHERE message_id=%s",
                 (investigation_id, turn["user_message_id"], turn["user_message_id"]),
@@ -1796,7 +1842,7 @@ def tool_declarations():
 
     return (
         AgentTool("create_investigation", CREATE_INVESTIGATION_TOOL, handoff, "investigations"),
-        AgentTool("ask_user", ASK_USER_TOOL, wait_for_user, "investigations"),
+        AgentTool("ask_user", ASK_USER_TOOL, ask_user_receipt, "investigations"),
         AgentTool("submit_report", SUBMIT_REPORT_TOOL, complete, "investigations", schema_validation=False),
         AgentTool("read_context_message", READ_CONTEXT_TOOL, read_context_original, "investigations"),
         *(AgentTool(schema["function"]["name"], schema, execute_prometheus_tool, "investigations",

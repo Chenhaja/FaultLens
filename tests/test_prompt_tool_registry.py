@@ -304,7 +304,7 @@ def test_owning_domains_publish_schemas_and_real_execution_entries():
     expected = {
         investigations: {
             "create_investigation": (investigations.CREATE_INVESTIGATION_TOOL, investigations.handoff),
-            "ask_user": (investigations.ASK_USER_TOOL, investigations.wait_for_user),
+            "ask_user": (investigations.ASK_USER_TOOL, investigations.ask_user_receipt),
             "submit_report": (investigations.SUBMIT_REPORT_TOOL, investigations.complete),
             "read_context_message": (READ_CONTEXT_TOOL, investigations.read_context_original),
             **{item["function"]["name"]: (item, investigations.execute_prometheus_tool)
