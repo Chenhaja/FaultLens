@@ -41,7 +41,21 @@ class AgentRunResult:
     report: str = ""
     error_code: str | None = None
     question_receipt: dict[str, Any] | None = None
+    handoff: dict[str, Any] | None = None
+    model_response: dict[str, Any] | None = None
     model_turn: int = 0
+
+    @property
+    def delivery_metadata(self) -> dict[str, Any]:
+        """New delivery contract kept separate from the legacy model response."""
+        return {
+            "status": self.status.value,
+            "report": self.report or None,
+            "error_code": self.error_code,
+            "question_receipt": self.question_receipt,
+            "handoff": self.handoff,
+            "model_turn": self.model_turn,
+        }
 
     @property
     def assistant_content(self) -> str:
@@ -146,6 +160,15 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 for call in batch.calls:
                     runtime.messages.append({"role": "tool", "tool_call_id": call.call_id, "content": json.dumps(call.result, ensure_ascii=False)})
+                    if call.name == "create_investigation" and isinstance(call.result, dict):
+                        # The domain handoff is already persisted by its executor;
+                        # delivery only records the ReAct checkpoint for this Turn.
+                        if call.result.get("investigation_id") is not None:
+                            return AgentRunResult(
+                                AgentRunStatus.HANDOFF,
+                                handoff=dict(call.result),
+                                model_turn=model_turn,
+                            )
                     if call.name == "ask_user" and isinstance(call.result, dict):
                         receipt = dict(call.result)
                         question = receipt.get("question")
@@ -158,6 +181,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                             AgentRunStatus.HANDOFF,
                             report=question,
                             question_receipt=receipt,
+                            model_turn=model_turn,
                         )
                 continue
             content = message.get("content")
@@ -165,9 +189,9 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             if not deliverable:
                 if _has_investigation_material(runtime.messages) or not (isinstance(content, str) and content.strip()):
                     return await _handoff(runtime, model_turn)
-                return run_result(AgentRunStatus.NONE, report=content)
+                return run_result(AgentRunStatus.NONE, report=content, model_response=response)
             status = AgentRunStatus.REPORT if _has_investigation_material(runtime.messages) else AgentRunStatus.NONE
-            return run_result(status, report=content)
+            return run_result(status, report=content, model_response=response)
     except asyncio.CancelledError:
         raise
     except Exception:
