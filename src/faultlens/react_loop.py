@@ -44,39 +44,35 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     tools = runtime.tools
     try:
         for model_turn in range(runtime.max_model_turns):
-            response = await runtime.model_call(runtime.messages, tools)
+            request_tools = [] if model_turn + 1 == runtime.max_model_turns else tools
+            response = await runtime.model_call(runtime.messages, request_tools)
             choices = response.get("choices") if isinstance(response, dict) else None
             choice = choices[0] if isinstance(choices, list) and choices else None
             message = choice.get("message") if isinstance(choice, dict) else None
             if not isinstance(message, dict):
                 return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_model_response")
-            finish = choice.get("finish_reason")
-            if finish != "tool_calls":
-                content = message.get("content")
-                if not isinstance(content, str) or not content.strip():
-                    return AgentRunResult(AgentRunStatus.FAILED, error_code="empty_turn_result")
-                status = AgentRunStatus.REPORT if model_turn else AgentRunStatus.NONE
-                return AgentRunResult(status, content)
-            calls = message.get("tool_calls")
-            if model_turn + 1 == runtime.max_model_turns:
-                tools = []
+            if finish == "tool_calls":
+                if request_tools == []:
+                    return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
+                calls = message.get("tool_calls")
+                if not isinstance(calls, list) or runtime.execute_tool is None:
+                    return AgentRunResult(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
+                runtime.messages.append(message)
+                for call in calls:
+                    call_id = call.get("id") if isinstance(call, dict) else None
+                    function = call.get("function") if isinstance(call, dict) else None
+                    if not isinstance(call_id, str) or not isinstance(function, dict):
+                        return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_tool_call")
+                    try:
+                        arguments = json.loads(function.get("arguments", "{}"))
+                        if not isinstance(arguments, dict):
+                            raise ValueError
+                        result = await runtime.execute_tool({"id": call_id, "name": function.get("name"), "arguments": arguments})
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_tool_arguments")
+                    runtime.messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
                 continue
-            if not isinstance(calls, list) or runtime.execute_tool is None:
-                return AgentRunResult(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
-            runtime.messages.append(message)
-            for call in calls:
-                call_id = call.get("id") if isinstance(call, dict) else None
-                function = call.get("function") if isinstance(call, dict) else None
-                if not isinstance(call_id, str) or not isinstance(function, dict):
-                    return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_tool_call")
-                try:
-                    arguments = json.loads(function.get("arguments", "{}"))
-                    if not isinstance(arguments, dict):
-                        raise ValueError
-                    result = await runtime.execute_tool({"id": call_id, "name": function.get("name"), "arguments": arguments})
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_tool_arguments")
-                runtime.messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
+            content = message.get("content")
     except asyncio.CancelledError:
         raise
     except Exception:
