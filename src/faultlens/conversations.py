@@ -255,9 +255,17 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                 if receipt["fingerprint"] != fingerprint:
                     raise HTTPException(409, "提交身份已用于不同内容或操作")
                 return {"status": "pending_supplement", "user_message_id": receipt["user_message_id"], "investigation_id": receipt["investigation_id"]}
-            active_id = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,)).fetchone()
-            selected = conn.execute("SELECT id,status,waiting_question,model_context FROM investigations WHERE id=%s FOR UPDATE", (active_id["active_investigation_id"],)).fetchone() if active_id and active_id["active_investigation_id"] else None
-            investigation = selected if selected is not None and selected["status"] in {"running", "waiting_user"} else None
+            selected = conn.execute(
+                "SELECT i.id,i.status,i.waiting_question,i.model_context,i.job_id FROM investigations i "
+                "WHERE i.id=(SELECT active_investigation_id FROM conversations WHERE id=%s) "
+                "AND i.conversation_id=%s FOR UPDATE", (conversation_id, conversation_id),
+            ).fetchone()
+            # Only the legacy execution still accepts supplements or answers
+            # against an Investigation job. A canonical handoff owns no such job.
+            investigation = (
+                selected if selected is not None and selected["job_id"] is not None
+                and selected["status"] in {"running", "waiting_user"} else None
+            )
             if investigation_id is not None and (investigation is None or investigation["id"] != investigation_id):
                 raise HTTPException(409, "原调查已不可接纳此回答；输入未发送，请保留草稿")
             if question_id is not None and investigation_id is None:

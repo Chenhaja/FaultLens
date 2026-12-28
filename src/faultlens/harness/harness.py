@@ -67,6 +67,8 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
 
     history = await turn.context.load()
+    running = history.running_investigation
+    selected_investigation_id = running.investigation_id if running is not None else None
     prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
     messages = prepared.messages
     sensitive_processed = prepared.sensitive_processed
@@ -92,6 +94,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             turn.publish_validated(result.assistant_content)
         await turn.delivery.deliver(
             messages, result, summary=prepared.summary, sensitive_processed=sensitive_processed,
+            selected_investigation_id=selected_investigation_id,
         )
 
     return TurnInput(

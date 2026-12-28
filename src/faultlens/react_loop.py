@@ -162,8 +162,11 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 )
                 if any(call.state is CallState.FAILED for call in batch.calls):
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
+                runtime.messages.extend(
+                    {"role": "tool", "tool_call_id": call.call_id, "content": json.dumps(call.result, ensure_ascii=False)}
+                    for call in batch.calls
+                )
                 for call in batch.calls:
-                    runtime.messages.append({"role": "tool", "tool_call_id": call.call_id, "content": json.dumps(call.result, ensure_ascii=False)})
                     if call.name == "create_investigation" and isinstance(call.result, dict):
                         # The domain handoff is already persisted by its executor;
                         # delivery only records the ReAct checkpoint for this Turn.
@@ -173,20 +176,16 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                                 handoff=dict(call.result),
                                 model_turn=model_turn,
                             )
-                    if call.name == "ask_user" and isinstance(call.result, dict):
-                        receipt = dict(call.result)
-                        question = receipt.get("question")
-                        if not isinstance(question, str) or not question.strip():
-                            question = call.arguments.get("question") if isinstance(call.arguments, dict) else None
-                        if not isinstance(question, str) or not question.strip():
-                            return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
-                        receipt.setdefault("question", question)
-                        return AgentRunResult(
-                            AgentRunStatus.HANDOFF,
-                            report=question,
-                            question_receipt=receipt,
-                            model_turn=model_turn,
-                        )
+                    if call.name == "ask_user":
+                        receipt = call.result
+                        question = receipt.get("question") if isinstance(receipt, dict) else None
+                        question_id = receipt.get("question_id") if isinstance(receipt, dict) else None
+                        if (not isinstance(receipt, dict) or receipt.get("status") != "question"
+                                or not isinstance(question_id, str) or not question_id.strip()
+                                or receipt.get("call_id", call.call_id) != call.call_id
+                                or not isinstance(question, str) or not question.strip()):
+                            return run_result(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
+                        return run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
                 continue
             content = message.get("content")
             deliverable = isinstance(content, str) and bool(content.strip()) and finish not in {"length", "max_tokens"}

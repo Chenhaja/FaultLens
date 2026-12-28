@@ -37,7 +37,7 @@ class FakeDelivery:
     def __init__(self) -> None:
         self.calls = []
 
-    async def deliver(self, messages, result, *, summary, sensitive_processed) -> None:
+    async def deliver(self, messages, result, *, summary, sensitive_processed, selected_investigation_id=None) -> None:
         self.calls.append((messages, result))
 
 

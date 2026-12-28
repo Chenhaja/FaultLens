@@ -74,3 +74,56 @@ def test_harness_persists_question_as_assistant_timeline_message() -> None:
     assert messages[-1] == {"role": "assistant", "content": "Which cluster?"}
     assert delivered[0][0] is messages
     assert delivered[0][1].question_receipt["question_id"] == "q1"
+
+
+def test_question_handoff_delivers_the_entire_tool_batch() -> None:
+    delivered = []
+
+    async def model(messages, tools):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [
+                {"id": "question", "function": {"name": "ask_user", "arguments": '{"question":"Which region?"}'}},
+                {"id": "check", "function": {"name": "lookup", "arguments": "{}"}},
+            ],
+        }}]}
+
+    async def execute(call):
+        if call["name"] == "ask_user":
+            return {"status": "question", "question_id": "q1", "question": "Which region?"}
+        return {"status": "completed"}
+
+    async def deliver(messages, result):
+        delivered.extend(messages)
+
+    result = asyncio.run(run_turn(TurnInput(
+        AgentRunInput([], model, tools=[{"name": "ask_user"}, {"name": "lookup"}], execute_tool=execute), deliver,
+    )))
+
+    assert result.status is AgentRunStatus.HANDOFF
+    assert [message["tool_call_id"] for message in delivered if message["role"] == "tool"] == ["question", "check"]
+    assert delivered[-1] == {"role": "assistant", "content": "Which region?"}
+
+
+def test_rejected_question_receipt_cannot_become_a_formal_question() -> None:
+    delivered = []
+
+    async def model(messages, tools):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [
+                {"id": "q", "function": {"name": "ask_user", "arguments": '{"question":"Unaccepted question"}'}},
+            ],
+        }}]}
+
+    async def execute(call):
+        return {"status": "rejected", "error_code": "invalid_arguments"}
+
+    async def deliver(messages, result):
+        delivered.append(result)
+
+    result = asyncio.run(run_turn(TurnInput(
+        AgentRunInput([], model, tools=[{"name": "ask_user"}], execute_tool=execute), deliver,
+    )))
+    assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "invalid_question_receipt"
+    assert result.model_turn == 1
+    assert delivered[0].assistant_content == ""
