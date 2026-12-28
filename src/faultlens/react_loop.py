@@ -19,6 +19,16 @@ from faultlens.tool_pipeline import (
 
 
 MAX_MODEL_TURNS = 30
+_REPORT_REQUEST = (
+    "Tools are unavailable. Write the final investigation report in the assistant response using only available "
+    "material. State the scope, impact, evidence and conclusions, alternatives, unknowns, risks, and next steps."
+)
+_HANDOFF_REQUEST = (
+    "The final investigation report could not be delivered. Tools are unavailable. Write a brief handoff "
+    "summarizing the available evidence, remaining uncertainties, and the next useful steps."
+)
+_HANDOFF_FAILURE = "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
+_UNDELIVERABLE_REPORT_ERRORS = {"invalid_model_response", "response_limit"}
 
 
 class AgentRunStatus(str, Enum):
@@ -44,6 +54,7 @@ class AgentRunResult:
     handoff: dict[str, Any] | None = None
     model_response: dict[str, Any] | None = None
     model_turn: int = 0
+    failure_message: str | None = None
 
     @property
     def delivery_metadata(self) -> dict[str, Any]:
@@ -84,6 +95,7 @@ class AgentRunInput:
     worker_run_id: str | None = None
     model_turn_start: int = 0
     recovery_count: int = 0
+    recovered_tool_work: bool = False
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -100,25 +112,31 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     """
     tools = runtime.tools
     model_turn = runtime.model_turn_start
+    has_investigation_material = runtime.recovered_tool_work
+
     def run_result(status: AgentRunStatus, **kwargs: Any) -> AgentRunResult:
         return AgentRunResult(status, model_turn=model_turn, **kwargs)
 
     try:
         while model_turn < runtime.max_model_turns:
             model_turn += 1
-            request_tools = [] if model_turn == runtime.max_model_turns else tools
-            response = await runtime.model_call(runtime.messages, request_tools)
-            choices = response.get("choices") if isinstance(response, dict) else None
-            choice = choices[0] if isinstance(choices, list) and choices else None
-            message = choice.get("message") if isinstance(choice, dict) else None
-            if not isinstance(message, dict):
-                if request_tools == [] and _has_investigation_material(runtime.messages):
+            final_round = model_turn == runtime.max_model_turns
+            request_tools = [] if final_round else tools
+            request_messages = _with_instruction(runtime.messages, _REPORT_REQUEST) if final_round else runtime.messages
+            try:
+                response = await runtime.model_call(request_messages, request_tools)
+            except ModelFailure as exc:
+                if (final_round or (request_tools == [] and has_investigation_material)) and exc.code in _UNDELIVERABLE_REPORT_ERRORS:
+                    return await _handoff(runtime, model_turn)
+                raise
+            message, finish = _assistant_response(response)
+            if request_tools == [] and _returns_tools(message, finish):
+                return run_result(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
+            if message is None:
+                if final_round or (request_tools == [] and has_investigation_material):
                     return await _handoff(runtime, model_turn)
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
-            finish = choice.get("finish_reason") if isinstance(choice, dict) else None
             if finish == "tool_calls":
-                if request_tools == []:
-                    return run_result(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
                 raw_calls = message.get("tool_calls")
                 if not isinstance(raw_calls, list) or runtime.execute_tool is None:
                     return run_result(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
@@ -187,14 +205,14 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                             question_receipt=receipt,
                             model_turn=model_turn,
                         )
+                has_investigation_material |= bool(batch.calls)
                 continue
-            content = message.get("content")
-            deliverable = isinstance(content, str) and bool(content.strip()) and finish not in {"length", "max_tokens"}
-            if not deliverable:
-                if _has_investigation_material(runtime.messages) or not (isinstance(content, str) and content.strip()):
+            content = _completed_text(message, finish)
+            if content is None:
+                if final_round or has_investigation_material or (finish == "stop" and not _returns_tools(message, finish)):
                     return await _handoff(runtime, model_turn)
-                return run_result(AgentRunStatus.NONE, report=content, model_response=response)
-            status = AgentRunStatus.REPORT if _has_investigation_material(runtime.messages) else AgentRunStatus.NONE
+                return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
+            status = AgentRunStatus.REPORT if has_investigation_material else AgentRunStatus.NONE
             return run_result(status, report=content, model_response=response)
     except asyncio.CancelledError:
         raise
@@ -207,19 +225,49 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     return run_result(AgentRunStatus.FAILED, error_code="max_model_turns_exhausted")
 
 
-def _has_investigation_material(messages: list[dict[str, Any]]) -> bool:
-    return any(item.get("role") == "tool" for item in messages)
+def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+    """Insert request-only guidance among the system layers, not in the checkpoint."""
+    system_end = next((index for index, item in enumerate(messages) if item.get("role") != "system"), len(messages))
+    return [*messages[:system_end], {"role": "system", "content": instruction}, *messages[system_end:]]
+
+
+def _assistant_response(response: Any) -> tuple[dict[str, Any] | None, Any]:
+    choices = response.get("choices") if isinstance(response, dict) else None
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return None, None
+    choice = choices[0]
+    message = choice.get("message")
+    return (message if isinstance(message, dict) else None), choice.get("finish_reason")
+
+
+def _returns_tools(message: dict[str, Any] | None, finish: Any) -> bool:
+    return finish == "tool_calls" or bool(message and (message.get("tool_calls") or message.get("function_call")))
+
+
+def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
+    if finish != "stop" or message.get("role") != "assistant" or message.get("refusal") or _returns_tools(message, finish):
+        return None
+    content = message.get("content")
+    return content if isinstance(content, str) and content.strip() else None
 
 
 async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     """Make the single permitted no-tools compensation request."""
-    response = await runtime.model_call(runtime.messages, [])
-    choices = response.get("choices") if isinstance(response, dict) else None
-    choice = choices[0] if isinstance(choices, list) and choices else None
-    message = choice.get("message") if isinstance(choice, dict) else None
-    if not isinstance(message, dict) or choice.get("finish_reason") == "tool_calls":
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled" if isinstance(message, dict) and choice.get("finish_reason") == "tool_calls" else "handoff_failed", model_turn=model_turn)
-    content = message.get("content")
-    if not isinstance(content, str) or not content.strip() or choice.get("finish_reason") in {"length", "max_tokens"}:
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="handoff_failed", model_turn=model_turn)
+    def failed(code: str) -> AgentRunResult:
+        return AgentRunResult(
+            AgentRunStatus.FAILED, error_code=code, model_turn=model_turn, failure_message=_HANDOFF_FAILURE,
+        )
+
+    try:
+        response = await runtime.model_call(_with_instruction(runtime.messages, _HANDOFF_REQUEST), [])
+    except ModelFailure as exc:
+        if exc.code == "context_cancelled":
+            raise
+        return failed(exc.code)
+    message, finish = _assistant_response(response)
+    if _returns_tools(message, finish):
+        return failed("tools_returned_when_disabled")
+    content = _completed_text(message, finish) if message is not None else None
+    if content is None:
+        return failed("handoff_failed")
     return AgentRunResult(AgentRunStatus.HANDOFF, report=content, model_turn=model_turn)

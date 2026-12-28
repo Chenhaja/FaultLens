@@ -149,6 +149,23 @@ def test_registry_is_declarative_and_toolset_gates_calls():
     assert called == []
 
 
+def test_legacy_investigation_advertises_its_structured_report_without_changing_canonical_policy():
+    from faultlens.investigations import SUBMIT_REPORT_TOOL
+    from faultlens.tool_registry import build_default_registry
+
+    registry = build_default_registry()
+    user = {"role": "user", "content": "Why was the API slow?"}
+    legacy_prompt = render_production_request([user], investigation=True, legacy_report=True)
+    canonical_prompt = render_production_request([user], investigation=True)
+
+    legacy_tools = toolset_for_schemas("legacy_investigation", [SUBMIT_REPORT_TOOL])
+    assert legacy_tools.schemas(registry) == [SUBMIT_REPORT_TOOL]
+    assert "Submit one complete report via submit_report" in legacy_prompt[1]["content"]
+    assert "directly in the assistant" in canonical_prompt[1]["content"]
+    with pytest.raises(ValueError, match="outside ToolSet investigation"):
+        toolset_for_schemas("investigation", [SUBMIT_REPORT_TOOL])
+
+
 def test_rcaeval_toolset_is_exactly_case_tools_plus_report():
     from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
 

@@ -364,6 +364,62 @@ def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.Mon
     assert received == [request]
 
 
+@pytest.mark.parametrize("finish, content", [("length", "Partial report"), ("stop", "")], ids=["truncated", "empty"])
+def test_report_adapter_compensates_once_without_relaxing_per_call_output_limit(
+    monkeypatch: pytest.MonkeyPatch, finish: str, content: str,
+) -> None:
+    import json
+    from faultlens.harness import TurnInput, run_turn
+    from faultlens.react_loop import AgentRunInput, AgentRunStatus
+    from test_conversation_http import stream_reply
+
+    settings = Settings(
+        dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
+        thinking="disabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
+        max_input=16384, max_context=65536, max_response=65536, max_input_tokens=4096,
+        max_output_tokens=128, model_context_tokens=8192, token_reserve=32, token_counter=load_tokenizer(DATA),
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
+    )
+    replies = iter([
+        {"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": content}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Please check upstream latency next."}}]},
+    ])
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(stream_reply(next(replies))))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    async def model(messages, tools):
+        return await complete(settings, messages, tools=tools, allow_truncated=True)
+
+    delivered = []
+
+    async def deliver(messages, result):
+        delivered.extend(messages)
+
+    messages = [{"role": "user", "content": "Investigate upstream latency."}]
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, model_turn_start=29), deliver)))
+    assert result.status is AgentRunStatus.HANDOFF
+    assert result.report == "Please check upstream latency next."
+    assert result.model_turn == 30
+    assert [(request["tools"], request["max_tokens"]) for request in requests] == [([], 128), ([], 128)]
+    final_prompt, handoff_prompt = [request["messages"][0] for request in requests]
+    assert final_prompt["role"] == handoff_prompt["role"] == "system"
+    assert "final investigation report" in final_prompt["content"]
+    assert "brief handoff" in handoff_prompt["content"]
+    assert delivered == [
+        {"role": "user", "content": "Investigate upstream latency."},
+        {"role": "assistant", "content": "Please check upstream latency next."},
+    ]
+
+
 def test_evaluator_final_report_wire_overhead_uses_separate_bounded_limit(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """SSE framing can exceed the ordinary byte cap even with small report arguments."""
     import json

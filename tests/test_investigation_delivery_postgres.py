@@ -1,6 +1,7 @@
 """PostgreSQL seam tests for ReAct Turn delivery."""
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,10 +17,11 @@ from procrastinate.schema import SchemaManager
 
 from faultlens import migrate
 from faultlens.db import create_pool
+from faultlens.harness import TurnInput, run_turn
 from faultlens.investigation_view import investigation_view
 from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports, detail
 from faultlens.persistence.postgres.conversation_repository import deliver_turn, running_investigation_context
-from faultlens.react_loop import AgentRunResult, AgentRunStatus
+from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
 
 ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get(
@@ -135,11 +137,31 @@ def test_report_is_readable_from_the_investigation_view(delivery_db) -> None:
     conversation_id, _, turn_id = _seed_turn(delivery_db)
     body = "## API outage\nThe upstream response timed out."
 
-    investigation_id = deliver_turn(
-        delivery_db, conversation_id, turn_id, [],
-        AgentRunResult(AgentRunStatus.REPORT, report=body, model_turn=2),
-    )
+    messages = [{"role": "user", "content": "Why did the API time out?"}]
 
+    async def model(history, tools):
+        if history[-1]["role"] == "user":
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "trace", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            }}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": body}}]}
+
+    async def lookup(call):
+        return {"status": "success", "observation": "Upstream timeout"}
+
+    investigation_id = None
+
+    async def deliver(history, result):
+        nonlocal investigation_id
+        investigation_id = deliver_turn(delivery_db, conversation_id, turn_id, history, result)
+
+    result = asyncio.run(run_turn(TurnInput(
+        AgentRunInput(messages, model, tools=[{"name": "lookup"}], execute_tool=lookup), deliver,
+    )))
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+    assert result.report == body
+    assert investigation_id is not None
     view = investigation_view(delivery_db, investigation_id)
     assert view["status"] == "completed"
     assert view["display_name"] == "API outage"
@@ -212,6 +234,78 @@ def test_follow_up_handoff_and_report_share_the_original_investigation(delivery_
         assert turn["status"] == "succeeded"
         assert _row(delivery_db, "SELECT investigation_id FROM turns WHERE id=%s", (turn["id"],))["investigation_id"] is None
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == investigation_id
+
+
+def test_reply_using_inherited_tool_history_does_not_complete_running_investigation(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more evidence"),
+    )
+    _, _, followup = _seed_turn(delivery_db, conversation, content="What does that observation mean?")
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "old", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "old", "content": '{"latency_ms":500}'},
+        {"role": "user", "content": "What does that observation mean?"},
+    ]
+
+    async def model(messages, tools):
+        assert messages[-2]["content"] == '{"latency_ms":500}'
+        return {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "The request took half a second.",
+        }}]}
+
+    async def deliver(messages, result):
+        deliver_turn(delivery_db, conversation, followup, messages, result)
+
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(history, model), deliver)))
+    assert result.status is AgentRunStatus.NONE
+    assert result.assistant_content == "The request took half a second."
+    view = investigation_view(delivery_db, investigation)
+    assert view["status"] == "running"
+    assert [turn["id"] for turn in view["turns"]] == [origin]
+
+
+@pytest.mark.parametrize("compensation", [
+    pytest.param({"finish_reason": "stop", "message": {"role": "assistant", "content": ""}}, id="empty"),
+    pytest.param({"finish_reason": "max_tokens", "message": {"role": "assistant", "content": "Partial summary"}}, id="truncated"),
+    pytest.param({"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "Not a handoff", "tool_calls": [{"id": "forbidden"}],
+    }}, id="unexpected-tool"),
+])
+def test_final_report_compensation_failures_are_view_metadata_not_assistant_messages(delivery_db, compensation) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need evidence"),
+    )
+    _, _, followup = _seed_turn(delivery_db, conversation, content="Continue the investigation")
+    replies = iter([
+        {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Incomplete final"}}]},
+        {"choices": [compensation]},
+    ])
+    requests = []
+    messages = [{"role": "user", "content": "Continue the investigation"}]
+
+    async def model(history, tools):
+        requests.append((list(history), tools))
+        return next(replies)
+
+    async def deliver(history, result):
+        deliver_turn(delivery_db, conversation, followup, history, result)
+
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, max_model_turns=1), deliver)))
+    assert result.status is AgentRunStatus.FAILED
+    assert result.report == ""
+    assert result.model_turn == 1
+    assert [tools for _, tools in requests] == [[], []]
+    assert [item["role"] for item in messages] == ["user"]
+    view = investigation_view(delivery_db, investigation)
+    assert view["status"] == "running"
+    assert view["report"] is None
+    failed = view["turns"][-1]
+    assert (failed["id"], failed["result_type"], failed["assistant_content"]) == (followup, "failed", None)
+    assert failed["error_message"] == "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
 
 
 def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db) -> None:
