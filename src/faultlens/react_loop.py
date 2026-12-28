@@ -44,6 +44,7 @@ class AgentRunResult:
     handoff: dict[str, Any] | None = None
     model_response: dict[str, Any] | None = None
     model_turn: int = 0
+    preserve_checkpoint: bool = False
 
     @property
     def delivery_metadata(self) -> dict[str, Any]:
@@ -84,6 +85,7 @@ class AgentRunInput:
     worker_run_id: str | None = None
     model_turn_start: int = 0
     recovery_count: int = 0
+    recovered_tool_work: bool = False
 
     @property
     def execution_generation(self) -> tuple[str, int]:
