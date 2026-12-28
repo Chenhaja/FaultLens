@@ -202,7 +202,7 @@ def deliver_turn(
                 )
 
             elif result.status is AgentRunStatus.FAILED:
-                error_message = (
+                error_message = result.failure_message or (
                     f"处理失败，未保存助手回答（{result.error_code}）"
                     if owner is not None else "Turn failed"
                 )
