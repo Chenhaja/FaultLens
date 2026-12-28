@@ -169,3 +169,94 @@ def test_tool_execution_failure_is_failed_turn_not_investigation_transition() ->
 
     assert result.status is AgentRunStatus.FAILED
     assert result.error_code == "turn_execution_failed"
+
+
+def test_report_is_assistant正文_and_toolset_is_closed_on_thirtieth_model_turn() -> None:
+    requests = []
+    executions = []
+
+    async def model(messages, tools):
+        requests.append(tools)
+        if len(requests) < 30:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": str(len(requests)), "function": {"name": "lookup", "arguments": "{}"}}],
+            }}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Final report正文"}}]}
+
+    async def execute(call):
+        executions.append(call)
+        return {"status": "success"}
+
+    result = asyncio.run(react_loop(AgentRunInput([], model, tools=[{"name": "lookup"}], execute_tool=execute)))
+
+    assert result.status is AgentRunStatus.REPORT
+    assert result.report == "Final report正文"
+    assert result.assistant_content == result.report
+    assert len(requests) == 30
+    assert all(requests[index] == [{"name": "lookup"}] for index in range(29))
+    assert requests[-1] == []
+    assert len(executions) == 29
+
+
+def test_tools_returned_when_tools_are_disabled_are_protocol_errors_without_execution() -> None:
+    executed = []
+
+    async def model(messages, tools):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{"id": "bad", "function": {"name": "lookup", "arguments": "{}"}}],
+        }}]}
+
+    async def execute(call):
+        executed.append(call)
+
+    result = asyncio.run(react_loop(AgentRunInput([], model, tools=[{"name": "lookup"}], execute_tool=execute, max_model_turns=1)))
+
+    assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "tools_returned_when_disabled"
+    assert executed == []
+
+
+def test_truncated_final_report_gets_one_successful_handoff() -> None:
+    requests = []
+
+    async def model(messages, tools):
+        requests.append(tools)
+        if len(requests) == 1:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}],
+            }}]}
+        if len(requests) == 2:
+            return {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "partial"}}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "handoff report"}}]}
+
+    async def execute(call):
+        return {"status": "success"}
+
+    result = asyncio.run(react_loop(AgentRunInput([], model, tools=[{"name": "lookup"}], execute_tool=execute)))
+
+    assert result.status is AgentRunStatus.HANDOFF
+    assert result.report == "handoff report"
+    assert requests == [[{"name": "lookup"}], [{"name": "lookup"}], []]
+
+
+def test_unavailable_handoff_is_failed_and_never_retried() -> None:
+    calls = []
+
+    async def model(messages, tools):
+        calls.append(tools)
+        if len(calls) == 1:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}],
+            }}]}
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{"id": "bad", "function": {"name": "lookup", "arguments": "{}"}}],
+        }}]}
+
+    async def execute(call):
+        return {"status": "success"}
+
+    result = asyncio.run(react_loop(AgentRunInput([], model, tools=[{"name": "lookup"}], execute_tool=execute, max_model_turns=2)))
+
+    assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "tools_returned_when_disabled"
+    assert calls == [[{"name": "lookup"}], []]

@@ -474,7 +474,7 @@ async def run() -> None:
             for item in saved_data:
                 item["data"], data_count = policy.process(item["data"])
                 input_count += data_count
-            toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL, investigations.SUBMIT_REPORT_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_REPORT_TOOL]
+            toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL]
             historical_mappings: list[dict[str, Any]] = []
             historical_observations: list[dict[str, Any]] = []
             configured_connections = {value for value in (settings.tempo_url, settings.prometheus_url, settings.loki_url) if value}
@@ -506,6 +506,8 @@ async def run() -> None:
             missing_report = any(item["kind"] == "report_missing" for item in saved_data)
             repair_attempts = int(missing_report)
             model_round = claimed["model_round"]
+            normal_model_turns = 0
+            handoff_attempted = False
             pending_tool_call = claimed["pending_tool_call"]
             observations_allowed = not missing_report or pending_tool_call is not None
             supplement_seq = claimed["supplement_seq"]
@@ -531,9 +533,8 @@ async def run() -> None:
             ).schemas(tool_registry))
 
             def report_repair_tools() -> list[dict[str, Any]]:
-                observations = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES) | {"tcp_tls_check", "http_health_check"}
-                reads = {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}
-                return [tool for tool in toolset if tool["function"]["name"] not in observations - reads]
+                """Converge with no production tools; report is assistant正文."""
+                return []
 
             async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
                 """Admit under the cancellation gate; stop the local HTTP task promptly."""
@@ -653,6 +654,9 @@ async def run() -> None:
                         supplement_message_ids, supplement_seq, messages,
                     )
                     response = await call_investigation_model(request_view, tools=toolset)
+                    normal_model_turns += 1
+                    if normal_model_turns == 30:
+                        toolset = []
                     response, output_count = policy.process(response)
                     response = validate_response(response)
                 else:
@@ -663,11 +667,11 @@ async def run() -> None:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
                     return
                 if response["choices"][0]["finish_reason"] != "tool_calls":
-                    if repair_attempts:
+                    if handoff_attempted:
                         raise ModelFailure("missing_agent_report")
-                    repair_attempts = 1
+                    handoff_attempted = True
                     observations_allowed = False
-                    toolset = report_repair_tools()
+                    toolset = []
                     messages.extend([
                         response["choices"][0]["message"],
                         {"runtime_data": missing_report_event()},

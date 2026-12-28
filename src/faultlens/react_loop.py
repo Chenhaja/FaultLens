@@ -30,12 +30,22 @@ class AgentRunStatus(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class AgentRunResult:
-    """Result of one Turn; failed means undelivered, not Investigation failure."""
+    """Result of one Turn; failed means undelivered, not Investigation failure.
+
+    ``report`` is the assistant正文 delivered by the ReAct loop.  It is kept
+    separate from tool payloads so production reporting never depends on a
+    structured report tool contract.
+    """
 
     status: AgentRunStatus
-    assistant_content: str = ""
+    report: str = ""
     error_code: str | None = None
     question_receipt: dict[str, Any] | None = None
+
+    @property
+    def assistant_content(self) -> str:
+        """Compatibility name for delivery callers; ownership remains ``report``."""
+        return self.report
 
 
 ModelCall = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Awaitable[dict[str, Any]]]
@@ -60,16 +70,25 @@ class AgentRunInput:
 
 
 async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
-    """Run model/tool steps against Harness-owned in-memory messages."""
+    """Run model/tool steps against Harness-owned in-memory messages.
+
+    The final normal model turn is always a tools=[] request.  A non-empty
+    assistant正文 after tool work is the report; an empty, truncated, or
+    unavailable final response gets exactly one tools=[] handoff request.
+    """
     tools = runtime.tools
     try:
-        for model_turn in range(runtime.max_model_turns):
-            request_tools = [] if model_turn + 1 == runtime.max_model_turns else tools
+        model_turn = 0
+        while model_turn < runtime.max_model_turns:
+            model_turn += 1
+            request_tools = [] if model_turn == runtime.max_model_turns else tools
             response = await runtime.model_call(runtime.messages, request_tools)
             choices = response.get("choices") if isinstance(response, dict) else None
             choice = choices[0] if isinstance(choices, list) and choices else None
             message = choice.get("message") if isinstance(choice, dict) else None
             if not isinstance(message, dict):
+                if request_tools == [] and _has_investigation_material(runtime.messages):
+                    return await _handoff(runtime)
                 return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_model_response")
             finish = choice.get("finish_reason") if isinstance(choice, dict) else None
             if finish == "tool_calls":
@@ -131,24 +150,33 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         )
                 continue
             content = message.get("content")
-            if not isinstance(content, str) or not content.strip():
-                if runtime.messages and any(item.get("role") == "tool" for item in runtime.messages):
-                    return AgentRunResult(AgentRunStatus.FAILED, error_code="empty_report")
-                handoff_response = await runtime.model_call(runtime.messages, [])
-                handoff_choices = handoff_response.get("choices") if isinstance(handoff_response, dict) else None
-                handoff_choice = handoff_choices[0] if isinstance(handoff_choices, list) and handoff_choices else None
-                handoff_finish = handoff_choice.get("finish_reason") if isinstance(handoff_choice, dict) else None
-                handoff_message = handoff_choice.get("message") if isinstance(handoff_choice, dict) else None
-                if handoff_finish == "tool_calls":
-                    return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
-                handoff_content = handoff_message.get("content") if isinstance(handoff_message, dict) else None
-                if isinstance(handoff_content, str) and handoff_content.strip():
-                    return AgentRunResult(AgentRunStatus.HANDOFF, assistant_content=handoff_content)
-                return AgentRunResult(AgentRunStatus.FAILED, error_code="empty_final_content")
-            status = AgentRunStatus.REPORT if any(item.get("role") == "tool" for item in runtime.messages) else AgentRunStatus.NONE
-            return AgentRunResult(status, assistant_content=content)
+            deliverable = isinstance(content, str) and bool(content.strip()) and finish not in {"length", "max_tokens"}
+            if not deliverable:
+                if _has_investigation_material(runtime.messages) or not (isinstance(content, str) and content.strip()):
+                    return await _handoff(runtime)
+                return AgentRunResult(AgentRunStatus.NONE, report=content)
+            status = AgentRunStatus.REPORT if _has_investigation_material(runtime.messages) else AgentRunStatus.NONE
+            return AgentRunResult(status, report=content)
     except asyncio.CancelledError:
         raise
     except Exception:
         return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_execution_failed")
     return AgentRunResult(AgentRunStatus.FAILED, error_code="max_model_turns_exhausted")
+
+
+def _has_investigation_material(messages: list[dict[str, Any]]) -> bool:
+    return any(item.get("role") == "tool" for item in messages)
+
+
+async def _handoff(runtime: AgentRunInput) -> AgentRunResult:
+    """Make the single permitted no-tools compensation request."""
+    response = await runtime.model_call(runtime.messages, [])
+    choices = response.get("choices") if isinstance(response, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    message = choice.get("message") if isinstance(choice, dict) else None
+    if not isinstance(message, dict) or choice.get("finish_reason") == "tool_calls":
+        return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled" if isinstance(message, dict) and choice.get("finish_reason") == "tool_calls" else "handoff_failed")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip() or choice.get("finish_reason") in {"length", "max_tokens"}:
+        return AgentRunResult(AgentRunStatus.FAILED, error_code="handoff_failed")
+    return AgentRunResult(AgentRunStatus.HANDOFF, report=content)

@@ -59,9 +59,10 @@ def deliver_turn(
                 conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'assistant',%s,%s)", (assistant_id, conversation_id, content, seq))
                 conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
             status = "failed" if result.status is AgentRunStatus.FAILED else "succeeded"
+            result_payload = {"status": result.status.value, "report": content}
             conn.execute(
                 "UPDATE turns SET status=%s,response=%s,assistant_message_id=%s,error_code=%s,error_message=%s WHERE id=%s",
-                (status, Jsonb({"status": result.status.value, "content": content}) if status == "succeeded" else None,
+                (status, Jsonb(result_payload) if status == "succeeded" else None,
                  assistant_id if status == "succeeded" else None,
                  result.error_code, "Turn failed" if status == "failed" else None, turn_id),
             )
@@ -82,6 +83,7 @@ def deliver_turn(
                          "completed" if result.status is AgentRunStatus.REPORT else "running", Jsonb(messages), _display_name(content, fallback)),
                     )
                     conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))
+                conn.execute("UPDATE turns SET investigation_id=%s,status='handed_off' WHERE id=%s AND %s='handoff'", (investigation_id, turn_id, result.status.value))
                 conn.execute("INSERT INTO investigation_turns(investigation_id,turn_id,conversation_id,result_type) VALUES (%s,%s,%s,%s)", (investigation_id, turn_id, conversation_id, result.status.value))
             elif result.status is AgentRunStatus.FAILED and active is not None and active["status"] == "running":
                 investigation_id = active["id"]
