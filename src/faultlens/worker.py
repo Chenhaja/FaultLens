@@ -748,22 +748,41 @@ async def run() -> None:
                 if name == "ask_user":
                     if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
                         raise ModelFailure("invalid_ask_user_arguments")
-                    receipt = validate_tool_call(registry, active_set, name, arguments).executor(
-                        arguments, call["id"],
-                    )
-                    investigations.record_user_progress(
-                        pool, identifier, model_round, call["id"], name, receipt,
-                        job_id=job_id, worker_run_id=worker_run_id,
-                    )
-                    messages = tool_result_transition(messages, agent_message, call["id"], receipt)
+                    # This queue still owns the legacy wait/answer transaction.
+                    # Canonical ask_user stays a receipt handled by ReAct Turn delivery.
+                    late_supplements = unrepresented_supplements(messages)
+                    if not late_supplements:
+                        question_result = investigations.wait_for_user(
+                            pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"],
+                            agent_message, call["id"], worker_run_id=worker_run_id,
+                        )
+                        if question_result != "supplement_pending":
+                            logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
+                            return
+                        investigations.record_user_progress(
+                            pool, identifier, model_round, call["id"], name, {"status": "question_deferred"},
+                            job_id=job_id, worker_run_id=worker_run_id,
+                        )
+                        late_supplements = unrepresented_supplements(messages)
+                        if not late_supplements:
+                            raise ModelFailure("pending_supplement_not_loaded")
+                    messages = tool_result_transition(messages, agent_message, call["id"], {
+                        "status": "question_deferred", "reason": "新补充到达，先交由 Agent 纳入判断",
+                    })
+                    safe_supplements, supplement_count = policy.process([
+                        {"role": item["role"], "content": item["content"]} for item in late_supplements
+                    ])
+                    for safe_supplement, original in zip(safe_supplements, late_supplements):
+                        safe_supplement["id"] = str(original["user_message_id"])
+                    messages.extend(safe_supplements)
+                    input_count += supplement_count
+                    supplement_seq = max(item["seq"] for item in late_supplements)
                     investigations.save_tool_transition(
-                        pool, identifier, job_id, messages, call["id"], supplement_seq,
-                        lifecycle_state="completed", lifecycle_result=receipt,
-                        worker_run_id=worker_run_id,
+                        pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id,
                     )
                     pending_tool_call = None
                     model_round += 1
-                    return
+                    continue
                 if name == "http_health_check":
                     if not observations_allowed:
                         raise ModelFailure("observation_not_allowed")

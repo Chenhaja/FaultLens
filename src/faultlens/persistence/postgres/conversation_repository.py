@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from faultlens.investigation_title import investigation_display_name
-from faultlens.persistence.contracts.conversation_repository import ConversationHistory
+from faultlens.persistence.contracts.conversation_repository import ConversationHistory, RunningInvestigationContext
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
 
@@ -24,6 +24,16 @@ class PostgresConversationRepository:
 
     async def load(self) -> ConversationHistory:
         with self.pool.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            running = _running_investigation(conn, self.conversation_id)
+            evidence = conn.execute(
+                "SELECT e.id AS evidence_id,e.source,e.completeness,e.observed_at "
+                "FROM investigation_turns it JOIN turn_evidence e "
+                "ON e.conversation_id=it.conversation_id AND e.turn_id=it.turn_id "
+                "WHERE it.conversation_id=%s AND it.investigation_id=%s "
+                "ORDER BY e.observed_at DESC NULLS LAST,e.id LIMIT 20",
+                (self.conversation_id, running["id"]),
+            ).fetchall() if running is not None else []
             rows = conn.execute(
                 "SELECT id,role,content FROM messages WHERE conversation_id=%s ORDER BY seq",
                 (self.conversation_id,),
@@ -47,27 +57,39 @@ class PostgresConversationRepository:
                 "message_id": str(row["message_id"]), "investigation_id": str(row["investigation_id"]),
                 "status": row["status"], "report_id": str(row["report_id"]), "report": row["report"],
             } for row in referenced],
+            RunningInvestigationContext(running["id"], running["source_message_id"], [{
+                "evidence_id": str(row["evidence_id"]), "source": row["source"],
+                "completeness": row["completeness"],
+                "observed_at": row["observed_at"].isoformat() if row["observed_at"] else None,
+            } for row in evidence]) if running is not None else None,
         )
 
     async def deliver(
         self, messages: list[dict[str, Any]], result: AgentRunResult, *,
         summary: dict[str, Any] | None, sensitive_processed: bool,
+        selected_investigation_id: UUID | None = None,
     ) -> None:
         await asyncio.to_thread(
             deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
             owner=(self.attempt_id, self.worker_run_id), summary=summary,
-            sensitive_processed=sensitive_processed,
+            sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
         )
 
 
+def _running_investigation(conn: Any, conversation_id: UUID) -> dict[str, Any] | None:
+    return conn.execute(
+        "SELECT i.id,i.source_message_id FROM conversations c JOIN investigations i "
+        "ON i.id=c.active_investigation_id AND i.conversation_id=c.id "
+        "WHERE c.id=%s AND i.status='running' AND i.job_id IS NULL "
+        "AND EXISTS (SELECT 1 FROM investigation_turns it WHERE it.conversation_id=c.id "
+        "AND it.investigation_id=i.id AND it.turn_id=i.source_turn_id)", (conversation_id,),
+    ).fetchone()
+
+
 def running_investigation_context(pool: ConnectionPool[Any], conversation_id: UUID) -> UUID | None:
-    """Read the active running candidate; delivery must recheck under lock."""
+    """Read the active canonical candidate; a Turn's result may or may not link it."""
     with pool.connection() as conn:
-        row = conn.execute(
-            "SELECT i.id FROM conversations c JOIN investigations i "
-            "ON i.id=c.active_investigation_id AND i.conversation_id=c.id "
-            "WHERE c.id=%s AND i.status='running'", (conversation_id,),
-        ).fetchone()
+        row = _running_investigation(conn, conversation_id)
     return row["id"] if row is not None else None
 
 
@@ -75,10 +97,12 @@ def deliver_turn(
     pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID,
     messages: list[dict[str, Any]], result: AgentRunResult, *,
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
-    sensitive_processed: bool = False,
+    sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
 ) -> UUID | None:
     """Atomically persist one Turn and any Investigation materialization.
 
+    ``selected_investigation_id`` is the snapshot chosen before model work.
+    A result cannot inherit a different Investigation at delivery time.
     The origin keeps the legacy handoff representation. Continuations use
     ``investigation_turns`` because the legacy pointer requires the immutable
     source user message, not the continuation's own user message.
@@ -170,6 +194,33 @@ def deliver_turn(
 
             if turn["status"] != ("running" if owner is not None else "queued"):
                 return None
+            is_investigation_result = result.status in {AgentRunStatus.REPORT, AgentRunStatus.HANDOFF}
+            active = None
+            if result.status is not AgentRunStatus.NONE:
+                current = conn.execute(
+                    "SELECT id,status,job_id,source_turn_id FROM investigations WHERE conversation_id=%s "
+                    "AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE",
+                    (conversation_id,),
+                ).fetchone()
+                if (current is not None and current["id"] == conversation["active_investigation_id"]
+                        == selected_investigation_id and current["status"] == "running"
+                        and current["job_id"] is None):
+                    active = current
+                # The conversation and Turn are locked. Never rebind a stale
+                # result or replace an Investigation opened after selection.
+                if is_investigation_result and active is None and (
+                    selected_investigation_id is not None or current is not None
+                ):
+                    late = {"faultlens_delivery": {
+                        "status": result.status.value, "late": True, "model_turn": result.model_turn,
+                    }}
+                    conn.execute(
+                        "UPDATE turns SET status='failed',response=%s,error_code='investigation_context_stale',"
+                        "error_message=%s,model_turn=%s WHERE id=%s AND conversation_id=%s",
+                        (Jsonb(late), "调查上下文已更新，未交付本轮调查结果", result.model_turn, turn_id, conversation_id),
+                    )
+                    return None
+
             if summary is not None and result.status is not AgentRunStatus.FAILED:
                 conn.execute(
                     "UPDATE conversations SET context_summary=%s WHERE id=%s",
@@ -189,9 +240,6 @@ def deliver_turn(
                     (conversation_id,),
                 )
 
-            is_investigation_result = result.status in {
-                AgentRunStatus.REPORT, AgentRunStatus.HANDOFF,
-            }
             if result.status is AgentRunStatus.NONE:
                 conn.execute(
                     "UPDATE turns SET status='succeeded',response=%s,assistant_message_id=%s,"
@@ -214,15 +262,6 @@ def deliver_turn(
                     (Jsonb(result_payload), result.error_code, error_message,
                      Jsonb(messages), result.model_turn, turn_id, conversation_id),
                 )
-
-            active_id = conversation["active_investigation_id"]
-            active = (
-                conn.execute(
-                    "SELECT id,status,source_turn_id FROM investigations "
-                    "WHERE id=%s AND conversation_id=%s AND status='running' FOR UPDATE",
-                    (active_id, conversation_id),
-                ).fetchone() if active_id else None
-            )
 
             if is_investigation_result:
                 if active is not None:
