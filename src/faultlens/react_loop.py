@@ -7,6 +7,16 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
+from faultlens.tool_pipeline import (
+    AgentToolContext,
+    CallState,
+    ToolCall,
+    ToolContextFactory,
+    ToolWalIdentity,
+    ToolWalRecorder,
+    execute_batch,
+)
+
 
 class AgentRunStatus(str, Enum):
     NONE = "none"
@@ -37,6 +47,12 @@ class AgentRunInput:
     tools: list[dict[str, Any]] | None = None
     execute_tool: ToolExecutor | None = None
     max_model_turns: int = 30
+    tool_context_factory: ToolContextFactory | None = None
+    tool_wal: ToolWalRecorder | None = None
+    wal_identity_factory: Callable[[int, str], ToolWalIdentity] | None = None
+    conversation_id: str = ""
+    turn_id: str = ""
+    worker_run_id: str | None = None
 
 
 async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
@@ -55,23 +71,42 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             if finish == "tool_calls":
                 if request_tools == []:
                     return AgentRunResult(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
-                calls = message.get("tool_calls")
-                if not isinstance(calls, list) or runtime.execute_tool is None:
+                raw_calls = message.get("tool_calls")
+                if not isinstance(raw_calls, list) or runtime.execute_tool is None:
                     return AgentRunResult(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
-                runtime.messages.append(message)
-                for call in calls:
-                    call_id = call.get("id") if isinstance(call, dict) else None
-                    function = call.get("function") if isinstance(call, dict) else None
+                parsed_calls: list[ToolCall] = []
+                for raw_call in raw_calls:
+                    call_id = raw_call.get("id") if isinstance(raw_call, dict) else None
+                    function = raw_call.get("function") if isinstance(raw_call, dict) else None
                     if not isinstance(call_id, str) or not isinstance(function, dict):
                         return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_tool_call")
                     try:
                         arguments = json.loads(function.get("arguments", "{}"))
                         if not isinstance(arguments, dict):
                             raise ValueError
-                        result = await runtime.execute_tool({"id": call_id, "name": function.get("name"), "arguments": arguments})
                     except (TypeError, ValueError, json.JSONDecodeError):
                         return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_tool_arguments")
-                    runtime.messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
+                    parsed_calls.append(ToolCall(call_id, function.get("name", ""), arguments))
+
+                async def run_tool(call: ToolCall) -> ToolCall:
+                    result = await runtime.execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments})
+                    call.result = result
+                    call.state = CallState.COMPLETED
+                    return call
+
+                identity = (runtime.wal_identity_factory(model_turn, parsed_calls[0].call_id)
+                            if runtime.wal_identity_factory is not None and parsed_calls
+                            else ToolWalIdentity(runtime.conversation_id, runtime.turn_id, model_turn, "", runtime.worker_run_id))
+                runtime.messages.append(message)
+                batch = await execute_batch(
+                    parsed_calls, lambda call: run_tool(call), runner=run_tool,
+                    context_factory=runtime.tool_context_factory,
+                    wal=runtime.tool_wal, wal_identity=identity,
+                )
+                if any(call.state is CallState.FAILED for call in batch.calls):
+                    return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_execution_failed")
+                for call in batch.calls:
+                    runtime.messages.append({"role": "tool", "tool_call_id": call.call_id, "content": json.dumps(call.result, ensure_ascii=False)})
                 continue
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
