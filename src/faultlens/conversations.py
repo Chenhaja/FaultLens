@@ -257,7 +257,7 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                 return {"status": "pending_supplement", "user_message_id": receipt["user_message_id"], "investigation_id": receipt["investigation_id"]}
             active_id = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,)).fetchone()
             selected = conn.execute("SELECT id,status,waiting_question,model_context FROM investigations WHERE id=%s FOR UPDATE", (active_id["active_investigation_id"],)).fetchone() if active_id and active_id["active_investigation_id"] else None
-            investigation = selected if selected is not None and selected["status"] == "running" else None
+            investigation = selected if selected is not None and selected["status"] in {"running", "waiting_user"} else None
             if investigation_id is not None and (investigation is None or investigation["id"] != investigation_id):
                 raise HTTPException(409, "原调查已不可接纳此回答；输入未发送，请保留草稿")
             if question_id is not None and investigation_id is None:
