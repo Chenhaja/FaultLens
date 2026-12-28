@@ -22,11 +22,11 @@ def _display_name(content: str | None, fallback: str) -> str:
 
 def _running_investigation(conn: Any, conversation_id: UUID) -> Any | None:
     """Only the persisted active Investigation in running state can continue a Turn."""
-    row = conn.execute(
+    result = conn.execute(
         "SELECT i.id,i.status FROM conversations c JOIN investigations i ON i.id=c.active_investigation_id "
         "WHERE c.id=%s AND i.status='running'", (conversation_id,),
-    ).fetchone()
-    return row
+    )
+    return result.fetchone() if hasattr(result, "fetchone") else result
 
 
 def deliver_turn(

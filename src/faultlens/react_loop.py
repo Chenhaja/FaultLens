@@ -18,6 +18,9 @@ from faultlens.tool_pipeline import (
 )
 
 
+MAX_MODEL_TURNS = 30
+
+
 class AgentRunStatus(str, Enum):
     NONE = "none"
     REPORT = "report"
@@ -32,6 +35,7 @@ class AgentRunResult:
     status: AgentRunStatus
     assistant_content: str = ""
     error_code: str | None = None
+    question_receipt: dict[str, Any] | None = None
 
 
 ModelCall = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Awaitable[dict[str, Any]]]
@@ -46,7 +50,7 @@ class AgentRunInput:
     model_call: ModelCall
     tools: list[dict[str, Any]] | None = None
     execute_tool: ToolExecutor | None = None
-    max_model_turns: int = 30
+    max_model_turns: int = MAX_MODEL_TURNS
     tool_context_factory: ToolContextFactory | None = None
     tool_wal: ToolWalRecorder | None = None
     wal_identity_factory: Callable[[int, str], ToolWalIdentity] | None = None
@@ -89,7 +93,12 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     parsed_calls.append(ToolCall(call_id, function.get("name", ""), arguments))
 
                 async def run_tool(call: ToolCall) -> ToolCall:
-                    result = await runtime.execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments})
+                    try:
+                        result = await runtime.execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments})
+                    except Exception:
+                        call.state = CallState.FAILED
+                        call.result = {"status": "failed", "error_code": "tool_execution_failed"}
+                        return call
                     call.result = result
                     call.state = CallState.COMPLETED
                     return call
@@ -107,6 +116,19 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 for call in batch.calls:
                     runtime.messages.append({"role": "tool", "tool_call_id": call.call_id, "content": json.dumps(call.result, ensure_ascii=False)})
+                    if call.name == "ask_user" and isinstance(call.result, dict):
+                        receipt = dict(call.result)
+                        question = receipt.get("question")
+                        if not isinstance(question, str) or not question.strip():
+                            question = call.arguments.get("question") if isinstance(call.arguments, dict) else None
+                        if not isinstance(question, str) or not question.strip():
+                            return AgentRunResult(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
+                        receipt.setdefault("question", question)
+                        return AgentRunResult(
+                            AgentRunStatus.HANDOFF,
+                            assistant_content=question,
+                            question_receipt=receipt,
+                        )
                 continue
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
