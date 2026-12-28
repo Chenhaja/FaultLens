@@ -6,8 +6,104 @@ import json
 import pytest
 
 from faultlens.investigations import _lifecycle_from_messages
-from faultlens.tool_pipeline import CallState, ExecutionMode, ToolCall, execute_batch, execute_call, validate_arguments
+from faultlens.tool_pipeline import (
+    AgentToolContext,
+    CallState,
+    ExecutionMode,
+    ToolCall,
+    ToolWalEventKind,
+    ToolWalIdentity,
+    execute_batch,
+    execute_call,
+    validate_arguments,
+)
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
+
+
+def test_tool_context_isolated_per_call_and_contains_only_tool_capabilities():
+    seen = []
+    contexts = [
+        AgentToolContext(
+            connections={"tempo": {"url": "https://tempo"}},
+            integration_config={"timeout": 3},
+            capabilities={"read_trace": True},
+        ),
+        AgentToolContext(
+            connections={"loki": {"url": "https://loki"}},
+            integration_config={"timeout": 5},
+            capabilities={"query_logs": True},
+        ),
+    ]
+    calls = [ToolCall("context-1", "lookup", {}), ToolCall("context-2", "lookup", {})]
+    registry = ToolRegistry([AgentTool(
+        "lookup", {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}, lambda: None,
+    )])
+
+    async def execute(call: ToolCall):
+        seen.append(call.context)
+        return {"status": "success"}
+
+    async def exercise():
+        await execute_batch(
+            calls, execute, context_factory=lambda call: contexts[int(call.call_id[-1]) - 1],
+            registry=registry, toolset=ToolSet("test", frozenset({"lookup"})),
+        )
+
+    asyncio.run(exercise())
+    assert seen == contexts
+    assert seen[0] is not seen[1]
+    assert not hasattr(seen[0], "harness")
+    assert not hasattr(seen[0], "messages")
+
+
+def test_tool_wal_emits_one_batch_start_then_running_and_end_per_call():
+    events = []
+    identity = ToolWalIdentity("conversation-1", "turn-1", 4, "unused", "worker-1")
+    calls = [ToolCall("wal-1", "lookup", {}), ToolCall("wal-2", "lookup", {})]
+
+    async def execute(call: ToolCall):
+        return {"status": "success", "call": call.call_id}
+
+    asyncio.run(execute_batch(calls, execute, wal=events.append, wal_identity=identity))
+
+    assert [event.kind for event in events] == [
+        ToolWalEventKind.START, ToolWalEventKind.RUNNING, ToolWalEventKind.END,
+        ToolWalEventKind.RUNNING, ToolWalEventKind.END,
+    ]
+    assert events[0].call_ids == ("wal-1", "wal-2")
+    assert [event.identity.logical_key for event in events[1:]] == [
+        ("conversation-1", "turn-1", 4, "wal-1"),
+        ("conversation-1", "turn-1", 4, "wal-1"),
+        ("conversation-1", "turn-1", 4, "wal-2"),
+        ("conversation-1", "turn-1", 4, "wal-2"),
+    ]
+    assert events[1].identity.worker_run_id == "worker-1"
+
+
+def test_tool_wal_recorder_failures_are_logged_and_do_not_stop_execution(caplog):
+    calls = [ToolCall("wal-failure", "lookup", {})]
+    executed = []
+
+    def broken_recorder(event):
+        raise RuntimeError("persistence unavailable")
+
+    async def execute(call: ToolCall):
+        executed.append(call.call_id)
+        return "ok"
+
+    result = asyncio.run(execute_batch(calls, execute, wal=broken_recorder,
+                                       wal_identity=ToolWalIdentity("c", "t", 1, "x")))
+
+    assert result.calls[0].result == "ok"
+    assert executed == ["wal-failure"]
+    assert "tool WAL event persistence failed" in caplog.text
+
+
+def test_tool_wal_identity_does_not_change_when_worker_run_changes():
+    first = ToolWalIdentity("c", "t", 2, "call", "worker-a")
+    second = ToolWalIdentity("c", "t", 2, "call", "worker-b")
+    assert first.logical_key == second.logical_key == ("c", "t", 2, "call")
+    assert first.execution_fence != second.execution_fence
 
 
 def test_lifecycle_records_snapshot_nested_call_data_at_each_boundary():
