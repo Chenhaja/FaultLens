@@ -359,7 +359,8 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (36,)
+        latest_version = max(int(path.name.split("_", 1)[0]) for path in (ROOT / "migrations").glob("*.sql"))
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (latest_version,)
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
