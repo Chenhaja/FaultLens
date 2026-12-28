@@ -44,7 +44,7 @@ def deliver_turn(
             if conversation is None:
                 raise ValueError("conversation not found")
             turn = conn.execute(
-                "SELECT id,user_message_id,status FROM turns WHERE id=%s AND conversation_id=%s FOR UPDATE",
+                "SELECT id,user_message_id,status,investigation_id FROM turns WHERE id=%s AND conversation_id=%s FOR UPDATE",
                 (turn_id, conversation_id),
             ).fetchone()
             if turn is None:
@@ -52,6 +52,18 @@ def deliver_turn(
             user = conn.execute("SELECT content FROM messages WHERE id=%s", (turn["user_message_id"],)).fetchone()
             fallback = user["content"] if user else "Investigation"
             content = result.assistant_content or None
+            # A cancellation is a durable terminal decision.  Preserve the
+            # late result in the Turn response for audit, but do not create a
+            # late assistant message or allow this delivery to mutate an
+            # Investigation/active pointer.
+            if turn["status"] in {"cancelled", "cancelling"}:
+                conn.execute(
+                    "UPDATE turns SET response=%s,error_code=%s,error_message=%s "
+                    "WHERE id=%s AND conversation_id=%s AND status IN ('cancelled','cancelling')",
+                    (Jsonb({"status": result.status.value, "report": content, "late": True}),
+                     result.error_code, "Turn result arrived after cancellation", turn_id, conversation_id),
+                )
+                return None
             assistant_id = None
             if content:
                 seq = conversation["next_seq"]
@@ -61,10 +73,10 @@ def deliver_turn(
             status = "failed" if result.status is AgentRunStatus.FAILED else "succeeded"
             result_payload = {"status": result.status.value, "report": content}
             conn.execute(
-                "UPDATE turns SET status=%s,response=%s,assistant_message_id=%s,error_code=%s,error_message=%s WHERE id=%s",
+                "UPDATE turns SET status=%s,response=%s,assistant_message_id=%s,error_code=%s,error_message=%s WHERE id=%s AND conversation_id=%s AND status IN ('queued','running','handed_off')",
                 (status, Jsonb(result_payload) if status == "succeeded" else None,
                  assistant_id if status == "succeeded" else None,
-                 result.error_code, "Turn failed" if status == "failed" else None, turn_id),
+                 result.error_code, "Turn failed" if status == "failed" else None, turn_id, conversation_id),
             )
             active_id = conversation["active_investigation_id"]
             active = conn.execute("SELECT id,status FROM investigations WHERE id=%s FOR UPDATE", (active_id,)).fetchone() if active_id else None

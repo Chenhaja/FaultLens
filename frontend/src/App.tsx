@@ -646,8 +646,8 @@ export default function App() {
    * Returns:
    *   操作与当前视图刷新完成的异步结果。
    */
-  async function act(action: 'retry' | 'cancel', turn?: Turn) {
-    if (!selected || busy || loading || (action === 'retry' && (active || !turn?.can_retry))) return;
+  async function act(action: 'retry' | 'cancel' | 'cancel_turn', turn?: Turn) {
+    if (!selected || busy || loading || ((action === 'retry') && (active || !turn?.can_retry)) || ((action === 'cancel_turn') && !turn)) return;
     const id = selected;
     const generation = viewGeneration.current;
     setBusy(true);
@@ -655,6 +655,11 @@ export default function App() {
     try {
       let body: string | undefined;
       if (turn) {
+        if (action === 'cancel_turn') {
+          await request(`/api/conversations/${encodeURIComponent(id)}/turns/${encodeURIComponent(turn.id)}/cancel`, { method: 'POST' });
+          if (generation === viewGeneration.current && refresh.current?.id === id) await refresh.current.read();
+          return;
+        }
         retrySubmissions.current[turn.id] ??= crypto.randomUUID();
         body = JSON.stringify({ submission_id: retrySubmissions.current[turn.id] });
       }
@@ -819,6 +824,7 @@ export default function App() {
           {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><details><summary>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</summary>{reference.report ? <><h3>{reference.report.conclusion}</h3><p>范围：{reference.report.coverage}</p><p>确定程度：{reference.report.certainty}</p><p>依据引用：{reference.report.evidence.map(id => { const evidence = reference.evidence.find(item => item.id === id); return evidence && !evidence.available ? `证据 ${id} 已清理，无法回查（${evidence.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）` : id; }).join('、') || '无'}</p><p>其他解释：{reference.report.alternatives.join('；')}</p><p>信息缺口：{reference.report.gaps.join('；')}</p><p>建议：{reference.report.recommendations.join('；')}</p><p>风险：{reference.report.risks.join('；')}</p><p>恢复状态：{reference.report.recovery_status}</p>{reference.report.recovery_judgment && <p>恢复验证：{reference.report.recovery_judgment.status === 'met' ? '满足' : reference.report.recovery_judgment.status === 'not_met' ? '未满足' : '证据不足'} · 判据来源：{reference.report.recovery_judgment.criterion_source} · 范围：{reference.report.recovery_judgment.scope}</p>}</> : <p role="status">历史报告已按保留策略清理，无法回查（{reference.report_unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）。</p>}</details></li>)}</ul></section>}
           {conversation.turns.filter(turn => turn.user_message_id === message.id).map(turn => <div key={turn.id}>
             <small>处理尝试 {turn.attempt_number}</small>
+            {turn.status === 'running' && <button type="button" disabled={busy} onClick={() => void act('cancel_turn', turn)}>取消本轮</button>}
             {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}
             {turn.status === 'cancelled' && <p className="status" role="status">已取消，未交付回答</p>}
             {turn.can_retry && <button type="button" disabled={busy || active || loading} onClick={() => void act('retry', turn)}>重试原消息</button>}
