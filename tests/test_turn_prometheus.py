@@ -387,6 +387,51 @@ def test_claimed_recovery_reuses_only_snapshot_failure_metadata_without_reread(d
     assert prometheus.calls == ["/api/v1/query?query=up"]
 
 
+def test_claimed_recovery_does_not_resume_after_snapshot_commit_outcome_unknown(
+    delivery_db, prometheus, evidence_tokenizer,
+):
+    with delivery_db.connection() as conn:
+        conn.execute("""
+            CREATE FUNCTION fixture_unknown_snapshot_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'fixture unknown commit outcome' USING ERRCODE = '40003'; END $$
+        """)
+        conn.execute("""
+            CREATE CONSTRAINT TRIGGER fixture_unknown_snapshot_commit AFTER INSERT ON turn_evidence
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_unknown_snapshot_commit()
+        """)
+
+    claim = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _batch(("metric", "prometheus_query", {"mode": "instant", "query": "up"}))
+
+    original = _assembled(delivery_db, claim, evidence_tokenizer, initial, prometheus_url=prometheus.url)
+    recorder = original.tool_wal
+
+    async def stop_after_durable_tool_end(event):
+        await recorder(event)
+        if event.kind is ToolWalEventKind.END:
+            assert event.result == {"status": "failed", "error_code": "tool_execution_failed"}
+            raise _Interrupted
+
+    original.tool_wal = stop_after_durable_tool_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(original))
+    assert prometheus.calls == ["/api/v1/query?query=up"]
+
+    async def forbidden_model(*args, **kwargs):
+        pytest.fail("recovery promoted a fatal infrastructure failure to a model-visible tool result")
+
+    replacement = _assembled(delivery_db, _replace_owner(delivery_db, claim), evidence_tokenizer, forbidden_model,
+                             recovering=True, prometheus_url=prometheus.url)
+    result = asyncio.run(run_turn(replacement))
+    assert result.error_code == "turn_recovery_unproven"
+    assert prometheus.calls == ["/api/v1/query?query=up"]
+    recovered, = history(delivery_db, claim[0])["turns"]
+    assert recovered["id"] == claim[1] and recovered["status"] == "failed"
+    assert recovered["assistant_message_id"] is None and recovered["investigation_id"] is None
+
+
 def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(delivery_db, prometheus):
     prometheus.payload = {"status": "success", "data": [
         {"service_name": "checkout", "job": "raw-series-marker"},
