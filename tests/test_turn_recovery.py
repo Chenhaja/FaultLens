@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from uuid import uuid4
 
 import pytest
@@ -18,7 +18,7 @@ from faultlens.persistence.postgres.conversation_repository import (
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
-from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryFrontier
+from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
 )
@@ -82,33 +82,59 @@ def _event(pool, claim, model_turn, call, kind, result=None):
     ))
 
 
+class _FixtureDomainReceiptStore:
+    """Independent tool-domain commit/read adapter, not production evidence or WAL."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        with pool.connection() as conn:
+            conn.execute("CREATE TABLE fixture_tool_receipts (receipt jsonb NOT NULL)")
+
+    def commit(self, receipt):
+        with self.pool.connection() as conn:
+            conn.execute("INSERT INTO fixture_tool_receipts VALUES (%s)", (Jsonb(asdict(receipt)),))
+
+    def load(self):
+        with self.pool.connection() as conn:
+            rows = conn.execute("SELECT receipt FROM fixture_tool_receipts").fetchall()
+        receipts = []
+        for row in rows:
+            receipt = row["receipt"]
+            receipts.append(ToolReceipt(RecoveryCall(**receipt["call"]), receipt["state"], receipt["result"]))
+        return tuple(receipts)
+
+
 class _FixtureRecoverySource:
     """Test-only independent frontier proof; PostgreSQL supplies no such proof today."""
 
-    def __init__(self, postgres, model_turn, messages, turn_start=0):
+    def __init__(self, postgres, model_turn, messages, turn_start=0, *, domain=None):
         self.postgres = postgres
         self.model_turn = model_turn
         self.messages = messages
         self.turn_start = turn_start
+        self.domain = domain
         self.loads = 0
 
     async def load(self):
         self.loads += 1
         snapshot = await self.postgres.load()
-        return replace(snapshot, frontier=RecoveryFrontier(
-            snapshot.claim, self.model_turn, self.messages, self.turn_start,
-        ))
+        receipts = await asyncio.to_thread(self.domain.load) if self.domain is not None else snapshot.domain_receipts
+        return replace(
+            snapshot,
+            frontier=RecoveryFrontier(snapshot.claim, self.model_turn, self.messages, self.turn_start),
+            domain_receipts=receipts,
+        )
 
     def admit(self, claim):
         return self.postgres.admit(claim)
 
 
-def _recover(pool, claim, model, *, fixture_proof=None, selected_investigation_id=None, **kwargs):
+def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_investigation_id=None, **kwargs):
     conversation, turn, _, worker = map(str, claim)
     repository = PostgresConversationRepository(pool, *claim)
     recovery = PostgresTurnRecovery(pool, *claim)
     if fixture_proof is not None:
-        recovery = _FixtureRecoverySource(recovery, *fixture_proof)
+        recovery = _FixtureRecoverySource(recovery, *fixture_proof, domain=domain)
 
     async def deliver(messages, result):
         await repository.deliver(
@@ -156,6 +182,103 @@ def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncerta
     assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
     history = asyncio.run(PostgresConversationRepository(delivery_db, *replacement).load())
     assert history.messages[-1]["content"] == "Continued"
+
+
+def test_recovery_reuses_domain_result_committed_before_missing_wal_end(delivery_db):
+    saved, fresh = _request("saved"), _request("fresh")  # Equal arguments, different logical calls.
+    messages = [{"role": "user", "content": "Inspect the service"}, _assistant(saved, fresh)]
+    original = _claimed_turn(delivery_db, messages)
+    _start(delivery_db, original, 1, saved, fresh)
+    _event(delivery_db, original, 1, saved, ToolWalEventKind.RUNNING)
+    sample = {
+        "status": "success", "samples": [[10, 0], [20, 1]],
+        "evidence": {"ref": "synthetic-snapshot", "limits": ["bounded window"]},
+    }
+    domain = _FixtureDomainReceiptStore(delivery_db)
+    domain.commit(ToolReceipt(
+        RecoveryCall(str(original[0]), str(original[1]), 1, "saved", "prometheus_query", {"query": "up"}),
+        "completed", sample,
+    ))
+    # The receipt survives independently of WAL End and of the old Worker claim.
+    replacement = _replace_owner(delivery_db, original)
+    rereads = []
+    model_inputs = []
+
+    async def reread(call):
+        rereads.append(call.call_id)
+        return {"status": "success", "samples": [[30, 0]]}
+
+    async def model(messages, tools):
+        model_inputs.append([
+            (message["tool_call_id"], json.loads(message["content"]))
+            for message in messages if message["role"] == "tool"
+        ])
+        return _response()
+
+    result, input_ = _recover(
+        delivery_db, replacement, model, fixture_proof=(1, messages), domain=domain,
+        replay_read_only={"prometheus_query": reread},
+    )
+
+    assert rereads == ["fresh"]
+    assert model_inputs == [[
+        ("saved", sample), ("fresh", {"status": "success", "samples": [[30, 0]], "recovery_observation": "new"}),
+    ]]
+    assert input_.run.execution_generation == (str(original[1]), 1)
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+    delivered = history(delivery_db, original[0])
+    assert [turn["id"] for turn in delivered["turns"]] == [original[1]]
+    assert delivered["messages"][-1]["content"] == "Continued"
+
+
+@pytest.mark.parametrize("conflict", [
+    "wal-result", "checkpoint-result", "duplicate-receipt", "arguments", "tool-name",
+    "call-id", "conversation", "turn", "later-model-turn",
+])
+def test_recovery_refuses_conflicting_domain_receipts_without_a_reread_or_model_call(delivery_db, conflict):
+    pending, call = _request("pending"), _request("subject")
+    messages = [{"role": "user", "content": "Inspect the service"}, _assistant(call, pending)]
+    original = _claimed_turn(delivery_db, messages)
+    _start(delivery_db, original, 1, call, pending)
+    _event(delivery_db, original, 1, call, ToolWalEventKind.RUNNING)
+    logical_call = RecoveryCall(str(original[0]), str(original[1]), 1, "subject", "prometheus_query", {"query": "up"})
+    other_result = {"status": "success", "samples": [[10, 0]]}
+    frontier_messages = messages
+    domain = _FixtureDomainReceiptStore(delivery_db)
+    if conflict == "wal-result":
+        _event(delivery_db, original, 1, call, ToolWalEventKind.END, other_result)
+    elif conflict == "checkpoint-result":
+        frontier_messages = [*messages, {
+            "role": "tool", "tool_call_id": "subject", "content": json.dumps(other_result),
+        }]
+    elif conflict == "duplicate-receipt":
+        domain.commit(ToolReceipt(logical_call, "completed", other_result))
+    else:
+        mismatch = {
+            "arguments": {"arguments": {"query": "down"}}, "tool-name": {"tool_name": "loki_query_logs"},
+            "call-id": {"call_id": "different"}, "conversation": {"conversation_id": str(uuid4())},
+            "turn": {"turn_id": str(uuid4())}, "later-model-turn": {"model_turn": 2},
+        }[conflict]
+        logical_call = replace(logical_call, **mismatch)
+    domain.commit(ToolReceipt(logical_call, "completed", {"status": "success", "samples": [[10, 1]]}))
+    replacement = _replace_owner(delivery_db, original)
+    before = history(delivery_db, original[0])
+
+    async def forbidden(*args):
+        pytest.fail("a conflicting receipt allowed a reread or a model call")
+
+    result, _ = _recover(
+        delivery_db, replacement, forbidden, fixture_proof=(1, frontier_messages), domain=domain,
+        replay_read_only={"prometheus_query": forbidden},
+    )
+
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "turn_recovery_unproven"
+    after = history(delivery_db, original[0])
+    assert after["messages"] == before["messages"]
+    assert [turn["id"] for turn in after["turns"]] == [original[1]]
+    failed = after["turns"][0]
+    assert failed["status"] == "failed" and failed["error_code"] == "turn_recovery_unproven"
+    assert failed["assistant_message_id"] is None and failed["investigation_id"] is None
 
 
 @pytest.mark.parametrize("terminal_status", ["completed", "cancelled"])
