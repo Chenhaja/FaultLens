@@ -97,6 +97,47 @@ def test_exact_approval_reserves_once_and_reconciles_a_saved_result_without_an_i
         owner.reserve(call)
 
 
+@pytest.mark.parametrize(("tls", "outcome"), [(False, "connected"), (True, "TLSv1.3")])
+def test_tcp_tls_replays_an_established_connectivity_summary(probe_db, tls, outcome):
+    owner = _claim_turn(probe_db)
+    call = replace(_approved_call(owner, tls=tls), host="Svc.Example.TEST.")
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    summary = {
+        "status": "succeeded", "outcome": outcome, "network_view": "worker",
+        "host": "svc.example.test", "port": 443, "tls": tls,
+        "pinned_address": "2001:db8::1", "observed_at": "2026-12-29T12:00:00.123456+00:00",
+    }
+    owner.complete(call, receipt, summary)
+    assert owner.reconcile(call).result == summary
+
+
+def test_tcp_tls_rejects_raw_exchange_and_keeps_receipt_usable_for_a_safe_summary(probe_db):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    failed = {"status": "failed", "error_code": "tls_read_limit_exceeded", "network_view": "worker"}
+
+    for raw in (
+        {"data": "raw exchange"}, {"body": "raw body"}, {"certificate": "raw cert"},
+        {"headers": {"content-type": "raw header"}}, {"error_code": "unclassified_peer_text"},
+        {"error_code": "x" * 1024}, {"outcome": {"certificate": "raw cert"}}, {"outcome": "x" * 1024},
+        {"observed_at": "raw text"}, {"observed_at": "x" * 1024}, {"pinned_address": "raw text"},
+        {"host": "other.example.test"}, {"port": 444}, {"port": 443.0}, {"tls": False}, {"tls": 1},
+        {"network_view": "other"}, {"returned_after_cancel": False}, {"used_for_analysis": True},
+        {"status": "running"},
+    ):
+        with pytest.raises(TcpTlsReservationDenied, match="^invalid_probe_result$"):
+            owner.complete(call, receipt, failed | raw)
+        pending = owner.reconcile(call)
+        assert (pending.state, pending.result) == ("in_progress", None)
+
+    owner.complete(call, receipt, failed)
+    completed = owner.reconcile(call)
+    assert (completed.state, completed.result) == ("completed", failed)
+
+
 def test_exact_claim_grant_and_logical_call_arguments_are_required(probe_db):
     owner = _claim_turn(probe_db)
     other = _claim_turn(probe_db, worker=owner.worker_run_id)
@@ -243,7 +284,7 @@ def test_tcp_tls_delayed_begin_does_not_collapse_pacing(probe_db, same_target):
     receipt = owner.reserve(call)
     _age_attempts(probe_db)  # The reservation is still usable, but its pacing interval has elapsed.
     owner.begin(call, receipt)
-    owner.complete(call, receipt, {"status": "failed", "error_code": "stub_failure"})
+    owner.complete(call, receipt, {"status": "failed", "error_code": "connection_failed"})
     with pytest.raises(TcpTlsReservationDenied, match=f"^{denial}$"):
         owner.reserve(next_call)
     _age_attempts(probe_db)
@@ -253,7 +294,7 @@ def test_tcp_tls_delayed_begin_does_not_collapse_pacing(probe_db, same_target):
 def _finish(owner, call):
     receipt = owner.reserve(call)
     owner.begin(call, receipt)
-    owner.complete(call, receipt, {"status": "failed", "error_code": "stub_failure"})
+    owner.complete(call, receipt, {"status": "failed", "error_code": "connection_failed"})
 
 
 def test_quotas_follow_conversation_and_target_across_turns_and_reapproval(probe_db):

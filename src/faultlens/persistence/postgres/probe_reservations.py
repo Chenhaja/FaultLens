@@ -6,6 +6,8 @@ used alongside the transport's independent safety/send gates.
 """
 from __future__ import annotations
 
+import ipaddress
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Literal
@@ -26,6 +28,20 @@ from faultlens.tcp_tls import (
     TcpTlsFailure,
     validate_target,
 )
+
+
+# Domain outcomes only, not exception text or handshake diagnostics.
+_TCP_TLS_OUTCOMES = ("connected", "handshake_verified", "unknown", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3")
+_TCP_TLS_ERROR_CODES = (
+    "authorization_required", "authorization_revoked_or_cancelled", "network_policy_denied", "connection_failed",
+    "dns_failed", "dns_invalid_input", "dns_invalid_output", "dns_output_limit", "dns_timeout",
+    "tls_no_progress", "tls_output_limit_exceeded", "tls_read_limit_exceeded", "tls_unexpected_eof",
+    "invalid_target", "invalid_call_identity", "investigation_not_active", "concurrency_limit_exhausted",
+    "frequency_limit_exhausted", "attempt_limit_exhausted", "investigation_attempt_limit_exhausted",
+    "investigation_frequency_limit_exhausted",
+)
+_OBSERVED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                          r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
 
 
 class TcpTlsReservationDenied(TcpTlsFailure):
@@ -59,6 +75,53 @@ class TcpTlsCall:
             return validate_target(self.host, self.port)
         except TcpTlsFailure as exc:
             raise TcpTlsReservationDenied(exc.code) from None
+
+
+def _valid_pinned_address(value: object) -> bool:
+    if not isinstance(value, str) or len(value) > 45 or "%" in value:
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _bounded_summary(call: TcpTlsCall, host: str, result: dict[str, Any]) -> dict[str, Any]:
+    # Take a snapshot before waiting for the claim locks. Only immutable JSON
+    # scalars can pass; raw data and caller-supplied audit flags cannot.
+    if not isinstance(result, dict):
+        raise TcpTlsReservationDenied("invalid_probe_result")
+    summary: dict[str, Any] = {}
+    for field, value in result.items():
+        if type(field) is not str:
+            raise TcpTlsReservationDenied("invalid_probe_result")
+        if field == "port":
+            valid = type(value) is int and value == call.port
+        elif field == "tls":
+            valid = value is call.tls
+        elif type(value) is not str:
+            valid = False
+        elif field == "status":
+            valid = value in ("succeeded", "failed", "denied")
+        elif field == "host":
+            valid = value in (host, call.host)
+        elif field == "outcome":
+            valid = value in _TCP_TLS_OUTCOMES
+        elif field == "error_code":
+            valid = value in _TCP_TLS_ERROR_CODES
+        elif field == "pinned_address":
+            valid = _valid_pinned_address(value)
+        elif field == "observed_at":
+            valid = _OBSERVED_AT.fullmatch(value) is not None
+        else:
+            valid = field == "network_view" and value == "worker"
+        if not valid:
+            raise TcpTlsReservationDenied("invalid_probe_result")
+        summary[field] = value
+    if "status" not in summary:
+        raise TcpTlsReservationDenied("invalid_probe_result")
+    return summary
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,19 +277,17 @@ class PostgresTcpTlsReservations:
                 raise TcpTlsReservationDenied("reservation_expired")
 
     def complete(self, call: TcpTlsCall, receipt: UUID, result: dict[str, Any]) -> None:
-        """Persist a caller-supplied, already policy-processed terminal outcome."""
-        call.canonical_host()
-        if not isinstance(result, dict) or result.get("status") not in ("succeeded", "failed", "denied"):
-            raise TcpTlsReservationDenied("invalid_probe_result")
+        """Persist a bounded, caller-processed terminal summary, never raw exchange data."""
+        summary = _bounded_summary(call, call.canonical_host(), result)
         with self._transaction(allow_cancelling=True) as (conn, status):
             row = self._own_receipt(conn, call, receipt)
             if row["state"] != "started":
                 raise TcpTlsReservationDenied("reservation_not_usable")
             if status == "cancelling":
                 # Keep the late completion for audit, not result delivery.
-                result = {**result, "returned_after_cancel": True, "used_for_analysis": False}
+                summary.update(returned_after_cancel=True, used_for_analysis=False)
             conn.execute("UPDATE conversation_tcp_tls_reservations SET state='completed',result=%s WHERE id=%s",
-                         (Jsonb(result), receipt))
+                         (Jsonb(summary), receipt))
 
     def reconcile(self, call: TcpTlsCall) -> TcpTlsReconciliation:
         """Read domain facts without yielding a receipt or any send permission.
