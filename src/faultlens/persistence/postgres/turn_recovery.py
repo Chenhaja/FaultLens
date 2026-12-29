@@ -24,6 +24,7 @@ from faultlens.recovery import (
 )
 from faultlens.tool_pipeline import ToolWalIdentity
 from faultlens.tools.loki import restore_loki_stats
+from faultlens.tools.tempo import restore_tempo_search
 
 
 logger = logging.getLogger(__name__)
@@ -31,11 +32,12 @@ _MAX_FRONTIER_BYTES = 128 * 1024
 _MAX_BATCH_CALLS = 8
 _MAX_OBSERVATION_BYTES = 1024 * 1024
 _MAX_ARGUMENT_BYTES = 8 * 1024
-# The only first-round proof scopes. A batch is homogeneous, even when both
-# origins are configured. Keep the existing persisted Prometheus key intact.
+# The only first-round proof scopes. A batch is homogeneous, even when
+# multiple origins are configured. Keep the existing persisted keys intact.
 _PROOF_SCOPES = {
     "prometheus_query": ("prometheus", "query", "prometheus_connection_id"),
     "loki_query_stats": ("loki", "stats", "loki_stats_connection_id"),
+    "tempo_search": ("tempo", "search", "tempo_search_connection_id"),
 }
 _EMPTY_REQUEST_CONTEXT = request_context_message([])
 
@@ -82,6 +84,10 @@ def _observation_batch_tool(messages: list[dict[str, Any]]) -> str | None:
             return None
         args = json.loads(function["arguments"])
         if not isinstance(args, dict):
+            return None
+        if name == "tempo_search" and "limit" not in args:
+            # The wire default depends on the old worker's max_traces, which
+            # is not persisted. Do not infer the effective limit from a body.
             return None
         _canonical_arguments(args)
         ids.add(identifier)
@@ -180,10 +186,13 @@ class PostgresTurnRecovery:
     prometheus_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
     loki_stats_connection_id: str | None = None
     loki_stats_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    tempo_search_connection_id: str | None = None
+    tempo_search_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
 
     def _reject_replay(self, call: RecoveryCall) -> dict[str, Any] | None:
         rejection = (self.prometheus_argument_rejection if call.tool_name == "prometheus_query"
-                     else self.loki_stats_argument_rejection if call.tool_name == "loki_query_stats" else None)
+                     else self.loki_stats_argument_rejection if call.tool_name == "loki_query_stats"
+                     else self.tempo_search_argument_rejection if call.tool_name == "tempo_search" else None)
         return rejection(call.arguments) if rejection is not None else None
 
     def _lock_claim(self, conn: Any, *, recovered: bool = True) -> Any:
@@ -390,7 +399,8 @@ class PostgresTurnRecovery:
             if not isinstance(arguments, dict) or not _bounded_json(arguments, _MAX_ARGUMENT_BYTES):
                 raise RecoveryRefused
             result = (_restore_prometheus(arguments, row) if tool == "prometheus_query"
-                      else restore_loki_stats(arguments, row))
+                      else restore_loki_stats(arguments, row) if tool == "loki_query_stats"
+                      else restore_tempo_search(arguments, row))
             if result is None or not _bounded_json(result, _MAX_OBSERVATION_BYTES):
                 raise RecoveryRefused
             call = RecoveryCall(str(self.conversation_id), str(self.turn_id), row["model_turn"], row["call_id"],
@@ -441,7 +451,7 @@ class PostgresTurnRecovery:
             ids = [UUID(receipt.result["evidence_ids"][0]) for receipt in snapshot.domain_receipts]
             lock_turn_evidence_availability(conn)
             # Prometheus already checked its target at proof consumption. Keep
-            # that admission contract unchanged; the new Loki scope is stats-only.
+            # that admission contract unchanged; Loki and Tempo recheck target.
             live = conn.execute("""
                 SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
                 WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s

@@ -10,8 +10,11 @@ from typing import Any
 from uuid import uuid4
 
 from faultlens.config import Settings
-from faultlens.tempo import TempoAdapter, TempoFailure
-from faultlens.tool_pipeline import AgentToolContext, NormalizedToolResult, ToolCall, normalize_tool_result
+from faultlens.tempo import MAX_SEARCH_TRACES, TempoAdapter, TempoFailure, search_parameters
+from faultlens.tool_pipeline import (
+    AgentToolContext, NormalizedToolResult, ToolCall, normalize_tool_result, validate_arguments,
+)
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
 from faultlens.tools.observation import ObservationAccess, ObservationDenied, ObservationSnapshot
 
 
@@ -37,8 +40,77 @@ class TempoToolConfig:
             "allow_insecure_monitoring_http": settings.allow_insecure_monitoring_http,
         })
 
-    def context(self, observation: ObservationAccess) -> AgentToolContext:
-        return AgentToolContext({"tempo": dict(self.connection)}, dict(self.options), {"observe_tempo": observation})
+    def context(self, observation: ObservationAccess, *, retry_transport: bool = True) -> AgentToolContext:
+        return AgentToolContext({"tempo": dict(self.connection)},
+                                {**self.options, "retry_transport": retry_transport}, {"observe_tempo": observation})
+
+
+def _search_scope(arguments: dict[str, Any]) -> tuple[str, datetime, datetime]:
+    return arguments["query"], _timestamp(arguments["start"]), _timestamp(arguments["end"])
+
+
+def tempo_search_argument_rejection(
+    registry: ToolRegistry, arguments: dict[str, Any], *, max_traces: int,
+) -> dict[str, Any] | None:
+    """Classify deterministic errors without creating an adapter or spending a reread."""
+    try:
+        validate_arguments(registry, CONVERSATION_TOOLSET, "tempo_search", arguments)
+        search_parameters(*_search_scope(arguments), limit=arguments["limit"], max_traces=max_traces)
+    except TempoFailure as exc:
+        return _failure_value(exc.code)
+    except (ValueError, TypeError, OverflowError):
+        return _failure_value("invalid_observation_arguments")
+    return None
+
+
+def restore_tempo_search(arguments: dict[str, Any], row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Rebuild the exact wrapper of an independently retained search."""
+    try:
+        query, start, end = _search_scope(arguments)
+        limit = arguments["limit"]
+        params = search_parameters(query, start, end, limit=limit, max_traces=MAX_SEARCH_TRACES)
+    except (KeyError, ValueError, TypeError, OverflowError, TempoFailure):
+        return None
+    if ((query, start, end) != (row["query"], row["observed_start"], row["observed_end"])
+            or row["observed_at"] is not None or row["step_seconds"] is not None
+            or row["acquisition_succeeded"] is not True):
+        return None
+    value = row["value"]
+    search_range = {"start": params["start"], "end": params["end"], "rounding": "floor_start_ceil_end"}
+    if (not isinstance(value, dict)
+            or set(value) != {"status", "data", "source", "warnings", "completeness", "duration_ms", "search_range"}
+            or value["status"] != "success" or value["source"] != row["connection_id"].rstrip("/")
+            or value["search_range"] != search_range or not isinstance(value["data"], dict)
+            or not isinstance(value["data"].get("traces"), list) or not isinstance(value["warnings"], list)
+            or type(value["duration_ms"]) not in (int, float) or value["duration_ms"] < 0):
+        return None
+    warnings = value["warnings"]
+    traces = value["data"]["traces"]
+    if len(traces) > limit:
+        return None
+    partial = warnings[:1] == ["tempo_partial_response"]
+    expected_warnings = ["tempo_partial_response"] if partial else []
+    if start.microsecond or end.microsecond:
+        expected_warnings.append("tempo_search_range_rounded_outward_to_seconds")
+    if len(traces) == limit:
+        expected_raw = "truncated"
+        expected_warnings.append("tempo_search_limit_reached_completeness_not_guaranteed")
+    else:
+        expected_raw = "partial" if partial else "complete" if traces else "no_match"
+    if value["completeness"] != expected_raw or warnings != expected_warnings:
+        # Redacted or inconsistent range/completeness metadata cannot prove
+        # precisely how the original observation was scoped and wrapped.
+        return None
+    completeness = _completeness(warnings, expected_raw, expected_raw == "no_match")
+    duration = value["duration_ms"]
+    if (warnings, completeness, duration) != (row["warnings"], row["completeness"], row["query_duration_ms"]):
+        return None
+    return {"status": "success", "evidence_ids": [str(row["id"])], "data": value, "warnings": warnings,
+            "query_duration_ms": duration, "completeness": completeness, "requeried": True}
+
+
+def _completeness(warnings: Any, raw: str, empty: bool) -> str:
+    return "partial" if warnings or raw in {"partial", "truncated"} else "empty" if empty else "complete"
 
 
 async def observe_tempo(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
@@ -54,8 +126,12 @@ def _timestamp(value: str) -> datetime:
     return parsed
 
 
+def _failure_value(code: str) -> dict[str, Any]:
+    return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+
+
 def _failure(code: str) -> NormalizedToolResult:
-    return NormalizedToolResult({"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, 0)
+    return NormalizedToolResult(_failure_value(code), 0)
 
 
 def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
@@ -74,15 +150,16 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
     empty_keys: tuple[str, ...] = ()
     try:
         connection_id = connection["url"]
+        options = dict(context.integration_config)
+        retry_transport = options.pop("retry_transport", True)
         adapter = TempoAdapter(
             connection_id, username=connection.get("username"), password=connection.get("password"),
-            bearer_token=connection.get("bearer_token"), **context.integration_config, admit=observation.admit,
+            bearer_token=connection.get("bearer_token"), **options, admit=observation.admit,
         )
         read: Callable[[], dict[str, Any]]
         if call.name == "tempo_search":
             target = "search"
-            start, end = _timestamp(arguments["start"]), _timestamp(arguments["end"])
-            query = arguments["query"]
+            query, start, end = _search_scope(arguments)
             limit = arguments.get("limit", min(20, adapter.max_traces))
             read = partial(adapter.search, query, start, end, limit=limit)
         elif call.name == "tempo_discover":
@@ -102,7 +179,7 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
         try:
             raw = read()
         except TempoFailure as exc:
-            if not exc.retryable:
+            if not retry_transport or not exc.retryable:
                 raise
             # A fresh request still has to clear the Turn's last-use fence.
             raw = read()
@@ -126,10 +203,10 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
     result = {
         "status": "success", "evidence_ids": [str(evidence_id)], "data": safe.value,
         "warnings": warnings, "query_duration_ms": safe.value["duration_ms"],
-        "completeness": "partial" if warnings or completeness in {"partial", "truncated"} else
-                        "empty" if empty else "complete",
+        "completeness": _completeness(warnings, completeness, empty),
         "requeried": True,
     }
     return observation.finish(identity, ObservationSnapshot(
         evidence_id, "tempo", target, connection_id, query, start, end, result, safe.redaction_count > 0,
+        recovery_arguments=arguments if target == "search" else None,
     ), safe.redaction_count)
