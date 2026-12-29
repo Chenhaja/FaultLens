@@ -40,6 +40,11 @@ _HANDOFF_REQUEST = (
 )
 _HANDOFF_FAILURE = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
 _UNDELIVERABLE_REPORT_ERRORS = {"invalid_model_response", "response_limit"}
+# Transport errors mean compensation was attempted, but do not trigger it
+# when they happen on a normal model turn. Admission refusals stay silent.
+_HANDOFF_NOTICE_ERRORS = _UNDELIVERABLE_REPORT_ERRORS | {
+    "tools_returned_when_disabled", "model_timeout", "model_http_error",
+}
 
 
 class AgentRunStatus(str, Enum):
@@ -308,9 +313,7 @@ async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     except ModelFailure as exc:
         if exc.code == "context_cancelled":
             raise
-        return failed(exc.code, undeliverable=(
-            exc.code in _UNDELIVERABLE_REPORT_ERRORS or exc.code == "tools_returned_when_disabled"
-        ))
+        return failed(exc.code, undeliverable=exc.code in _HANDOFF_NOTICE_ERRORS)
     message, finish = _assistant_response(response)
     if _returns_tools(message, finish):
         return failed("tools_returned_when_disabled")
