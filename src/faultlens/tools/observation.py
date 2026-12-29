@@ -20,7 +20,7 @@ class ObservationSnapshot:
     source: str
     target: str
     connection_id: str
-    query: str
+    query: str | None
     start: datetime | None
     end: datetime | None
     result: dict[str, Any]

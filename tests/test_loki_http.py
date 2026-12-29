@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
@@ -29,8 +30,15 @@ class LokiFixture:
                     payload = {"status": "success", "data": ["app", "level"], "warnings": []}
                 else:
                     payload = {"status": "success", "data": ["api"], "warnings": []}
-                encoded = json.dumps(owner.payload if owner.payload is not None else payload).encode()
-                self.send_response(200)
+                reply = (200, owner.payload if owner.payload is not None else payload)
+                if owner.reply is not None:
+                    reply = owner.reply(self.path, payload)
+                if reply is None:
+                    self.close_connection = True
+                    return
+                status, body = reply
+                encoded = json.dumps(body).encode()
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
@@ -41,6 +49,7 @@ class LokiFixture:
 
         self.calls: list[str] = []
         self.payload: dict[str, Any] | None = None
+        self.reply: Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]] | None] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
