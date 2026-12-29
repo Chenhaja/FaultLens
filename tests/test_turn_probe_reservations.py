@@ -89,12 +89,112 @@ def test_exact_approval_reserves_once_and_reconciles_a_saved_result_without_an_i
     with pytest.raises(TcpTlsReservationDenied, match="reservation_not_usable"):
         owner.begin(call, reservation)
 
+    owner.admit_dispatch(call, reservation)
     result = {"status": "succeeded", "outcome": "handshake_verified", "network_view": "worker"}
     owner.complete(call, reservation, result)
     replay = owner.reconcile(call)
     assert (replay.state, replay.result) == ("completed", result)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        owner.admit_dispatch(call, reservation)
     with pytest.raises(TcpTlsReservationDenied, match="call_already_reserved"):
         owner.reserve(call)
+
+
+def test_tcp_tls_final_admission_allows_exactly_one_contender_after_begin(probe_db):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    receipt = owner.reserve(call)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        owner.admit_dispatch(call, receipt)
+    owner.begin(call, receipt)
+
+    barrier = Barrier(2, timeout=5)
+
+    def contend():
+        barrier.wait()
+        try:
+            owner.admit_dispatch(call, receipt)
+        except TcpTlsReservationDenied as exc:
+            return exc.code, 0
+        return "admitted", 1  # Inert counter; no transport exists at this seam.
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        contenders = [executor.submit(contend) for _ in range(2)]
+        assert sorted(future.result(timeout=10) for future in contenders) == [
+            ("admitted", 1), ("reservation_not_usable", 0),
+        ]
+    assert owner.reconcile(call).state == "in_progress"
+
+
+@pytest.mark.parametrize("begun_before_upgrade", [False, True])
+def test_tcp_tls_prefence_receipt_can_settle_but_cannot_gain_admission(probe_db, begun_before_upgrade):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    receipt = owner.reserve(call)
+    # Simulate a row written by the old code, which did not set an admission marker.
+    with probe_db.connection() as conn:
+        conn.execute("UPDATE conversation_tcp_tls_reservations SET dispatch_state=NULL WHERE id=%s", (receipt,))
+        if begun_before_upgrade:
+            conn.execute(
+                "UPDATE conversation_tcp_tls_reservations SET state='started',started_at=clock_timestamp() WHERE id=%s",
+                (receipt,),
+            )
+    if not begun_before_upgrade:
+        owner.begin(call, receipt)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        owner.admit_dispatch(call, receipt)
+    result = {"status": "succeeded", "outcome": "handshake_verified"}
+    owner.complete(call, receipt, result)
+    assert owner.reconcile(call).result == result
+
+
+@pytest.mark.parametrize(("stop", "denial"), [
+    ("revoke", "authorization_required"),
+    ("cancel", "turn_not_active"),
+    ("expiry", "reservation_expired"),
+])
+def test_tcp_tls_stopped_after_begin_has_no_final_admission(probe_db, stop, denial):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    if stop == "revoke":
+        assert revoke_approval(probe_db, owner.conversation_id, "tcp-tls", call.authorization_id)
+    elif stop == "cancel":
+        assert cancel_turn(probe_db, owner.conversation_id, owner.turn_id)["status"] == "cancelling"
+    else:
+        _age_attempts(probe_db, seconds=10)
+
+    effects = []
+    with pytest.raises(TcpTlsReservationDenied, match=f"^{denial}$"):
+        owner.admit_dispatch(call, receipt)
+        effects.append("admitted")  # Test-only inert boundary, after the committed return.
+    assert effects == []
+    assert owner.reconcile(call).result is None
+    with pytest.raises(TcpTlsReservationDenied, match="^call_already_reserved$|^turn_not_active$"):
+        owner.reserve(call)
+
+
+def test_tcp_tls_final_admission_requires_the_exact_begun_receipt_and_claim(probe_db):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        owner.admit_dispatch(call, uuid4())
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    for changed in (
+        replace(call, call_id="different"), replace(call, call_index=1), replace(call, tls=False),
+        replace(call, port=444), replace(call, host="other.example.test"),
+        replace(call, authorization_id=uuid4()),
+    ):
+        with pytest.raises(TcpTlsReservationDenied, match="^call_identity_conflict$"):
+            owner.admit_dispatch(changed, receipt)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        owner.admit_dispatch(call, uuid4())
+    for stale in (replace(owner, attempt_id=uuid4()), replace(owner, worker_run_id=uuid4())):
+        with pytest.raises(TcpTlsReservationDenied, match="^worker_owner_lost$"):
+            stale.admit_dispatch(call, receipt)
+    owner.admit_dispatch(call, receipt)
 
 
 @pytest.mark.parametrize(("tls", "outcome"), [(False, "connected"), (True, "TLSv1.3")])
@@ -197,6 +297,7 @@ def test_tcp_tls_cancelling_turn_never_reconciles_a_deliverable_result(probe_db,
     call = _approved_call(owner)
     receipt = owner.reserve(call)
     owner.begin(call, receipt)
+    owner.admit_dispatch(call, receipt)
     result = {"status": "succeeded", "outcome": "handshake_verified", "network_view": "worker"}
     if completed_before_cancel:
         owner.complete(call, receipt, result)
@@ -210,16 +311,21 @@ def test_tcp_tls_cancelling_turn_never_reconciles_a_deliverable_result(probe_db,
     cancelled = owner.reconcile(call)
     assert (cancelled.state, cancelled.result) == ("cancelled", None)
     with pytest.raises(TcpTlsReservationDenied, match="^turn_not_active$"):
+        owner.admit_dispatch(call, receipt)
+    with pytest.raises(TcpTlsReservationDenied, match="^turn_not_active$"):
         owner.begin(call, receipt)
     with pytest.raises(TcpTlsReservationDenied, match="^turn_not_active$"):
         owner.reserve(replace(call, model_turn=2))
 
 
-def test_interrupted_begin_is_unknown_and_same_turn_replacement_cannot_resend(probe_db):
+@pytest.mark.parametrize("admitted_before_exit", [False, True])
+def test_interrupted_start_is_unknown_and_same_turn_replacement_cannot_resend(probe_db, admitted_before_exit):
     owner = _claim_turn(probe_db)
     call = _approved_call(owner)
     receipt = owner.reserve(call)
     owner.begin(call, receipt)
+    if admitted_before_exit:
+        owner.admit_dispatch(call, receipt)
     later = replace(call, call_id="later", call_index=1)
     with pytest.raises(TcpTlsReservationDenied, match="concurrency_limit_exhausted"):
         owner.reserve(later)
@@ -234,7 +340,14 @@ def test_interrupted_begin_is_unknown_and_same_turn_replacement_cannot_resend(pr
                      (replacement.attempt_id, replacement.worker_run_id, owner.worker_run_id, owner.turn_id))
     with pytest.raises(TcpTlsReservationDenied, match="worker_owner_lost"):
         owner.complete(call, receipt, {"status": "succeeded"})
-    assert replacement.reconcile(call).state == "unknown"
+    with pytest.raises(TcpTlsReservationDenied, match="^worker_owner_lost$"):
+        owner.admit_dispatch(call, receipt)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        replacement.admit_dispatch(call, receipt)
+    unknown = replacement.reconcile(call)
+    assert (unknown.state, unknown.result) == ("unknown", None)
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        replacement.admit_dispatch(call, receipt)
     with pytest.raises(TcpTlsReservationDenied, match="call_already_reserved"):
         replacement.reserve(call)
     with pytest.raises(TcpTlsReservationDenied, match="reservation_not_usable"):
