@@ -9,7 +9,10 @@ from uuid import uuid4
 
 from faultlens.config import Settings
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery, read_with_transport_retry
-from faultlens.tool_pipeline import AgentToolContext, NormalizedToolResult, ToolCall, ToolWalIdentity, normalize_tool_result
+from faultlens.tool_pipeline import (
+    AgentToolContext, NormalizedToolResult, ToolCall, ToolWalIdentity, normalize_tool_result, validate_arguments,
+)
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
 from faultlens.tools.observation import ObservationAccess, ObservationDenied, ObservationSnapshot
 
 
@@ -41,12 +44,31 @@ class PrometheusToolConfig:
         )
 
 
+def prometheus_argument_rejection(registry: ToolRegistry, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Classify only deterministic, pre-dispatch conversation query errors."""
+    if "prometheus_query" not in registry.names():
+        return None  # Missing capability is not proof of invalid arguments.
+    try:
+        validate_arguments(registry, CONVERSATION_TOOLSET, "prometheus_query", arguments)
+    except (ValueError, TypeError):
+        return _failure_value("invalid_observation_arguments")
+    try:
+        PrometheusQuery.parse(arguments)
+    except (ValueError, OverflowError):
+        return _failure_value("invalid_observation_arguments")
+    return None
+
+
 async def query_prometheus(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
     return await asyncio.to_thread(_query, call.arguments, call.identity, call.context, process)
 
 
+def _failure_value(code: str) -> dict[str, Any]:
+    return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+
+
 def _failure(code: str) -> NormalizedToolResult:
-    return NormalizedToolResult({"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, 0)
+    return NormalizedToolResult(_failure_value(code), 0)
 
 
 def _query(

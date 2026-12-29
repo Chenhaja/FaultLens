@@ -8,6 +8,7 @@ from psycopg_pool import ConnectionPool
 
 from faultlens.investigation_title import investigation_display_name as _display_name
 from faultlens.persistence.postgres.reference_reports import CANONICAL_ORIGIN_JOIN
+from faultlens.tool_registry import INVESTIGATION_TOOLSET
 
 
 def _report_availability(turns: list[dict[str, Any]]) -> tuple[Any, UUID | None, str | None]:
@@ -62,7 +63,20 @@ def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: 
         """, (investigation_id,)).fetchone()
         if investigation is None:
             return None
-        turns = canonical_turn_results(conn, investigation["conversation_id"], investigation_id=investigation_id)
+        conversation_id = investigation["conversation_id"]
+        turns = canonical_turn_results(conn, conversation_id, investigation_id=investigation_id)
+        # WAL can contain model-provided names. Project only known public
+        # tool identifiers and supply an empty result object for existing UI
+        # consumers; never read the stored result or other raw call fields.
+        tool_calls = conn.execute("""
+            SELECT c.id,c.tool_name,c.model_turn,c.call_index,c.status,'{}'::jsonb AS result
+            FROM investigation_turns it
+            JOIN turns t ON t.id=it.turn_id AND t.conversation_id=it.conversation_id
+            JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=t.conversation_id
+            JOIN investigation_tool_calls c ON c.turn_id=t.id AND c.conversation_id=t.conversation_id
+            WHERE it.investigation_id=%s AND it.conversation_id=%s AND c.tool_name=ANY(%s)
+            ORDER BY m.seq,t.attempt_number,t.id,c.model_turn,c.call_index,c.id
+        """, (investigation_id, conversation_id, sorted(INVESTIGATION_TOOLSET.tool_names))).fetchall()
         references = conn.execute("""
             SELECT DISTINCT ON (r.investigation_id) r.investigation_id AS referenced_investigation_id,
                    r.message_id AS source_message_id
@@ -72,7 +86,7 @@ def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: 
             JOIN message_investigation_references r ON r.message_id=m.id AND r.conversation_id=m.conversation_id
             WHERE it.investigation_id=%s AND it.conversation_id=%s AND r.investigation_id<>it.investigation_id
             ORDER BY r.investigation_id,m.seq,m.id
-        """, (investigation_id, investigation["conversation_id"])).fetchall()
+        """, (investigation_id, conversation_id)).fetchall()
     report, report_id, reason = _report_availability(turns)
     display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
     first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
@@ -84,9 +98,10 @@ def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: 
         "display_name": display_name or _display_name(first_body, investigation["source_content"]),
         "report": report, "report_available": report is not None, "report_id": report_id,
         "report_unavailable_reason": reason, "turns": results, "related_investigations": references,
-        # Public tool/evidence projections require separate authorization and
-        # retention contracts. Do not copy raw artifacts from the aggregate.
-        "tool_calls": [], "evidence": [],
+        "tool_calls": tool_calls,
+        # Turn evidence retirement governs model access; the public evidence
+        # endpoint still serves only legacy snapshots.
+        "evidence": [],
     }
 
 
