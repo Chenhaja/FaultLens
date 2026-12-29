@@ -615,7 +615,8 @@ worker.main()
         upstream.close()
 
 
-def test_supervised_replacement_resumes_same_turn_from_partial_tempo_search_batch(app: Harness) -> None:
+@pytest.mark.parametrize("tool_name", ["tempo_search", "tempo_read_trace"], ids=["search", "trace-by-id"])
+def test_supervised_replacement_resumes_same_turn_from_partial_tempo_search_batch(app: Harness, tool_name: str) -> None:
     """A native exit before WAL End preserves the exact Tempo result and permits one new read."""
     from test_tempo_http import TempoFixture
 
@@ -624,15 +625,39 @@ def test_supervised_replacement_resumes_same_turn_from_partial_tempo_search_batc
         app.env.update(FAULTLENS_TEMPO_URL=upstream.url, FAULTLENS_TEMPO_MAX_TRACES="2",
                        FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
                        FAULTLENS_MAX_CONTEXT_BYTES="32768")
-        upstream.replies["/api/search"] = lambda: (206, {"traces": [{"traceID": "retained"}, {"traceID": "trimmed"}]})
         call_ids = ("saved", "refresh", "bounded")
-        calls = [{"id": call_id, "type": "function", "function": {
-            "name": "tempo_search", "arguments": json.dumps({
+        if tool_name == "tempo_read_trace":
+            trace_ids = ("Trace_Original", "Trace_New", "Trace_Unread")
+            arguments = [{"trace_id": trace_id} for trace_id in trace_ids]
+            saved_target = "trace:Trace_Original"
+            expected_requests = [("/api/traces/Trace_Original", {}), ("/api/traces/Trace_New", {})]
+            retained_payload = {"batches": [{"scopeSpans": [{"spans": [
+                {"traceId": "Trace_Original", "spanId": "root", "name": "GET /cart"},
+                {"traceId": "Trace_Original", "spanId": "child", "parentSpanId": "root", "name": "GET db"},
+            ]}]}]}
+            original_payload = retained_payload
+            fresh_payload = {"batches": [{"scopeSpans": [{"spans": [
+                {"traceId": "Trace_New", "spanId": "root-new", "name": "GET /checkout"},
+            ]}]}]}
+        else:
+            arguments = [{
                 "query": f'{{ resource.service.name = "{call_id}" }}',
                 "start": "2023-11-14T22:13:20.25Z" if call_id == "saved" else "2023-11-14T22:13:20Z",
                 "end": "2023-11-14T22:14:20Z", "limit": 1,
-            }),
-        }} for call_id in call_ids]
+            } for call_id in call_ids]
+            saved_target = "search"
+            expected_requests = [
+                ("/api/search", {"query": [f'{{ resource.service.name = "{call_id}" }}'],
+                                 "start": ["1700000000"], "end": ["1700000060"], "limit": ["1"]})
+                for call_id in ("saved", "refresh")
+            ]
+            original_payload = {"traces": [{"traceID": "retained"}, {"traceID": "trimmed"}]}
+            retained_payload = {"traces": [{"traceID": "retained"}]}
+            fresh_payload = {"traces": [{"traceID": "fresh"}]}
+        upstream.replies[expected_requests[0][0]] = lambda: (206, original_payload)
+        calls = [{"id": call_id, "type": "function", "function": {
+            "name": tool_name, "arguments": json.dumps(tool_arguments),
+        }} for call_id, tool_arguments in zip(call_ids, arguments, strict=True)]
         question, report = "请读取 Tempo 调用链。", "已续接原轮次的调用链观察。"
         app.replies = [
             {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": calls}}]},
@@ -698,17 +723,18 @@ worker.main()
         assert supervised(app, crash).wait(timeout=25) == 74, app.log_text()
         queued = app.history(conversation)
         assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(turn_id, "queued")]
-        assert len(queued["messages"]) == len(app.calls) == len(upstream.calls) == 1
+        assert len(queued["messages"]) == len(app.calls) == 1
+        assert upstream.calls == expected_requests[:1]
         assert queue_jobs(app) == [job]
         original = json.loads(original_end.read_text(encoding="utf-8"))
         old_attempt = UUID(original["attempt_id"])
         saved = original["result"]
-        assert saved["data"]["data"]["traces"] == [{"traceID": "retained"}] and saved["completeness"] == "partial"
+        assert saved["data"]["data"] == retained_payload and saved["completeness"] == "partial"
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             saved_id, value = conn.execute(
                 "SELECT id::text,value FROM turn_evidence WHERE turn_id=%s AND model_turn=1 "
-                "AND call_id='saved' AND source='tempo' AND target='search' AND connection_id=%s",
-                (turn_id, upstream.url),
+                "AND call_id='saved' AND source='tempo' AND target=%s AND connection_id=%s",
+                (turn_id, saved_target, upstream.url),
             ).fetchone()
             assert saved["evidence_ids"] == [saved_id] and saved["data"] == value
             assert conn.execute(
@@ -720,7 +746,7 @@ worker.main()
                 "AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL",
             ).fetchone()
 
-        upstream.replies["/api/search"] = lambda: (200, {"traces": [{"traceID": "fresh"}]})
+        upstream.replies[expected_requests[1][0]] = lambda: (200, fresh_payload)
         replacement = bounded_worker + f'''
 from uuid import UUID
 from faultlens.persistence.postgres.tool_wal import ToolWalFenceLost
@@ -731,7 +757,7 @@ def check_old_owner(**kwargs):
     # The replacement already owns this running Turn; the old End must not land.
     stale_end = ToolWalEvent(ToolWalEventKind.END,
         ToolWalIdentity({conversation!r}, {turn_id!r}, 1, "saved", {str(dead)!r}, 0),
-        "tempo_search", CallState.COMPLETED, {{"status": "success"}})
+        {tool_name!r}, CallState.COMPLETED, {{"status": "success"}})
     try:
         bootstrap.record_tool_wal(kwargs["pool"], stale_end, attempt_id=UUID({str(old_attempt)!r}))
     except ToolWalFenceLost:
@@ -749,18 +775,14 @@ worker.main()
         ]
         assert queue_jobs(app) == [{**job, "status": "succeeded"}]
         assert len(app.calls) == 2 and not app.reply_overflow
-        assert upstream.calls == [
-            ("/api/search", {"query": [f'{{ resource.service.name = "{call_id}" }}'],
-                             "start": ["1700000000"], "end": ["1700000060"], "limit": ["1"]})
-            for call_id in ("saved", "refresh")
-        ]
+        assert upstream.calls == expected_requests
         results = [(message["tool_call_id"], json.loads(message["content"]))
                    for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
         assert tuple(call_id for call_id, _ in results) == call_ids
         assert results[0][1] == saved
         refreshed = results[1][1]
         assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
-        assert refreshed["data"]["data"]["traces"] == [{"traceID": "fresh"}]
+        assert refreshed["data"]["data"] == fresh_payload
         fresh_id, = refreshed["evidence_ids"]
         assert fresh_id != saved_id
         assert results[2][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
