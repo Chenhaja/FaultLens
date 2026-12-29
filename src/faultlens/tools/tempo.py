@@ -71,7 +71,7 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
 
     arguments = call.arguments
     query = start = end = None
-    empty_key = None
+    empty_keys: tuple[str, ...] = ()
     try:
         connection_id = connection["url"]
         adapter = TempoAdapter(
@@ -87,15 +87,16 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
             read = partial(adapter.search, query, start, end, limit=limit)
         elif call.name == "tempo_discover":
             if arguments["operation"] == "tags":
-                target, empty_key, read = "tags", "tagNames", adapter.tags
+                target, empty_keys, read = "tags", ("tagNames",), adapter.tags
             elif arguments["operation"] == "tag_values" and "tag" in arguments:
                 tag = arguments["tag"]
-                target, empty_key, read = "tag_values:" + tag, "values", partial(adapter.tag_values, tag)
+                target, empty_keys = "tag_values:" + tag, ("tagValues", "values")
+                read = partial(adapter.tag_values, tag)
             else:
                 return _failure("invalid_observation_arguments")
         elif call.name == "tempo_read_trace":
             trace_id = arguments["trace_id"]
-            target, empty_key, read = "trace:" + trace_id, "batches", partial(adapter.trace, trace_id)
+            target, empty_keys, read = "trace:" + trace_id, ("batches",), partial(adapter.trace, trace_id)
         else:
             return _failure("observation_not_allowed")
         try:
@@ -118,7 +119,9 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
         return _failure("sensitive_processing_failed")
     warnings = safe.value["warnings"]
     completeness = raw["completeness"]
-    empty = completeness == "no_match" or (empty_key is not None and raw["data"].get(empty_key) == [])
+    data = raw["data"]
+    items = next((data[key] for key in empty_keys if key in data), None)
+    empty = completeness == "no_match" or items == []
     evidence_id = uuid4()
     result = {
         "status": "success", "evidence_ids": [str(evidence_id)], "data": safe.value,

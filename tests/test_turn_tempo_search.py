@@ -284,8 +284,10 @@ def test_claimed_tempo_rechecks_ownership_and_cancellation_before_retry(delivery
 
 
 @pytest.mark.parametrize(("name", "arguments", "path", "data"), [
-    ("tempo_discover", {"operation": "tags"}, "/api/search/tags", {"tagNames": []}),
-    ("tempo_read_trace", {"trace_id": "trace-1"}, "/api/traces/trace-1", {"batches": []}),
+    pytest.param("tempo_discover", {"operation": "tags"}, "/api/search/tags", {"tagNames": []}, id="tags"),
+    pytest.param("tempo_discover", {"operation": "tag_values", "tag": "service.name"},
+                 "/api/search/tag/service.name/values", {"tagValues": []}, id="tag-values"),
+    pytest.param("tempo_read_trace", {"trace_id": "trace-1"}, "/api/traces/trace-1", {"batches": []}, id="trace"),
 ])
 @pytest.mark.parametrize(("case", "status", "calls"), [
     ("transient", "success", 2), ("empty", "success", 1), ("auth", "failed", 1), ("oversized", "failed", 1),
