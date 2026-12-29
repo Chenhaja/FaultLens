@@ -4,6 +4,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from uuid import uuid4
@@ -36,8 +37,13 @@ class PrometheusFixture:
                     payload: Any = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"job": "api"}, "value": [1700000000, "1"]}]}, "warnings": [], "infos": []}
                 else:
                     payload = {"status": "success", "data": [], "warnings": [], "infos": []}
-                encoded = json.dumps(owner.payload if owner.payload is not None else payload).encode()
-                self.send_response(200)
+                reply = owner.reply() if owner.reply is not None else (200, owner.payload if owner.payload is not None else payload)
+                if reply is None:
+                    self.close_connection = True
+                    return
+                status, payload = reply
+                encoded = json.dumps(payload).encode()
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
@@ -52,6 +58,7 @@ class PrometheusFixture:
         self.calls: list[str] = []
         self.authorizations: list[str | None] = []
         self.payload: dict[str, Any] | None = None
+        self.reply: Callable[[], tuple[int, Any] | None] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -144,7 +151,8 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert history["messages"][-1]["content"] == report
         assert len(app.calls) == 2 and not app.reply_overflow
         assert {item["function"]["name"] for item in app.calls[0]["body"]["tools"]} == {
-            "ask_user", "read_context_message", "submit_service_mapping", "prometheus_query", "prometheus_read_evidence",
+            "ask_user", "read_context_message", "submit_service_mapping",
+            "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
         }
         failed_call, metric_call = [m for m in app.calls[1]["body"]["messages"] if m["role"] == "tool"]
         assert [failed_call["tool_call_id"], metric_call["tool_call_id"]] == ["invalid-metric", "metric-one"]

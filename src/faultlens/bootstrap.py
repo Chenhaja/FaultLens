@@ -37,6 +37,7 @@ from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
@@ -71,10 +72,12 @@ def assemble_claimed_turn(
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
     gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
     selected: UUID | None = None
+    prometheus = PrometheusToolConfig.configured(settings)
     tempo = TempoToolConfig.configured(settings)
     loki = LokiToolConfig.configured(settings)
     observation_bindings = {
-        "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
+        "prometheus_discover": (prometheus, discover_prometheus),
+        "prometheus_query": (prometheus, query_prometheus),
         "tempo_discover": (tempo, observe_tempo),
         "tempo_search": (tempo, observe_tempo),
         "tempo_read_trace": (tempo, observe_tempo),
