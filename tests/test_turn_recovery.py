@@ -37,7 +37,7 @@ from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import ExecutionMode, build_default_registry
-from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
+from faultlens.recovery import RecoveryCall, RecoveryFrontier, ToolReceipt
 from faultlens.tempo import TempoAdapter
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
@@ -1379,18 +1379,25 @@ def test_turn_settlement_discards_partial_frontier_not_the_committed_observation
     assert _row(delivery_db, "SELECT count(*) AS n FROM turn_evidence WHERE turn_id=%s", (turn_id,))["n"] == 1
 
 
-def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(delivery_db):
-    reuse, same_args, probe = _request("reuse"), _request("fresh"), _request("probe", "tcp_tls_check", {})
+@pytest.mark.parametrize("probe_name", ["tcp_tls_check", "http_health_check"])
+@pytest.mark.parametrize("wal_state", ["absent", "pending", "running"])
+def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(
+    delivery_db, probe_name, wal_state,
+):
+    reuse, same_args, probe = _request("reuse"), _request("fresh"), _request("probe", probe_name, {})
     messages = [{"role": "user", "content": "Inspect the service"}, _assistant(reuse, same_args, probe)]
     original = _claimed_turn(delivery_db, messages)
-    _start(delivery_db, original, 1, reuse, same_args, probe)
-    # End without Running is still a committed result; Running without End is not.
+    recorded = (reuse, same_args) if wal_state == "absent" else (reuse, same_args, probe)
+    _start(delivery_db, original, 1, *recorded)
+    # A missing WAL row does not establish that the unfinished call never ran.
     _event(delivery_db, original, 1, reuse, ToolWalEventKind.END, {"status": "success", "sample": 41})
-    _event(delivery_db, original, 1, probe, ToolWalEventKind.RUNNING)
+    if wal_state == "running":
+        _event(delivery_db, original, 1, probe, ToolWalEventKind.RUNNING)
     replacement = _replace_owner(delivery_db, original)
     reread_ids = []
 
     async def replay(call):
+        assert call.tool_name == "prometheus_query", "recovery must not replay a probe"
         reread_ids.append(call.call_id)
         return {"status": "success", "sample": 42}
 
@@ -1400,12 +1407,15 @@ def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncerta
         saved, fresh, uncertain = [json.loads(message["content"]) for message in messages[2:]]
         assert saved == {"status": "success", "sample": 41}
         assert fresh == {"status": "success", "sample": 42, "recovery_observation": "new"}
-        assert uncertain == {"status": "unknown", "message": UNKNOWN_PROBE_MESSAGE}
+        assert uncertain == {
+            "status": "unknown",
+            "message": "探测结果未知。无法确认此前的探测是否已执行，因此为避免重复副作用，本次未重新发出探测。",
+        }
         return _response()
 
     result, input_ = _recover(
         delivery_db, replacement, model, fixture_proof=(1, messages),
-        replay_read_only={"prometheus_query": replay, "tcp_tls_check": replay},
+        replay_read_only={"prometheus_query": replay, probe_name: replay},
     )
     assert reread_ids == ["fresh"]
     assert input_.run.execution_generation == (str(original[1]), 1)
