@@ -35,9 +35,9 @@ from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
 from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
-from faultlens.tool_registry import ToolRegistry
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
 from faultlens.tools.conversation import ConversationTools
-from faultlens.tools.loki import LokiToolConfig, query_loki
+from faultlens.tools.loki import LokiToolConfig, loki_stats_argument_rejection, query_loki
 from faultlens.tools.observation import ObservationAccess, ObservationDenied
 from faultlens.tools.prometheus import PrometheusToolConfig, prometheus_argument_rejection, query_prometheus
 from faultlens.tools.prometheus_discovery import discover_prometheus
@@ -213,11 +213,22 @@ def assemble_claimed_turn(
             raise RecoveryRefused
         return rejection
 
+    def reject_loki_stats_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = loki_stats_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
+    loki_stats_admitted = (loki is not None and settings.allow_egress
+                           and CONVERSATION_TOOLSET.contains("loki_query_stats")
+                           and "loki_query_stats" in registry.names())
     recovery = PostgresTurnRecovery(
         pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
         prometheus_connection_id=(settings.prometheus_url
                                   if settings.prometheus_url is not None and settings.allow_egress else None),
         prometheus_argument_rejection=reject_prometheus_arguments if recovering else None,
+        loki_stats_connection_id=settings.loki_url if loki_stats_admitted else None,
+        loki_stats_argument_rejection=reject_loki_stats_arguments if recovering and loki_stats_admitted else None,
     )
 
     async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
@@ -228,6 +239,20 @@ def assemble_claimed_turn(
             raise RecoveryRefused
         return await execute_tool({"id": call.call_id, "name": "prometheus_query", "arguments": call.arguments,
                                    "identity": call.identity, "context": call.context})
+
+    async def replay_loki_stats(call: ToolCall) -> tuple[Any, int]:
+        if call.name != "loki_query_stats" or not loki_stats_admitted or loki is None or observation is None:
+            raise RecoveryRefused
+        context = loki.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
+        return await execute_tool({"id": call.call_id, "name": "loki_query_stats", "arguments": call.arguments,
+                                   "identity": call.identity, "context": context})
+
+    replays = {}
+    if recovering:
+        if recovery.prometheus_connection_id:
+            replays["prometheus_query"] = replay_prometheus
+        if loki_stats_admitted:
+            replays["loki_query_stats"] = replay_loki_stats
 
     def check_recovered_material(snapshot: RecoverySnapshot) -> bool:
         # Refuse proofs whose saved model-visible material is no longer safe
@@ -242,6 +267,8 @@ def assemble_claimed_turn(
         if conn is None:
             raise RecoveryRefused
         recovery.check_model_admission(conn, snapshot)
+
+    record_recovery = not recovering and ("prometheus_query" in observation_tools or loki_stats_admitted)
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
@@ -262,9 +289,9 @@ def assemble_claimed_turn(
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
         non_investigative_tools=mapping_tools | {"ask_user"},
-        recovery_frontier=recovery if "prometheus_query" in observation_tools and not recovering else None,
+        recovery_frontier=recovery if record_recovery else None,
         recovery_source=recovery if recovering else None,
-        replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
+        replay_read_only=replays or None,
         check_recovered_material=check_recovered_material if recovering else None,
         check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,

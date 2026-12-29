@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -36,6 +37,7 @@ from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
 )
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
+from test_loki_http import LokiFixture
 from test_prometheus_http import PrometheusFixture
 
 
@@ -190,6 +192,8 @@ def _assembled(pool, claim, tokenizer, complete, *, recovering=False, **override
         prometheus_bearer_token="fixture-observation-token", prometheus_timeout=1,
         prometheus_max_response=2048, prometheus_max_points=20, allow_egress=True,
         allow_insecure_monitoring_http=False, tempo_url=None, loki_url=None,
+        loki_username=None, loki_password=None, loki_bearer_token="fixture-loki-token",
+        loki_timeout=1, loki_max_response=2048, loki_max_entries=20, loki_max_points=20,
     )
 
     def owned(conn, turn_id, attempt_id):
@@ -336,6 +340,132 @@ def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_promet
     assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
     assert len(refreshed["evidence_ids"]) == 1 and refreshed["evidence_ids"] != [saved_id]
     assert unknown == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+    delivered = history(delivery_db, original[0])
+    assert [record["id"] for record in delivered["turns"]] == [original[1]]
+    assert delivered["messages"][-1]["content"] == "Continued"
+    assert _row(delivery_db, "SELECT attempt_id,worker_run_id,recovery_count,recovery_frontier FROM turns WHERE id=%s",
+                (original[1],)) == {"attempt_id": replacement[2], "worker_run_id": replacement[3],
+                                    "recovery_count": 1, "recovery_frontier": None}
+
+
+@pytest.fixture
+def loopback_loki():
+    upstream = LokiFixture()
+    try:
+        yield upstream
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("replacement_case", [
+    "match", "disconnect", "changed-origin", "egress-denied", "mixed-source", "retired", "retired-during-reread",
+    "changed-sensitive-policy",
+])
+def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_loki_stats_call(
+    delivery_db, _local_tokenizer, loopback_loki, replacement_case,
+):
+    upstream = loopback_loki
+    upstream.payload = {"status": "success", "data": {"entries": 1, "echo": "fixture-loki-token"}}
+    calls = [_request(call, "loki_query_stats", {
+        "query": f'{{app="{call}"}}', "start": "2023-11-14T22:13:20Z",
+        "end": "2023-11-14T22:12:20Z" if call == "rejected" else "2023-11-14T22:14:20Z",
+    }) for call in ("saved", "rejected", "refresh", "bounded")]
+    settings = {"loki_url": upstream.url, "prometheus_url": None}
+    if replacement_case == "mixed-source":
+        # Both tools are configured, so rejecting the recovery is a proof
+        # boundary, not a side effect of schema admission rejecting the batch.
+        settings["prometheus_url"] = upstream.url
+        calls[-1] = _request("bounded", args=_METRIC_ARGS)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(*calls)
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial, **settings)
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    recorded = []
+
+    async def interrupted_end(event):
+        # Lose every WAL event and stop after the first real evidence commit.
+        if event.kind is ToolWalEventKind.END:
+            assert event.identity.call_id == "saved"
+            recorded.append(event.result)
+            raise _Interrupted
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    saved, = recorded
+    assert saved["status"] == "success" and saved["data"]["data"]["echo"] == "[REDACTED]"
+    assert _row(delivery_db, "SELECT id::text,source,target,connection_id FROM turn_evidence WHERE turn_id=%s",
+                (original[1],)) == {"id": saved["evidence_ids"][0], "source": "loki", "target": "stats",
+                                    "connection_id": upstream.url}
+    assert len(upstream.calls) == 1
+    upstream.payload = None  # The up-to-date fixture response is different from the retained one.
+    if replacement_case == "disconnect":
+        upstream.reply = lambda *_: None
+    elif replacement_case == "changed-origin":
+        # Same loopback endpoint, different configured connection identity.
+        settings["loki_url"] += "/"
+    elif replacement_case == "egress-denied":
+        settings["allow_egress"] = False
+    elif replacement_case == "retired":
+        cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+    elif replacement_case == "retired-during-reread":
+        def retire_saved_evidence(_path, payload):
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+            return 200, payload
+
+        upstream.reply = retire_saved_evidence
+    elif replacement_case == "changed-sensitive-policy":
+        settings["sensitive_fields"] = ("entries",)
+    replacement = _replace_owner(delivery_db, original)
+    requests = []
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        assert {tool["function"]["name"] for tool in tools} == {
+            "ask_user", "read_context_message", "submit_service_mapping", "loki_discover", "loki_query_logs",
+            "loki_query_stats", "loki_read_evidence",
+        }
+        return _response()
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, model,
+                                             recovering=True, **settings)))
+    if replacement_case not in {"match", "disconnect"}:
+        assert result.error_code == "turn_recovery_unproven"
+        assert len(upstream.calls) == (2 if replacement_case == "retired-during-reread" else 1)
+        assert requests == []
+        failed, = history(delivery_db, original[0])["turns"]
+        assert (failed["id"], failed["status"], failed["assistant_message_id"]) == (original[1], "failed", None)
+        return
+    assert (result.status, result.model_turn) == (AgentRunStatus.REPORT, 2)
+    assert [(url.path, parse_qs(url.query)) for url in map(urlsplit, upstream.calls)] == [
+        ("/loki/api/v1/index/stats", {"query": [f'{{app="{call}"}}'],
+                                     "start": ["1700000000000000000"], "end": ["1700000060000000000"]})
+        for call in ("saved", "refresh")
+    ]
+    messages, = requests
+    batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
+    assert batch == calls
+    results = [(message["tool_call_id"], json.loads(message["content"]))
+               for message in messages if message["role"] == "tool"]
+    assert [call_id for call_id, _ in results] == ["saved", "rejected", "refresh", "bounded"]
+    assert results[0][1] == saved
+    assert results[1][1] == {"status": "failed", "error_code": "invalid_range", "evidence_ids": [], "requeried": False}
+    refreshed = results[2][1]
+    if replacement_case == "disconnect":
+        assert refreshed == {"status": "failed", "error_code": "loki_http_error", "evidence_ids": [],
+                             "requeried": False, "recovery_observation": "new"}
+    else:
+        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+        assert refreshed["data"]["data"] == {"entries": 1, "streams": 1, "bytes": 7}
+        refreshed_id, = refreshed["evidence_ids"]
+        assert refreshed_id not in saved["evidence_ids"]
+        assert _row(delivery_db, "SELECT conversation_id,turn_id,model_turn,call_id FROM turn_evidence WHERE id=%s",
+                    (UUID(refreshed_id),)) == {"conversation_id": original[0], "turn_id": original[1],
+                                                 "model_turn": 1, "call_id": "refresh"}
+    assert results[3][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
     delivered = history(delivery_db, original[0])
     assert [record["id"] for record in delivered["turns"]] == [original[1]]
     assert delivered["messages"][-1]["content"] == "Continued"
