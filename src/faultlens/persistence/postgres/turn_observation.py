@@ -62,6 +62,7 @@ class PostgresTurnObservation:
         result = snapshot.result
         with self.active_transaction() as conn:
             receipt = None
+            authority = None
             if (snapshot.source, snapshot.target) == ("prometheus", "query") and snapshot.recovery_arguments is not None:
                 authority = conn.execute(
                     "SELECT recovery_frontier FROM turns WHERE conversation_id=%s AND id=%s",
@@ -80,3 +81,13 @@ class PostgresTurnObservation:
                  result["query_duration_ms"], result["completeness"], Jsonb(result["data"]),
                  Jsonb(result["warnings"]), snapshot.sensitive_processed, Jsonb(receipt) if receipt else None),
             )
+            if authority is not None:
+                # Bind the evidence commit to the frontier atomically. Retain
+                # only bounded identifiers so a vanished receipt is detectable
+                # without WAL End. Unsupported/oversized results are unproven.
+                ids = authority["committed_evidence_ids"]
+                updated = None
+                if receipt is not None and len(ids) < len(authority["messages"][-1]["tool_calls"]):
+                    updated = Jsonb({**authority, "committed_evidence_ids": [*ids, str(snapshot.id)]})
+                conn.execute("UPDATE turns SET recovery_frontier=%s WHERE conversation_id=%s AND id=%s",
+                             (updated, self.conversation_id, self.turn_id))

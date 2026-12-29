@@ -9,7 +9,7 @@ from uuid import UUID
 
 from psycopg_pool import ConnectionPool
 
-from faultlens.config import Settings
+from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
 from faultlens.conversations import read_context_message
@@ -126,6 +126,9 @@ def assemble_claimed_turn(
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
         # Writes a frontier for the original Harness path only; takeover and
         # Worker/supervisor routing to recover_turn are separate work.
-        recovery_frontier=(PostgresTurnRecovery(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
-                           if "prometheus_query" in observation_tools else None),
+        recovery_frontier=(PostgresTurnRecovery(
+            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
+            evidence_retention_seconds=getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS),
+            prometheus_connection_id=settings.prometheus_url if settings.allow_egress else None,
+        ) if "prometheus_query" in observation_tools else None),
     )

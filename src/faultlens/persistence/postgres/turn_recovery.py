@@ -14,6 +14,8 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
+from faultlens.prometheus import PrometheusQuery
 from faultlens.recovery import (
     RecoveryCall, RecoveryClaim, RecoveryFenceLost, RecoveryFrontier, RecoveryRefused, RecoverySnapshot, ToolReceipt,
     encode_result,
@@ -106,6 +108,10 @@ class PostgresTurnRecovery:
     turn_id: UUID
     attempt_id: UUID
     worker_run_id: UUID
+    evidence_retention_seconds: int = DEFAULT_EVIDENCE_RETENTION_SECONDS
+    # The caller supplies this from current admitted settings, never from the
+    # saved model request or evidence. None means unavailable/egress denied.
+    prometheus_connection_id: str | None = None
 
     def _lock_claim(self, conn: Any, *, recovered: bool = True) -> Any:
         # Match delivery/observation lock order; never span external I/O.
@@ -151,10 +157,15 @@ class PostgresTurnRecovery:
 
     async def record(self, model_turn: int, messages: list[dict[str, Any]],
                      selected_investigation_id: UUID | None, sensitive_processed: bool) -> bool:
+        # This slice proves the first in-Turn batch only. A later transcript
+        # can contain observations from earlier rounds with independent retention.
+        if model_turn != 1 or self.prometheus_connection_id is None:
+            return False
         # False certifies no write was attempted. True can mean an ambiguous
         # commit; require a fenced invalidation even after a returned PG error.
         try:
-            if not _prometheus_batch(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES):
+            if (not _prometheus_batch(messages) or any(message.get("role") == "tool" for message in messages[:-1])
+                    or not _bounded_json(messages, _MAX_FRONTIER_BYTES)):
                 return False
         except (ValueError, TypeError, RecursionError):
             return False
@@ -176,9 +187,10 @@ class PostgresTurnRecovery:
             if not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"], selected):
                 return False
             self._write(conn, {
-                "proof_id": str(uuid4()), "model_turn": model_turn, "messages": messages,
+                "proof_id": str(uuid4()), "model_turn": model_turn, "messages": messages, "committed_evidence_ids": [],
                 "selected_investigation_id": str(selected) if selected else None,
                 "worker_run_id": str(self.worker_run_id), "recovery_count": current["recovery_count"],
+                "prometheus_connection_id": self.prometheus_connection_id,
                 "sensitive_processed": sensitive_processed,
             })
         return True
@@ -208,7 +220,7 @@ class PostgresTurnRecovery:
             claim = self._claim(current)
             try:
                 frontier, receipts = self._load_frontier(conn, current, claim)
-            except (RecoveryRefused, KeyError, ValueError, TypeError, RecursionError):
+            except (RecoveryRefused, KeyError, ValueError, TypeError, OverflowError, RecursionError):
                 frontier, receipts = None, ()
         wal = tuple(ToolReceipt(
             RecoveryCall(claim.conversation_id, claim.turn_id, row["model_turn"], row["call_id"],
@@ -223,53 +235,79 @@ class PostgresTurnRecovery:
         frontier = self._read_frontier(conn, current, claim)
         if frontier is None:
             return None, ()
-        receipts, sensitive = self._read_observations(conn, frontier)
+        receipts, sensitive = self._read_observations(conn, frontier, current["recovery_frontier"]["committed_evidence_ids"])
         return replace(frontier, sensitive_processed=frontier.sensitive_processed or sensitive), receipts
 
     def _read_frontier(self, conn: Any, current: Any, claim: RecoveryClaim) -> RecoveryFrontier | None:
         authority = current["recovery_frontier"]
         if authority is None:
             return None
-        if (authority["worker_run_id"] != str(current["recovered_run_id"])
+        if (self.prometheus_connection_id is None
+                or authority["prometheus_connection_id"] != self.prometheus_connection_id
+                or authority["worker_run_id"] != str(current["recovered_run_id"])
                 or authority["recovery_count"] != claim.recovery_count - 1
-                or type(authority["model_turn"]) is not int or authority["model_turn"] < 1):
+                or type(authority["model_turn"]) is not int or authority["model_turn"] != 1):
             raise RecoveryRefused
         selected = authority["selected_investigation_id"]
         selected = UUID(selected) if selected is not None else None
         messages = authority["messages"]
-        if (not _prometheus_batch(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES)
+        if not _prometheus_batch(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES):
+            raise RecoveryRefused
+        if (any(message.get("role") == "tool" for message in messages[:-1])
                 or not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"], selected)):
             raise RecoveryRefused
         # Only the final assistant message can supply calls for this frontier.
         return RecoveryFrontier(claim, authority["model_turn"], messages, len(messages) - 1,
                                 UUID(authority["proof_id"]), selected, authority["sensitive_processed"])
 
-    def _read_observations(self, conn: Any, frontier: RecoveryFrontier) -> tuple[tuple[ToolReceipt, ...], bool]:
+    def _read_observations(
+        self, conn: Any, frontier: RecoveryFrontier, committed_ids: list[str],
+    ) -> tuple[tuple[ToolReceipt, ...], bool]:
         rows = conn.execute(
-            "SELECT id,model_turn,call_id,source,target,value,warnings,completeness,"
-            "sensitive_processed,recovery_receipt FROM turn_evidence "
+            "SELECT id,model_turn,call_id,source,target,connection_id,query,observed_at,observed_start,observed_end,"
+            "step_seconds,query_duration_ms,value,warnings,completeness,sensitive_processed,recovery_receipt,"
+            "executed_at < clock_timestamp()-make_interval(secs => %s) AS expired FROM turn_evidence "
             "WHERE conversation_id=%s AND turn_id=%s AND model_turn>=%s "
             "ORDER BY model_turn,id LIMIT %s FOR SHARE",
-            (self.conversation_id, self.turn_id, frontier.model_turn, _MAX_BATCH_CALLS + 1),
+            (self.evidence_retention_seconds, self.conversation_id, self.turn_id, frontier.model_turn,
+             _MAX_BATCH_CALLS + 1),
         ).fetchall()
-        if len(rows) > _MAX_BATCH_CALLS:
+        if (len(rows) > _MAX_BATCH_CALLS or not isinstance(committed_ids, list) or len(committed_ids) != len(rows)
+                or set(committed_ids) != {str(row["id"]) for row in rows}):
+            # Missing committed evidence is not an unexecuted or unknown call,
+            # even if WAL Start/End are entirely absent.
             raise RecoveryRefused
         receipts = []
         for row in rows:
             proof = row["recovery_receipt"]
-            if (row["model_turn"] != frontier.model_turn or (row["source"], row["target"]) != ("prometheus", "query")
+            if (row["expired"] or row["model_turn"] != frontier.model_turn
+                    or (row["source"], row["target"]) != ("prometheus", "query")
+                    or row["connection_id"] != self.prometheus_connection_id
                     or not isinstance(proof, dict) or proof["proof_id"] != str(frontier.proof_id)
                     or type(proof["call_index"]) is not int or proof["call_index"] < 0):
                 raise RecoveryRefused
             arguments = json.loads(proof["arguments"])
             value = row["value"]
+            if not (isinstance(arguments, dict) and _bounded_json(arguments, _MAX_ARGUMENT_BYTES)
+                    and isinstance(value, dict) and value.get("status") == "success"
+                    and isinstance(value.get("data"), (dict, list)) and isinstance(value.get("warnings"), list)):
+                raise RecoveryRefused
+            request = PrometheusQuery.parse(arguments)
+            observed_at = request.start if request.mode == "instant" else None
+            step_seconds = request.step.total_seconds() if request.step is not None else None
+            data, warnings = value["data"], value["warnings"]
+            empty = data == [] or (isinstance(data, dict) and data.get("result") == [])
+            completeness = "partial" if warnings else "empty" if empty else "complete"
+            duration = value.get("duration_ms")
+            if ((request.query, request.start, request.end, observed_at, step_seconds) != (
+                    row["query"], row["observed_start"], row["observed_end"], row["observed_at"], row["step_seconds"],
+                ) or (warnings, completeness, duration) != (row["warnings"], row["completeness"], row["query_duration_ms"])):
+                raise RecoveryRefused
             result = {
                 "status": "success", "evidence_ids": [str(row["id"])], "data": value,
-                "warnings": row["warnings"], "query_duration_ms": value.get("duration_ms"),
-                "completeness": row["completeness"], "requeried": True,
+                "warnings": warnings, "query_duration_ms": duration, "completeness": completeness, "requeried": True,
             }
-            if (not isinstance(arguments, dict) or not _bounded_json(arguments, _MAX_ARGUMENT_BYTES)
-                    or not _bounded_json(result, _MAX_OBSERVATION_BYTES)):
+            if not _bounded_json(result, _MAX_OBSERVATION_BYTES):
                 raise RecoveryRefused
             call = RecoveryCall(str(self.conversation_id), str(self.turn_id), row["model_turn"], row["call_id"],
                                 _SUPPORTED_TOOL, arguments)
@@ -296,7 +334,7 @@ class PostgresTurnRecovery:
             try:
                 if self._load_frontier(conn, current, frontier.claim) != (frontier, snapshot.domain_receipts):
                     raise RecoveryRefused
-            except (KeyError, ValueError, TypeError, RecursionError):
+            except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
                 raise RecoveryRefused from None
             self._write(conn, None)
             yield
