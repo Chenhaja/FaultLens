@@ -108,8 +108,9 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     """Run model/tool steps against Harness-owned in-memory messages.
 
     The final normal model turn is always a tools=[] request.  A non-empty
-    assistant正文 after tool work is the report; an empty, truncated, or
-    unavailable final response gets exactly one tools=[] handoff request.
+    assistant正文 after tool work is the report. An undeliverable final report,
+    including early truncated prose after tool work, can get one tools=[]
+    handoff request; a forbidden tool call cannot.
     """
     tools = runtime.tools
     model_turn = runtime.model_turn_start
@@ -127,7 +128,10 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             try:
                 response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
-                if (final_round or (request_tools == [] and has_investigation_material)) and exc.code in _UNDELIVERABLE_REPORT_ERRORS:
+                report_expected = final_round or (request_tools == [] and has_investigation_material)
+                truncated_report = (has_investigation_material and exc.code == "invalid_model_response"
+                                    and exc.diagnostics.get("parse_reason") == "truncated_prose")
+                if (report_expected and exc.code in _UNDELIVERABLE_REPORT_ERRORS) or truncated_report:
                     return await _handoff(runtime, model_turn)
                 raise
             message, finish = _assistant_response(response)

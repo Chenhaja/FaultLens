@@ -74,7 +74,7 @@ class ModelFailure(Exception):
             elif key == "parse_reason" and value in {
                 "sse_framing", "sse_json", "chunk_envelope", "finish_reason",
                 "message_structure", "tool_structure", "tool_arguments",
-                "unsupported_delta", "unsafe_text",
+                "unsupported_delta", "unsafe_text", "truncated_prose",
             }:
                 self.diagnostics[key] = value
 
@@ -197,7 +197,7 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     return result
 
 
-def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, Any]:
+def _assemble_stream(raw: bytes, *, allow_truncated: bool = False, tools_allowed: bool = True) -> dict[str, Any]:
     """还原有界 SSE 完整响应，拒绝截断及不支持的增量协议。"""
     result: dict[str, Any] = {}
     message: dict[str, Any] = {}
@@ -242,6 +242,11 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, 
             if not isinstance(choice, dict) or choice.get("index") != 0 or finish is not None:
                 raise ValueError
             delta = choice.get("delta")
+            # Preserve a disabled-tool violation before generic protocol validation can mask it.
+            if not tools_allowed and (choice.get("finish_reason") == "tool_calls" or (
+                isinstance(delta, dict) and (delta.get("tool_calls") or delta.get("function_call"))
+            )):
+                raise ModelFailure("tools_returned_when_disabled")
             if not isinstance(delta, dict):
                 raise ValueError
             for key, value in delta.items():
@@ -285,6 +290,13 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, 
                 finish = choice["finish_reason"]
         if not done:
             raise _invalid_response("sse_framing")
+        if finish in ("length", "max_tokens") and not tool_calls:
+            content = message.get("content")
+            if message.get("role") == "assistant" and isinstance(content, str) and content.strip():
+                # Verify the partial prose, but never return it as a completed answer.
+                validate_response({**result, "choices": [{"finish_reason": finish, "message": message}]},
+                                  allow_truncated=True)
+                raise _invalid_response("truncated_prose")
         if finish not in {"stop", "tool_calls"}:
             raise _invalid_response("finish_reason")
         if finish == "tool_calls":
@@ -380,7 +392,7 @@ async def _request(settings: Settings, messages: list[dict[str, Any]], tools: li
                             "response_chunks_observed": chunks,
                         })
                     try:
-                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated)
+                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated, tools_allowed=bool(tools))
                     except ModelFailure as exc:
                         if response_capture_path is not None:
                             captured = bytes(buffer[:RESPONSE_CAPTURE_MAX_BYTES])

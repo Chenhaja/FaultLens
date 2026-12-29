@@ -364,6 +364,142 @@ def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.Mon
     assert received == [request]
 
 
+@pytest.fixture
+def react_model_stub(monkeypatch: pytest.MonkeyPatch):
+    """Use the real model request path with only the external SSE transport replaced."""
+    import json
+    from faultlens.context.report_request import project_no_tool_request
+    from faultlens.llm.response import prepare_turn_response
+    from faultlens.safety import SensitivePolicy
+
+    settings = Settings(
+        dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
+        thinking="disabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
+        max_input=16384, max_context=65536, max_response=65536, max_input_tokens=4096,
+        max_output_tokens=128, model_context_tokens=8192, token_reserve=32, token_counter=load_tokenizer(DATA),
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
+    )
+    policy = SensitivePolicy(settings)
+    replies = []
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(replies.pop(0)))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    async def model(messages, tools):
+        wire_messages = project_no_tool_request(messages) if tools == [] else messages
+        response = await complete(settings, wire_messages, tools=tools)
+        return prepare_turn_response(policy, response)[0]
+
+    return model, requests, replies
+
+
+@pytest.mark.parametrize("finish", ["stop", "tool_calls"])
+def test_final_report_with_forbidden_streamed_tool_call_never_executes_or_compensates(react_model_stub, finish: str) -> None:
+    from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
+    from test_conversation_http import stream_reply
+
+    model, requests, replies = react_model_stub
+    replies.extend([
+        stream_reply({"choices": [{"finish_reason": finish, "message": {
+            "role": "assistant", "content": "Not a report.", "tool_calls": [{
+                "id": "forbidden", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+            }],
+        }}]}),
+        stream_reply({"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "Unexpected compensation.",
+        }}]}),
+    ])
+    executed = []
+
+    async def execute(call):
+        executed.append(call)
+        return {"status": "success"}
+
+    result = asyncio.run(react_loop(AgentRunInput(
+        [{"role": "user", "content": "Finish the investigation."}], model,
+        tools=tool_request()["tools"], execute_tool=execute, model_turn_start=29,
+    )))
+
+    assert [(request["tools"], request["max_tokens"]) for request in requests] == [([], 128)]
+    assert executed == []
+    assert (result.status, result.error_code, result.report, result.model_turn) == (
+        AgentRunStatus.FAILED, "tools_returned_when_disabled", "", 30,
+    )
+
+
+@pytest.mark.parametrize("finish", ["length", "max_tokens"])
+def test_early_truncated_report_after_tool_work_gets_one_tools_disabled_handoff(react_model_stub, finish: str) -> None:
+    import json
+    from faultlens.prompt import request_context_message
+    from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
+    from test_conversation_http import stream_reply
+
+    model, requests, replies = react_model_stub
+    replies.extend([
+        stream_reply({"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{
+                "id": "check-api", "type": "function", "function": {"name": "lookup", "arguments": '{"service":"api"}'},
+            }],
+        }}]}),
+        stream_reply({"choices": [{"finish_reason": finish, "message": {
+            "role": "assistant", "content": "The preliminary evidence suggests",
+        }}]}),
+        stream_reply({"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "The API returned 503. Check upstream health next.",
+        }}]}),
+    ])
+    executed = []
+
+    async def execute(call):
+        executed.append(call["id"])
+        return {"status": "success", "http_status": 503}
+
+    tools = tool_request()["tools"]
+    result = asyncio.run(react_loop(AgentRunInput(
+        [request_context_message([]), {"role": "user", "content": "Investigate API errors."}],
+        model, tools=tools, execute_tool=execute,
+    )))
+
+    assert [(request["tools"], request["max_tokens"]) for request in requests] == [(tools, 128), (tools, 128), ([], 128)]
+    assert executed == ["check-api"]
+    assert "brief handoff" in requests[-1]["messages"][0]["content"]
+    envelope = json.loads(requests[-1]["messages"][1]["content"])
+    assert envelope["items"][0]["kind"] == "turn_tool_history"
+    assert json.loads(envelope["items"][0]["data"][-1]["content"])["http_status"] == 503
+    assert all("preliminary evidence" not in message["content"] for message in requests[-1]["messages"])
+    assert (result.status, result.report, result.model_turn) == (
+        AgentRunStatus.HANDOFF, "The API returned 503. Check upstream health next.", 2,
+    )
+
+
+@pytest.mark.parametrize("first_reply", [
+    pytest.param(b"data: not-json\n\ndata: [DONE]\n\n", id="malformed-sse"),
+    pytest.param(b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Unfinished"},'
+                 b'"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', id="truncated-ordinary-prose"),
+])
+def test_undeliverable_ordinary_no_tool_answer_does_not_compensate(react_model_stub, first_reply: bytes) -> None:
+    from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
+
+    model, requests, replies = react_model_stub
+    replies.append(first_reply)
+    result = asyncio.run(react_loop(AgentRunInput(
+        [{"role": "user", "content": "Hello"}], model, tools=[],
+    )))
+
+    assert [(request["tools"], request["max_tokens"]) for request in requests] == [([], 128)]
+    assert (result.status, result.error_code, result.report, result.model_turn) == (
+        AgentRunStatus.FAILED, "invalid_model_response", "", 1,
+    )
+
+
 @pytest.mark.parametrize(("finish", "content", "oversized"), [
     pytest.param("length", "Partial report", False, id="truncated"),
     pytest.param("stop", "", False, id="empty"),
