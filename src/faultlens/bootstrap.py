@@ -18,7 +18,7 @@ from faultlens.context.request import ConversationContextPreparerAdapter, fit_op
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
-from faultlens.model import ModelFailure
+from faultlens.model import ModelFailure, complete
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
@@ -26,8 +26,10 @@ from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, a
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
+from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
 from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
 from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
@@ -37,6 +39,14 @@ from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+
+
+async def complete_conversation(
+    settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    defer_arguments = any(tool["function"]["name"] == SUBMIT_SERVICE_MAPPING for tool in tools or ())
+    return await complete(settings, messages, tools=tools,
+                          defer_tool_arguments=frozenset({SUBMIT_SERVICE_MAPPING}) if defer_arguments else frozenset())
 
 
 def assemble_claimed_turn(
@@ -75,16 +85,22 @@ def assemble_claimed_turn(
     saved_reads = {name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections}
     observation_tools.update({name: partial(read_evidence, settings=settings, process=policy.process)
                               for name in saved_reads})
-    capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
+    capability = ConversationTools(
+        registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools,
+        submit_mapping=submit_turn_mapping if connections else None,
+    )
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
         nonlocal selected
         selected = selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
+        mapping = PostgresTurnServiceMapping(observation, retention_seconds)
         evidence = PostgresTurnEvidence(observation, retention_seconds)
 
         def context_for(call: ToolCall) -> AgentToolContext:
+            if call.name == SUBMIT_SERVICE_MAPPING and connections:
+                return AgentToolContext(connections, {}, {SUBMIT_SERVICE_MAPPING: TurnMappingAccess(mapping.settle)})
             source = saved_reads.get(call.name)
             if source is not None:
                 return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": evidence.read})
@@ -119,8 +135,10 @@ def assemble_claimed_turn(
         except SensitiveFailure:
             raise ModelFailure("sensitive_processing_failed") from None
 
+    mapping_tools = frozenset({SUBMIT_SERVICE_MAPPING}) if connections else frozenset()
+
     def prepare_response(response: dict[str, Any], tools: list[dict[str, Any]] | None) -> tuple[dict[str, Any], int]:
-        safe_response, count = prepare_turn_response(policy, response)
+        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=mapping_tools if tools else frozenset())
         if tools:
             capability.validate_batch(safe_response)
         return safe_response, count
@@ -169,6 +187,7 @@ def assemble_claimed_turn(
         worker_run_id=str(worker_run_id),
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
+        non_investigative_tools=mapping_tools,
         # Writes a frontier for the original Harness path only; takeover and
         # Worker/supervisor routing to recover_turn are separate work.
         recovery_frontier=(PostgresTurnRecovery(

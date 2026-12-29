@@ -73,13 +73,14 @@ class PostgresTurnObservation:
             conn.execute(
                 "INSERT INTO turn_evidence (id,conversation_id,turn_id,model_turn,call_id,source,target,"
                 "connection_id,observed_start,observed_end,observed_at,query,step_seconds,"
-                "query_duration_ms,completeness,value,warnings,sensitive_processed,recovery_receipt) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "query_duration_ms,completeness,value,warnings,sensitive_processed,recovery_receipt,acquisition_succeeded) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (snapshot.id, self.conversation_id, self.turn_id, identity.model_turn, identity.call_id,
                  snapshot.source, snapshot.target, snapshot.connection_id, snapshot.start, snapshot.end,
                  snapshot.observed_at, snapshot.query, snapshot.step_seconds,
                  result["query_duration_ms"], result["completeness"], Jsonb(result["data"]),
-                 Jsonb(result["warnings"]), snapshot.sensitive_processed, Jsonb(receipt) if receipt else None),
+                 Jsonb(result["warnings"]), snapshot.sensitive_processed, Jsonb(receipt) if receipt else None,
+                 result.get("status") == "success" and not result.get("returned_after_cancel")),
             )
             if authority is not None:
                 # Bind the evidence commit to the frontier atomically. Retain

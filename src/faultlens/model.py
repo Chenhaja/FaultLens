@@ -84,7 +84,9 @@ def _invalid_response(reason: str) -> ModelFailure:
     return ModelFailure("invalid_model_response", diagnostics={"parse_reason": reason})
 
 
-def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str, Any]:
+def validate_response(
+    result: Any, *, allow_truncated: bool = False, defer_tool_arguments: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """验证完整助手正文或结构化工具请求，保留工具调用附带的说明文本。
 
     Args:
@@ -112,6 +114,7 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
     if message.get("role") != "assistant":
         raise _invalid_response("message_structure")
     empty_prose = False
+    envelope = result
     if choice.get("finish_reason") == "stop":
         if calls:
             raise _invalid_response("tool_structure")
@@ -124,6 +127,7 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
         if not isinstance(calls, list) or not calls:
             raise _invalid_response("tool_structure")
         identifiers: set[str] = set()
+        checked_calls: list[dict[str, Any]] = []
         for call in calls:
             if not isinstance(call, dict) or call.get("type") != "function" or not isinstance(call.get("id"), str) or not call["id"] or call["id"] in identifiers:
                 raise _invalid_response("tool_structure")
@@ -131,12 +135,20 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
             function = call.get("function")
             if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not function["name"] or not isinstance(function.get("arguments"), str):
                 raise _invalid_response("tool_structure")
+            if function["name"] in defer_tool_arguments:
+                # Validate every other field in the original envelope. Leave this
+                # text for the caller's sensitive processing and per-call parser.
+                checked_calls.append({**call, "function": {**function, "arguments": ""}})
+                continue
+            checked_calls.append(call)
             try:
                 arguments = json.loads(function["arguments"])
             except ValueError:
                 raise _invalid_response("tool_arguments") from None
             if not isinstance(arguments, dict):
                 raise _invalid_response("tool_arguments")
+        if defer_tool_arguments:
+            envelope = {**result, "choices": [{**choice, "message": {**message, "tool_calls": checked_calls}}]}
     if message.get("function_call") or message.get("refusal"):
         raise _invalid_response("unsupported_delta")
 
@@ -153,8 +165,8 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
                 check_text(child, depth + 1)
 
     try:
-        check_text(result)
-        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        check_text(envelope)
+        json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError):
         raise _invalid_response("unsafe_text") from None
     if empty_prose:
@@ -162,7 +174,7 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
     return result
 
 
-async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None, tool_choice: str | dict[str, Any] | None = None, evaluator_budget_final: bool = False, response_capture_path: Path | None = None, allow_truncated: bool = False) -> dict[str, Any]:
+async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None, tool_choice: str | dict[str, Any] | None = None, evaluator_budget_final: bool = False, response_capture_path: Path | None = None, allow_truncated: bool = False, defer_tool_arguments: frozenset[str] = frozenset()) -> dict[str, Any]:
     """向唯一配置的外部模型请求完整正式回答。
 
     Args:
@@ -187,7 +199,8 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     try:
         result = await _request(settings, messages, tools if tools is not None else [], tool_choice=tool_choice,
                                 response_limit=EVALUATOR_FINAL_RESPONSE_BYTES if evaluator_budget_final else None,
-                                response_capture_path=response_capture_path, allow_truncated=allow_truncated)
+                                response_capture_path=response_capture_path, allow_truncated=allow_truncated,
+                                defer_tool_arguments=defer_tool_arguments)
     except ModelFailure as exc:
         logger.warning("模型调用失败，不自动重试", exc_info=True, extra={
             "event": "model_failed", "error_code": exc.code,
@@ -197,11 +210,17 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     except Exception:
         logger.exception("模型调用发生非预期故障", extra={"event": "model_failed", "error_code": "internal_error"})
         raise
-    logger.info("模型完整响应校验完成", extra={"event": "model_completed", "count": 1, "duration_ms": round((time.monotonic()-started)*1000), "output_bytes": len(json.dumps(result, ensure_ascii=False).encode())})
+    # A deferred argument can contain an unpaired surrogate. Count the decoded
+    # response safely without logging or modifying the text that policy sees.
+    output_bytes = len(json.dumps(result, ensure_ascii=False).encode("utf-8", errors="surrogatepass"))
+    logger.info("模型完整响应校验完成", extra={"event": "model_completed", "count": 1, "duration_ms": round((time.monotonic()-started)*1000), "output_bytes": output_bytes})
     return result
 
 
-def _assemble_stream(raw: bytes, *, allow_truncated: bool = False, tools_allowed: bool = True) -> dict[str, Any]:
+def _assemble_stream(
+    raw: bytes, *, allow_truncated: bool = False, tools_allowed: bool = True,
+    defer_tool_arguments: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """还原有界 SSE 完整响应，拒绝截断及不支持的增量协议。"""
     result: dict[str, Any] = {}
     message: dict[str, Any] = {}
@@ -310,7 +329,7 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False, tools_allowed
         elif tool_calls:
             raise _invalid_response("tool_structure")
         result["choices"] = [{"finish_reason": finish, "message": message}]
-        return validate_response(result, allow_truncated=allow_truncated)
+        return validate_response(result, allow_truncated=allow_truncated, defer_tool_arguments=defer_tool_arguments)
     except (ValueError, UnicodeError, TypeError, KeyError, RecursionError):
         raise _invalid_response(reason) from None
 
@@ -323,7 +342,7 @@ def build_request_payload(settings: Settings, messages: list[dict[str, Any]], to
     return payload
 
 
-async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None, response_limit: int | None = None, response_capture_path: Path | None = None, allow_truncated: bool = False) -> dict[str, Any]:
+async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None, response_limit: int | None = None, response_capture_path: Path | None = None, allow_truncated: bool = False, defer_tool_arguments: frozenset[str] = frozenset()) -> dict[str, Any]:
     """执行一次受本地 token、字节限额和总 deadline 保护的外部 HTTP 调用。"""
     if not settings.allow_egress:
         raise ModelFailure("egress_denied")
@@ -396,7 +415,10 @@ async def _request(settings: Settings, messages: list[dict[str, Any]], tools: li
                             "response_chunks_observed": chunks,
                         })
                     try:
-                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated, tools_allowed=bool(tools))
+                        return _assemble_stream(
+                            bytes(buffer), allow_truncated=allow_truncated, tools_allowed=bool(tools),
+                            defer_tool_arguments=defer_tool_arguments,
+                        )
                     except ModelFailure as exc:
                         if response_capture_path is not None:
                             captured = bytes(buffer[:RESPONSE_CAPTURE_MAX_BYTES])

@@ -62,6 +62,7 @@ class ClaimedTurnInput:
     tool_execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
     recovery_frontier: RecoveryFrontierWriter | None = None
+    non_investigative_tools: frozenset[str] = frozenset()
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
 
 
@@ -134,6 +135,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             tool_context_factory=tool_context, tool_wal=turn.tool_wal,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
             before_tool_batch=record_frontier if frontier is not None else None,
+            non_investigative_tools=turn.non_investigative_tools,
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
