@@ -40,14 +40,15 @@ def _tools(*calls):
 @pytest.mark.parametrize("outcome", [
     "report", "early_answer", "early_question", "cancel_turn", "cancel_investigation", "invalid_response",
     "tools_then_report", "included_before_cancel", "during_batch", "batch_failed", "batch_cancelled",
-    "late_first_supplement", "late_early_answer", "late_early_question", "penultimate_question",
+    "late_first_supplement", "late_early_answer", "late_early_question", "rejected_question",
+    "penultimate_question", "penultimate_rejected_question",
     "successive_supplements", "successive_then_unusable", "exit_before_freeze", "exit_after_inclusion",
 ])
 def test_running_continuation_settles_supplement_at_the_normal_response_boundary(delivery_db, monkeypatch, outcome):
     origin = "http://testserver"
     secret = "fixture-private-region"
     exit_case = outcome.startswith("exit_")
-    penultimate = outcome == "penultimate_question"
+    penultimate = outcome.startswith("penultimate_")
     final_round = 30  # The specified limit; do not replace the runtime limit in this case.
     thinking = "enabled" if outcome in {"tools_then_report", "included_before_cancel"} else "disabled"
     settings = Settings(
@@ -89,6 +90,7 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
     next_request, return_report = asyncio.Event(), asyncio.Event()
     requests, replies = [], []
     successive = outcome.startswith("successive_")
+    rejected_question = outcome.endswith("rejected_question")
     late_first = outcome.startswith("late_")
     blocked_batch = exit_case or successive or late_first or outcome in {"during_batch", "batch_failed", "batch_cancelled"}
     tool_release = [Event() for _ in range(4 if successive else 2)] if blocked_batch else []
@@ -154,8 +156,11 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
         assert created.status_code == 201, created.text
         url = f"/api/conversations/{created.json()['id']}"
 
-        def send(content, submission_id=None):
-            return client.post(f"{url}/messages", json={"content": content, "submission_id": submission_id or str(uuid4())})
+        def send(content, submission_id=None, *, supplement_turn_id=None):
+            body = {"content": content, "submission_id": submission_id or str(uuid4())}
+            if supplement_turn_id is not None:
+                body["supplement_turn_id"] = supplement_turn_id
+            return client.post(f"{url}/messages", json=body)
 
         def no_private_receipt(payload):
             encoded = json.dumps(payload)
@@ -257,23 +262,55 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert await asyncio.to_thread(tool_started[0].wait, 5)
                     assert len(requests) == 2
 
-                if late_first:
+                if rejected_question:
+                    assert before["can_submit_supplement"] is True
+                    replies.append(_tools(("rejected-question", "ask_user", {
+                        "question": " ", "missing_information_significance": "Rejected proposal payload",
+                    })))
+                    return_batch.set()
+                    await after_batch.wait()
+                    wire = requests[-1]
+                    opened = history()
+                    assert opened["turns"][-1]["status"] == "running"
+                    assert opened["active_investigation"] == investigation
+                    assert opened["messages"] == before["messages"] and opened["supplements"] == []
+                    if penultimate:
+                        assert wire["tools"] == []
+                        assert opened["can_submit_supplement"] is False and opened["supplement_turn_id"] is None
+                        assert send(supplement, supplement_turn_id=turn["id"]).status_code == 409
+                        replies.append(_reply(report))
+                        return_response.set()
+                        final = await delivered()
+                        assert final["turns"][-1]["result_type"] == "report"
+                        assert final["supplements"] == []
+                        assert len(requests) == final_round + 1 and not replies
+                        return
+                    assert wire["tools"] == boundary_request["tools"] and wire["tools"]
+                    rejection = wire["messages"][-1]
+                    assert (rejection["role"], rejection["tool_call_id"], json.loads(rejection["content"])) == (
+                        "tool", "rejected-question", {"status": "failed", "error_code": "invalid_arguments"},
+                    )
+                    assert opened["can_submit_supplement"] is True
+                    assert opened["supplement_turn_id"] == turn["id"]
+                elif late_first:
                     for release in tool_release:
                         release.set()
                     await after_batch.wait()
                     assert history()["supplements"] == []
+                if late_first or rejected_question:
                     assert not any(message.get("content") == supplement for message in requests[2]["messages"])
 
                 check_receipt_order = outcome == "successive_supplements"
                 submission = "00000000-0000-4000-8000-000000000002" if check_receipt_order else str(uuid4())
-                accepted = send(supplement, submission)
+                binding = {"supplement_turn_id": turn["id"]} if rejected_question else {}
+                accepted = send(supplement, submission, **binding)
                 assert accepted.status_code == 202, accepted.text
                 receipt = accepted.json()
                 no_private_receipt(receipt)
                 assert receipt == {"status": "pending_supplement", "user_message_id": receipt["user_message_id"],
                                    "investigation_id": investigation["id"], "turn_id": turn["id"]}
-                assert send(supplement, submission).json() == receipt
-                assert send(supplement + "!", submission).status_code == 409
+                assert send(supplement, submission, **binding).json() == receipt
+                assert send(supplement + "!", submission, **binding).status_code == 409
                 assert send("A separate submission while this one is pending").status_code == 409
                 pending = history()
                 assert pending["cursor"] != before["cursor"]
@@ -330,7 +367,8 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert len(claimed_jobs) == 2 and failed_job.id == claimed_jobs[-1]
                     return
 
-                if outcome in {"early_answer", "early_question", "late_early_answer", "late_early_question", "penultimate_question"}:
+                if outcome in {"early_answer", "early_question", "late_early_answer", "late_early_question",
+                               "rejected_question", "penultimate_question"}:
                     stale = "Stale: this response cannot reflect the newly accepted supplement."
                     stale_reply = _reply(stale) if outcome.endswith("answer") else _tools((
                         "stale-question", "ask_user", {"question": stale, "missing_information_significance": "Scope"},
@@ -338,9 +376,9 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     if penultimate:
                         stale_reply["choices"][0]["message"]["content"] = stale
                     replies.append(stale_reply)
-                    (return_response if late_first else return_batch).set()
+                    (return_response if late_first or rejected_question else return_batch).set()
                     try:
-                        await asyncio.wait_for((next_request if late_first else after_batch).wait(), timeout=3)
+                        await asyncio.wait_for((next_request if late_first or rejected_question else after_batch).wait(), timeout=3)
                     except TimeoutError:
                         pytest.fail(f"No next normal model request: {history()['turns'][-1]}")
                     wire, previous = requests[-1], requests[-2]
@@ -348,6 +386,8 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     if penultimate:
                         assert len(requests) == final_round + 1
                         assert wire["tools"] == []
+                        closed = history()
+                        assert closed["can_submit_supplement"] is False and closed["supplement_turn_id"] is None
                         assert any(message["role"] == "system"
                                    and "Write the final investigation report" in message["content"]
                                    for message in wire["messages"])
@@ -357,11 +397,18 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                         assert stale not in final_prompt and "stale-question" not in final_prompt
                     else:
                         assert wire["tools"] and wire["tools"] == previous["tools"]
-                        assert wire["messages"] == [*previous["messages"], supplement_message]
+                        if rejected_question:
+                            # Keep the rejected call/result in protocol history,
+                            # not the later stale terminal proposal or its payload.
+                            assert wire["messages"].count(supplement_message) == 1
+                            assert [item for item in wire["messages"] if item != supplement_message] == previous["messages"]
+                            assert stale not in json.dumps(wire["messages"]) and "stale-question" not in json.dumps(wire["messages"])
+                        else:
+                            assert wire["messages"] == [*previous["messages"], supplement_message]
                     assert history()["supplements"] == pending["supplements"]
                     assert send("Still only one unresolved supplement").status_code == 409
 
-                    if outcome.endswith("question") and not penultimate:
+                    if outcome.endswith("question") and not (penultimate or rejected_question):
                         fresh = "After the rollback, did every checkout region still time out?"
                         arguments = {"question": fresh, "missing_information_significance": "Scope after rollback"}
                         updated = _tools(("fresh-question", "ask_user", arguments))
@@ -377,20 +424,24 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                         finish = "stop"
                         inclusion = {"role": "assistant", "content": fresh}
                     replies.append(provider_reply(updated))
-                    (return_report if late_first else return_response).set()
+                    (return_report if late_first or rejected_question else return_response).set()
                     final = await delivered()
                     latest = final["turns"][-1]
                     assert len(final["turns"]) == 2 and latest["id"] == turn["id"]
                     assert latest["status"] == "succeeded" and latest["error_code"] is None
-                    result_type = "handoff" if finish == "tool_calls" else "report" if late_first or penultimate else None
+                    result_type = "handoff" if finish == "tool_calls" else "report" if blocked_batch or penultimate else None
                     assert latest.get("result_type") == result_type
                     assert final["active_investigation"] == {
                         **investigation, "status": "completed" if result_type == "report" else "running",
                     }
                     assert final["messages"][-1]["content"] == fresh
                     assert stale not in json.dumps(final)
+                    if rejected_question:
+                        assert final["can_submit_supplement"] is False
+                        assert [m["content"] for m in final["messages"]].count(supplement) == 1
+                        assert "Rejected proposal payload" not in json.dumps(final)
                     included, = final["supplements"]
-                    included_round = final_round if penultimate else 3 if late_first else 2
+                    included_round = final_round if penultimate else 3 if late_first or rejected_question else 2
                     assert (included["status"], included["inclusion_model_round"], included["status_reason"]) == (
                         "included", included_round, None,
                     )
@@ -401,10 +452,12 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                             "SELECT model_turn,call_id FROM investigation_tool_calls WHERE turn_id=%s AND tool_name='ask_user'",
                             (turn["id"],),
                         ).fetchall()
-                    assert questions == ([{"model_turn": included_round, "call_id": "fresh-question"}]
-                                         if finish == "tool_calls" else [])
+                    expected_questions = [{"model_turn": included_round, "call_id": "fresh-question"}] if finish == "tool_calls" else []
+                    if rejected_question:
+                        expected_questions = [{"model_turn": 1, "call_id": "rejected-question"}]
+                    assert questions == expected_questions
                     assert len(requests) == included_round + 1 and not replies
-                    assert send(supplement, submission).json() == receipt
+                    assert send(supplement, submission, **binding).json() == receipt
                     return
 
                 if late_first:

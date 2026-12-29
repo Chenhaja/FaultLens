@@ -16,13 +16,15 @@ class SupplementWindow:
     investigation_id: UUID
     prepare_message: Callable[[str], tuple[dict[str, Any], int]]
     window_open: bool = field(default=False, init=False)
+    reopen_after_question: bool = field(default=False, init=False)
     pending_at_close: bool = field(default=False, init=False)
     frozen: FrozenSupplement | None = field(default=None, init=False)
     message: dict[str, Any] | None = field(default=None, init=False)
     sensitive_processed: bool = field(default=False, init=False)
 
     def request(self, model_turn: int, messages: list[dict[str, Any]], *, final_round: bool) -> list[dict[str, Any]]:
-        if model_turn == 1:
+        if model_turn == 1 or self.reopen_after_question:
+            self.reopen_after_question = False
             self.window_open = not final_round and self.store.open_window(self.investigation_id)
         elif self.window_open:
             self.frozen = self.store.freeze_for_request(self.investigation_id, model_turn, keep_empty_window=not final_round)
@@ -41,9 +43,11 @@ class SupplementWindow:
     async def response(self, response: dict[str, Any], transcript: list[dict[str, Any]], *,
                        final_round: bool) -> dict[str, Any] | NormalModelDirective:
         choice = response["choices"][0]
-        following_batch = not final_round and choice["finish_reason"] == "tool_calls" and all(
-            call["function"]["name"] != "ask_user" for call in choice["message"]["tool_calls"]
+        tool_batch = not final_round and choice["finish_reason"] == "tool_calls"
+        proposed_question = tool_batch and any(
+            call["function"]["name"] == "ask_user" for call in choice["message"]["tool_calls"]
         )
+        following_batch = tool_batch and not proposed_question
         if self.frozen is not None:
             assert self.message is not None
             await self.store.record_response(self.investigation_id, self.frozen, response, reopen=following_batch)
@@ -60,8 +64,9 @@ class SupplementWindow:
             self.pending_at_close = pending
             if pending:
                 raise ModelFailure("supplement_no_normal_model_turn")
-        # Otherwise leave an empty window open. ReAct admits the next normal
-        # request only after all results have been appended in order.
+        # A proposal is not a handoff. If ReAct advances after Tool Pipeline
+        # rejects it, reopen only at the next fenced non-final normal request.
+        self.reopen_after_question = proposed_question
         return response
 
     async def before_handoff(self) -> None:
