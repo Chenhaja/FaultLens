@@ -47,13 +47,14 @@ class ObservationAccess:
         try:
             self.save(identity, snapshot)
         except ObservationDenied:
-            result = {"status": "unknown", "error_code": "observation_not_allowed",
-                      "evidence_ids": [], "requeried": True}
+            return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",
+                                         "evidence_ids": [], "requeried": True}, redaction_count)
         except SnapshotWriteFailed:
-            result = TemporaryToolResult({
+            temporary = TemporaryToolResult({
                 "status": "temporary", "error_code": "evidence_snapshot_write_failed",
                 "evidence_ids": [], "persistence": "not_persisted", "reloadable": False,
                 "completeness": result["completeness"], "query_duration_ms": result["query_duration_ms"],
                 "requeried": True,
             }, result["data"])
+            return NormalizedToolResult(temporary, redaction_count)
         return NormalizedToolResult(result, redaction_count)
