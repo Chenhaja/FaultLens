@@ -87,13 +87,16 @@ class PostgresTurnObservation:
         result = snapshot.result
         receipt = None
         authority = None
-        if (snapshot.source, snapshot.target) == ("prometheus", "query") and snapshot.recovery_arguments is not None:
+        scope = snapshot.source, snapshot.target
+        if scope in {("prometheus", "query"), ("loki", "stats")} and snapshot.recovery_arguments is not None:
             authority = conn.execute(
                 "SELECT recovery_frontier FROM turns WHERE conversation_id=%s AND id=%s",
                 (self.conversation_id, self.turn_id),
             ).fetchone()["recovery_frontier"]
-            receipt = observation_receipt(authority, self.worker_run_id, self.selected_investigation_id,
-                                          identity, snapshot.recovery_arguments, result)
+            if (scope == ("prometheus", "query") or (
+                    isinstance(authority, dict) and authority.get("loki_stats_connection_id") == snapshot.connection_id)):
+                receipt = observation_receipt(authority, self.worker_run_id, self.selected_investigation_id,
+                                              identity, snapshot.recovery_arguments, result)
         conn.execute(
             "INSERT INTO turn_evidence (id,conversation_id,turn_id,model_turn,call_id,source,target,"
             "connection_id,observed_start,observed_end,observed_at,query,step_seconds,"

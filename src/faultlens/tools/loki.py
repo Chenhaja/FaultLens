@@ -11,7 +11,10 @@ from uuid import uuid4
 
 from faultlens.config import Settings
 from faultlens.loki import LokiAdapter, LokiFailure
-from faultlens.tool_pipeline import AgentToolContext, NormalizedToolResult, ToolCall, normalize_tool_result
+from faultlens.tool_pipeline import (
+    AgentToolContext, NormalizedToolResult, ToolCall, normalize_tool_result, validate_arguments,
+)
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
 from faultlens.tools.observation import ObservationAccess, ObservationDenied, ObservationSnapshot
 
 
@@ -38,8 +41,65 @@ class LokiToolConfig:
             "allow_insecure_monitoring_http": settings.allow_insecure_monitoring_http,
         })
 
-    def context(self, observation: ObservationAccess) -> AgentToolContext:
-        return AgentToolContext({"loki": dict(self.connection)}, dict(self.options), {"observe_loki": observation})
+    def context(self, observation: ObservationAccess, *, retry_transport: bool = True) -> AgentToolContext:
+        options = dict(self.options)
+        if not retry_transport:
+            options["retry_transport"] = False
+        return AgentToolContext({"loki": dict(self.connection)}, options, {"observe_loki": observation})
+
+
+def loki_stats_argument_rejection(registry: ToolRegistry, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """Classify deterministic stats errors without dispatching or spending a reread."""
+    try:
+        validate_arguments(registry, CONVERSATION_TOOLSET, "loki_query_stats", arguments)
+        _checked_stats_scope(arguments)
+    except LokiFailure as exc:
+        return _failure(exc.code).value
+    except (ValueError, TypeError, OverflowError):
+        return _failure("invalid_observation_arguments").value
+    return None
+
+
+def _checked_stats_scope(arguments: dict[str, Any]) -> tuple[str, datetime, datetime]:
+    query, start, end = arguments["query"], _timestamp(arguments["start"]), _timestamp(arguments["end"])
+    LokiAdapter.stats_params(query, start, end)
+    return query, start, end
+
+
+def _completeness(empty: bool, warnings: list[Any]) -> str:
+    return "partial" if warnings else "empty" if empty else "complete"
+
+
+def _empty_observation(data: Any) -> bool:
+    return data == [] or (isinstance(data, dict) and "entries" in data and data["entries"] in (0, "0", None))
+
+
+def restore_loki_stats(arguments: dict[str, Any], row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Rebuild only a retained index/stats result whose saved scope still matches."""
+    try:
+        scope = _checked_stats_scope(arguments)
+    except (KeyError, ValueError, TypeError, OverflowError, OSError, LokiFailure):
+        return None
+    if (scope != (row["query"], row["observed_start"], row["observed_end"])
+            or row["observed_at"] is not None or row["step_seconds"] is not None
+            or not row["acquisition_succeeded"]):
+        return None
+    value = row["value"]
+    if (not isinstance(value, dict) or set(value) != {"status", "data", "warnings", "infos", "duration_ms"}
+            or value["status"] != "success" or not isinstance(value["data"], (dict, list))
+            or any(not isinstance(value[key], list) or not all(isinstance(item, str) for item in value[key])
+                   for key in ("warnings", "infos"))
+            or type(value["duration_ms"]) not in (int, float)):
+        return None
+    warnings = value["warnings"]
+    duration = value["duration_ms"]
+    completeness = _completeness(_empty_observation(value["data"]), warnings)
+    if (warnings, duration, completeness) != (row["warnings"], row["query_duration_ms"], row["completeness"]):
+        # Redaction may change some stats fields (including the emptiness
+        # signal). If exact reconstruction is ambiguous, don't reuse or reread.
+        return None
+    return {"status": "success", "evidence_ids": [str(row["id"])], "data": value, "warnings": warnings,
+            "query_duration_ms": duration, "completeness": completeness, "requeried": True}
 
 
 async def query_loki(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
@@ -93,9 +153,11 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
         start = _timestamp(arguments["start"]) if "start" in arguments else None
         end = _timestamp(arguments["end"]) if "end" in arguments else None
         connection_id = connection["url"]
+        options = dict(context.integration_config)
+        retry_transport = options.pop("retry_transport", True)
         adapter = LokiAdapter(
             connection_id, username=connection.get("username"), password=connection.get("password"),
-            bearer_token=connection.get("bearer_token"), **context.integration_config, admit=observation.admit,
+            bearer_token=connection.get("bearer_token"), **options, admit=observation.admit,
         )
         if discover:
             if arguments["operation"] == "labels":
@@ -121,7 +183,7 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
         try:
             raw = request()
         except LokiFailure as exc:
-            if not exc.retryable:
+            if not retry_transport or not exc.retryable:
                 raise
             # The second request must pass the same last-use Turn fence.
             raw = request()
@@ -143,17 +205,15 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
     warnings = list(safe.value["warnings"])
     if raw.get("truncated"):
         warnings.append("loki_log_entry_limit_reached")
-    data = raw["data"]
-    empty = raw["entry_count"] == 0 if target == "logs" else (
-        data == [] or (isinstance(data, dict) and "entries" in data and data["entries"] in (0, "0", None))
-    )
+    empty = raw["entry_count"] == 0 if target == "logs" else _empty_observation(raw["data"])
     evidence_id = uuid4()
     result = {
         "status": "success", "evidence_ids": [str(evidence_id)], "data": safe.value,
         "warnings": warnings, "query_duration_ms": raw["duration_ms"],
-        "completeness": "partial" if warnings else "empty" if empty else "complete",
+        "completeness": _completeness(empty, warnings),
         "requeried": True,
     }
     return observation.finish(identity, ObservationSnapshot(
         evidence_id, "loki", target, connection_id, query, start, end, result, safe.redaction_count > 0,
+        recovery_arguments=arguments if target == "stats" else None,
     ), safe.redaction_count)

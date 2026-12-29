@@ -169,6 +169,9 @@ class LokiAdapter:
         result["truncated"] = entry_count >= limit
         return result
 
+    @classmethod
+    def stats_params(cls, query: str, start: datetime, end: datetime) -> dict[str, str]:
+        return {"query": cls._logql(query), **cls._range_params(start, end)}
+
     def query_stats(self, query: str, start: datetime, end: datetime) -> dict[str, Any]:
-        params = {"query": self._logql(query), **self._range_params(start, end)}
-        return self._request("index/stats", params)
+        return self._request("index/stats", self.stats_params(query, start, end))
