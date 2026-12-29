@@ -21,6 +21,7 @@ from faultlens.persistence.postgres.service_mapping_context import load_verified
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
+from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
@@ -105,4 +106,8 @@ def assemble_claimed_turn(
         worker_run_id=str(worker_run_id),
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
+        # Writes a frontier for the original Harness path only; takeover and
+        # Worker/supervisor routing to recover_turn are separate work.
+        recovery_frontier=(PostgresTurnRecovery(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+                           if "prometheus_query" in observation_tools else None),
     )

@@ -101,6 +101,7 @@ class AgentRunInput:
     recovered_tool_work: bool = False
     execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
+    before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -189,6 +190,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 # A streamed tool-only reply can omit the null content delta.
                 # Conversation history needs the explicit null when replayed.
                 runtime.messages.append({"content": None, **message})
+                if runtime.before_tool_batch is not None:
+                    await runtime.before_tool_batch(model_turn, runtime.messages)
                 batch = await execute_batch(
                     parsed_calls, lambda call: run_tool(call), runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
