@@ -39,6 +39,7 @@ _HANDOFF_REQUEST = (
     "summarizing the available evidence, remaining uncertainties, and the next useful steps."
 )
 _HANDOFF_FAILURE = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
+_FINAL_ROUND_HANDOFF_FAILURE = "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
 _UNDELIVERABLE_REPORT_ERRORS = {"invalid_model_response", "response_limit"}
 # Transport errors mean compensation was attempted, but do not trigger it
 # when they happen on a normal model turn. Admission refusals stay silent.
@@ -314,10 +315,12 @@ def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
 
 async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     """Make the single permitted no-tools compensation request."""
+    failure_message = _FINAL_ROUND_HANDOFF_FAILURE if model_turn == runtime.max_model_turns else _HANDOFF_FAILURE
+
     def failed(code: str, *, undeliverable: bool = True) -> AgentRunResult:
         return AgentRunResult(
             AgentRunStatus.FAILED, error_code=code, model_turn=model_turn,
-            failure_message=_HANDOFF_FAILURE if undeliverable else None,
+            failure_message=failure_message if undeliverable else None,
         )
 
     try:

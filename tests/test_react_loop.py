@@ -192,10 +192,41 @@ def test_empty_handoff_fails_without_another_retry() -> None:
 
     assert result.status is AgentRunStatus.FAILED
     assert result.error_code == "handoff_failed"
-    assert result.failure_message
+    assert result.failure_message == "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
     assert result.failure_notice == result.failure_message
     assert result.assistant_content == ""
     assert calls == 2
+
+
+def test_failed_thirtieth_round_and_compensation_deliver_iteration_limit_notice() -> None:
+    tools = [{"name": "lookup"}]
+    requests = []
+    executed = []
+
+    async def model(messages, request_tools):
+        requests.append(request_tools)
+        if len(requests) < 30:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": f"lookup-{len(requests)}", "function": {
+                    "name": "lookup", "arguments": "{}",
+                }}],
+            }}]}
+        finish, content = ("length", "partial report") if len(requests) == 30 else ("stop", "")
+        return {"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": content}}]}
+
+    async def execute(call):
+        executed.append(call["id"])
+        return {"status": "success"}
+
+    result = asyncio.run(react_loop(AgentRunInput([], model, tools=tools, execute_tool=execute)))
+
+    assert requests == [tools] * 29 + [[], []]
+    assert len(executed) == 29
+    assert (result.status, result.error_code, result.model_turn) == (AgentRunStatus.FAILED, "handoff_failed", 30)
+    assert result.report == result.assistant_content == ""
+    assert result.model_response is None
+    assert result.failure_message == "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
+    assert result.failure_notice == result.failure_message
 
 
 def test_turn_cancellation_propagates_without_fabricating_result() -> None:
