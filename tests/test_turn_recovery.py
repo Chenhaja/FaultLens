@@ -27,7 +27,7 @@ from faultlens.prometheus import PrometheusAdapter
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
-from faultlens.tool_registry import build_default_registry
+from faultlens.tool_registry import ExecutionMode, build_default_registry
 from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
@@ -335,8 +335,11 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
         return _tool_response(_request("retained", args=_METRIC_ARGS), _request("sibling", args=_METRIC_ARGS))
 
     turn = _assembled(delivery_db, original, _local_tokenizer, initial)
-    turn.tool_concurrency = 1
-    execute, wal = turn.execute_tool, turn.tool_wal
+    # Make the injected process stop deterministic. A semaphore slot is
+    # released before WAL End, so concurrency=1 alone still lets a sibling
+    # start while this fixture is waiting to commit that End.
+    turn.tool_execution_mode = lambda _: ExecutionMode.SERIAL
+    execute = turn.execute_tool
 
     async def dispatch(call):
         if conflict == "arguments":
@@ -347,16 +350,23 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
 
     async def interrupt(event):
         if event.kind is ToolWalEventKind.END:
-            assert event.result["status"] == "success"
             if conflict == "deleted-with-end":
-                await wal(event)
+                try:
+                    record_tool_wal(delivery_db, event, attempt_id=original[2])
+                except Exception as exc:
+                    pytest.fail(f"fixture could not commit WAL End: {type(exc).__name__}")
             raise _Interrupted
-        await wal(event)
+        record_tool_wal(delivery_db, event, attempt_id=original[2])
 
     turn.execute_tool, turn.tool_wal = dispatch, interrupt
     with pytest.raises(_Interrupted):
         asyncio.run(run_turn(turn))
     assert queries == ["down" if conflict == "arguments" else "up"]
+    saved_wal = _row(delivery_db, "SELECT status,result FROM investigation_tool_calls WHERE turn_id=%s AND call_id='retained'", (original[1],))
+    if conflict == "deleted-with-end":
+        assert saved_wal["status"] == "completed" and saved_wal["result"]["status"] == "success"
+    else:
+        assert saved_wal == {"status": "running", "result": None}
     replacement = _replace_owner(delivery_db, original)
     if conflict == "selection":
         # Terminalize the originally selected Investigation without cancelling

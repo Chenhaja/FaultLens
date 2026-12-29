@@ -503,7 +503,7 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
         FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm",
         FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT=str(artifact_path),
     )
-    app.worker()
+    app.spawn("rcaeval-worker", ["-m", "faultlens.rcaeval_worker"])
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         detail = app.client.get(f"/api/investigations/{created.json()['id']}").json()
