@@ -1865,19 +1865,30 @@ def test_conversation_turn_delivers_report_on_final_round_without_compensation(a
     assert instruction not in stored and "turn_tool_history" not in stored
 
 
-def test_conversation_turn_compensates_once_after_truncated_final_round(app: Harness) -> None:
+@pytest.mark.parametrize("compensation_succeeds", [True, False], ids=["handoff", "failed"])
+def test_conversation_turn_compensates_once_after_truncated_final_round(app: Harness, compensation_succeeds: bool) -> None:
     conversation, accepted = _queue_turn_with_context_reads(app, "检查用户陈述：队列延迟 20 秒")
     report = "用户报告队列延迟，仍需核查延迟指标。"
+    notice = "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
     app.replies.extend([
         {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "截断正文"}}]},
-        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
+        {"choices": [{"finish_reason": "stop" if compensation_succeeds else "length", "message": {
+            "role": "assistant", "content": report if compensation_succeeds else "截断交接",
+        }}]},
     ])
     app.worker()
-    history = app.history(conversation, "handed_off")
+    history = app.history(conversation, "handed_off" if compensation_succeeds else "failed")
     turn, = history["turns"]
-    assert turn["id"] == accepted["id"] and turn["result_type"] == "handoff"
-    assert history["messages"][-1]["content"] == report
-    assert history["active_investigation"]["status"] == "running"
+    assistant = history["messages"][-1]
+    content = report if compensation_succeeds else notice
+    assert turn["id"] == accepted["id"] and turn["assistant_message_id"] == assistant["id"]
+    assert (assistant["role"], assistant["content"]) == ("assistant", content)
+    if compensation_succeeds:
+        assert turn["result_type"] == "handoff"
+        assert history["active_investigation"]["status"] == "running"
+    else:
+        assert turn["error_code"] == "invalid_model_response" and turn["error_message"] == notice
+        assert turn["investigation_id"] is None and history["active_investigation"] is None
     assert len(app.calls) == 31 and not app.reply_overflow
     assert all(call["body"]["tools"] for call in app.calls[:29])
     final_round, compensation = [call["body"] for call in app.calls[29:]]
@@ -1896,9 +1907,9 @@ def test_conversation_turn_compensates_once_after_truncated_final_round(app: Har
                                              (turn["id"],)).fetchone()
     assert model_turn == 30
     assert checkpoint[-2]["role"] == "tool" and checkpoint[-2]["tool_call_id"] == "read-29"
-    assert checkpoint[-1] == {"role": "assistant", "content": report}
-    assert "brief handoff" not in json.dumps(checkpoint) and "final investigation report" not in json.dumps(checkpoint)
-    assert "截断正文" not in json.dumps(checkpoint, ensure_ascii=False)
+    assert checkpoint[-1] == {"role": "assistant", "content": content}
+    stored = json.dumps(checkpoint, ensure_ascii=False)
+    assert all(text not in stored for text in ("brief handoff", "final investigation report", "截断正文", "截断交接"))
 
 
 def test_conversation_turn_rejects_tool_returned_on_final_round_without_compensation(app: Harness) -> None:
