@@ -313,13 +313,12 @@ def _assemble_stream(
                 finish = choice["finish_reason"]
         if not done:
             raise _invalid_response("sse_framing")
-        if finish in ("length", "max_tokens") and not tool_calls:
-            content = message.get("content")
-            if message.get("role") == "assistant" and isinstance(content, str) and content.strip():
-                # Verify the partial prose, but never return it as a completed answer.
-                validate_response({**result, "choices": [{"finish_reason": finish, "message": message}]},
-                                  allow_truncated=True)
-                raise _invalid_response("truncated_prose")
+        if finish in ("length", "max_tokens") and not tool_calls and message.get("role") == "assistant":
+            # The cap may be exhausted before visible prose starts (e.g. on
+            # reasoning). Classify the truncation without returning any text.
+            validate_response({**result, "choices": [{"finish_reason": finish, "message": message}]},
+                              allow_truncated=True)
+            raise _invalid_response("truncated_prose")
         if finish not in {"stop", "tool_calls"}:
             raise _invalid_response("finish_reason")
         if finish == "tool_calls":
