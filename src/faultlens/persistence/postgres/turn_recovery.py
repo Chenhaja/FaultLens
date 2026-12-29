@@ -337,6 +337,15 @@ class PostgresTurnRecovery:
                 or authority["recovery_count"] != claim.recovery_count - 1
                 or type(authority["model_turn"]) is not int or authority["model_turn"] != 1):
             raise RecoveryRefused
+        # A durable Supplement receipt from a later model response means the
+        # old first-round frontier is no longer a complete continuation point.
+        # Refuse rather than replaying an older frontier and skipping it.
+        if conn.execute(
+            "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
+            "AND status='included' AND inclusion_model_round > %s LIMIT 1",
+            (self.conversation_id, self.turn_id, authority["model_turn"]),
+        ).fetchone() is not None:
+            raise RecoveryRefused
         selected = authority["selected_investigation_id"]
         selected = UUID(selected) if selected is not None else None
         messages = authority["messages"]

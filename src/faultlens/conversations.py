@@ -136,7 +136,30 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
                     turn["report_id"] = result["retired_report_id"]
                     turn["report_unavailable_reason"] = result["report_unavailable_reason"]
         active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE id=(SELECT active_investigation_id FROM conversations WHERE id=%s)", (conversation_id,)).fetchone()
-        return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "active_investigation": active_investigation, "cursor": cursor(scope)}
+        # Only a live, exactly owned canonical window can accept a fresh input.
+        # This is a snapshot hint; POST still checks admission under its own locks.
+        availability = conn.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM turn_supplement_windows win
+                JOIN conversations c ON c.id=win.conversation_id AND c.active_investigation_id=win.investigation_id
+                JOIN investigations i ON i.conversation_id=c.id AND i.id=win.investigation_id
+                JOIN investigation_turns it ON it.conversation_id=c.id AND it.investigation_id=i.id
+                                            AND it.turn_id=i.source_turn_id
+                JOIN turns t ON t.conversation_id=c.id AND t.id=win.turn_id
+                            AND t.attempt_id=win.attempt_id AND t.worker_run_id=win.worker_run_id
+                JOIN worker_runs w ON w.id=t.worker_run_id
+                WHERE c.id=%s AND i.status='running' AND i.job_id IS NULL AND t.status='running'
+                  AND w.exited_at IS NULL AND w.reconciled_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM investigation_supplements s
+                      WHERE s.conversation_id=c.id AND s.turn_id=win.turn_id
+                        AND s.status IN ('pending', 'in_flight')
+                  )
+            ) AS can_submit_supplement
+        """, (conversation_id,)).fetchone()
+        return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements,
+                "active_investigation": active_investigation, "can_submit_supplement": availability["can_submit_supplement"],
+                "cursor": cursor(scope)}
 
 
 def eligible_reference_ids(conn: Any, reference_ids: list[UUID]) -> set[UUID]:

@@ -14,8 +14,10 @@ import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from procrastinate import App
 from psycopg.types.json import Jsonb
 
+from faultlens import worker
 from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
@@ -33,6 +35,7 @@ from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 from test_conversation_http import Harness, app, runtime_items, stream_reply
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_prometheus_http import PrometheusFixture, configure_conversation_metric
+from test_turn_loki_queries import loki
 from test_turn_recovery import _Interrupted, _assembled, _claimed_turn, _replace_owner
 
 
@@ -919,6 +922,103 @@ def test_claimed_prometheus_discovery_feeds_scoped_read_and_verified_mapping(del
                             "JOIN investigations i ON i.id=it.investigation_id WHERE t.id=%s", (turn.turn_id,)) == {
         "status": "handed_off", "result_type": "report", "investigation_status": "completed",
     }
+
+
+@pytest.mark.parametrize(("source_status", "error_code", "attempts"), [
+    pytest.param(401, "loki_unauthorized", 1, id="domain-failure"),
+    pytest.param(None, "loki_http_error", 2, id="retry-exhausted"),
+])
+def test_worker_keeps_cross_source_read_only_sibling_after_failure(
+    delivery_db, monkeypatch, evidence_tokenizer, prometheus, loki, source_status, error_code, attempts,
+):
+    origin = "http://testserver"
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="stub-only",
+        thinking="disabled", allow_egress=True, origins=(origin,), model_timeout=5,
+        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=8320, token_reserve=32, token_counter=evidence_tokenizer,
+        conversation_concurrency=2, sensitive_fields=("private_field",), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
+        loki_url=loki.url, loki_timeout=5, prometheus_url=prometheus.url, prometheus_timeout=2,
+    )
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
+    run_worker = App.run_worker_async
+
+    async def drain_queue(queue, **kwargs):
+        await run_worker(queue, **(kwargs | {"wait": False, "install_signal_handlers": False, "listen_notify": False}))
+
+    monkeypatch.setattr(App, "run_worker_async", drain_queue)
+    private_value = "synthetic-private-series-value"
+    prometheus.payload = {"status": "success", "data": [{"job": "api", "private_field": private_value}]}
+    loki.reply = lambda _path, _payload: None if source_status is None else (source_status, {})
+    report = "Loki labels were unavailable. Prometheus returned a series for the API; the cause remains unverified."
+    replies = iter([
+        _batch(("z-labels", "loki_discover", {"operation": "labels"}), ("a-series", "prometheus_discover", SERIES)),
+        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
+    ])
+    requests = []
+
+    def model_stub(request):
+        assert str(request.url) == settings.model_url, "Unexpected outbound request"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=httpx.ByteStream(stream_reply(next(replies))))
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        transport=httpx.MockTransport(model_stub), **kwargs,
+    ))
+
+    with TestClient(create_app(), base_url=origin, headers={"Origin": origin}) as client:
+        client.auth = (settings.auth_user, settings.auth_password)
+        created = client.post("/api/conversations")
+        assert created.status_code == 201, created.text
+        url = f"/api/conversations/{created.json()['id']}"
+        queued = client.post(f"{url}/messages", json={
+            "content": "Compare Loki labels with Prometheus API series", "submission_id": str(uuid4()),
+        })
+        assert queued.status_code == 202 and queued.json()["status"] == "queued", queued.text
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(asyncio.wait_for(worker.run(), timeout=20))
+
+        assert len(requests) == 2
+        assert {schema["function"]["name"] for schema in requests[0]["tools"]} >= {
+            "loki_discover", "prometheus_discover",
+        }
+        (failed_id, failed), (sibling_id, sibling) = _tool_results(requests[1]["messages"])
+        assert (failed_id, sibling_id) == ("z-labels", "a-series")
+        assert failed == {"status": "failed", "error_code": error_code, "evidence_ids": [], "requeried": False}
+        safe_series = [{"job": "api", "private_field": "[REDACTED]"}]
+        assert sibling["status"] == "success" and sibling["data"]["data"] == safe_series
+        assert private_value not in json.dumps(requests[1])
+        evidence_id, = sibling["evidence_ids"]
+        assert loki.calls == ["/loki/api/v1/labels"] * attempts
+        assert prometheus.calls == ["/api/v1/series?match%5B%5D=%7Bjob%3D%22api%22%7D"]
+
+        history = client.get(url)
+        assert history.status_code == 200
+        turn, = history.json()["turns"]
+        assert (turn["id"], turn["result_type"]) == (queued.json()["id"], "report")
+        assert [message["content"] for message in history.json()["messages"] if message["role"] == "assistant"] == [report]
+        root = f"/api/investigations/{turn['investigation_id']}"
+        detail = client.get(root)
+        assert detail.status_code == 200 and detail.json()["status"] == "completed" and detail.json()["report"] == report
+        assert [(call["tool_name"], call["status"]) for call in detail.json()["tool_calls"]] == [
+            ("loki_discover", "failed"), ("prometheus_discover", "completed"),
+        ]
+        index = client.get(f"{root}/evidence")
+        assert index.status_code == 200 and index.json()["evidence"] == detail.json()["evidence"]
+        card, = index.json()["evidence"]
+        assert (card["id"], card["source"], card["target"]) == (evidence_id, "prometheus", "series")
+        assert card["available"] and card["sensitive_processed"] and card["query"] is None and "value" not in card
+        snapshot = client.get(f"{root}/evidence/{evidence_id}")
+        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"] == safe_series
+        for response in (history, detail, index, snapshot):
+            assert all(value not in response.text for value in (private_value, prometheus.url, loki.url))
+        assert (len(loki.calls), len(prometheus.calls), len(requests)) == (attempts, 1, 2)
 
 
 def test_worker_api_delivers_discovery_with_one_retry_and_no_history_requery(app: Harness, prometheus):

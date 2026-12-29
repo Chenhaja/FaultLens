@@ -114,7 +114,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         def request() -> Coroutine[Any, Any, dict[str, Any]]:
             if accepted_snapshot is not None and turn.check_recovery_model_admission is not None:
                 turn.check_recovery_model_admission(accepted_snapshot)
-            request_messages = (supplements.request(model_turn, messages)
+            request_messages = (supplements.request(model_turn, messages, final_round=tools == [])
                                 if model_turn is not None and supplements is not None else messages)
             return turn.model(request_messages, tools)
 
@@ -161,7 +161,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         nonlocal sensitive_processed
         assert supplements is not None
         response = await supplements.validate_normal_response(
-            model_turn, prepared_response(request, tools, model_turn=model_turn), messages,
+            prepared_response(request, tools, model_turn=model_turn), messages, final_round=tools == [],
         )
         sensitive_processed = sensitive_processed or supplements.sensitive_processed
         return response
