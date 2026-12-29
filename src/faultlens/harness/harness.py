@@ -32,8 +32,8 @@ class TurnInput:
 
 
 ModelRequest = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Coroutine[Any, Any, dict[str, Any]]]
-ResponsePreparation = Callable[[dict[str, Any]], tuple[dict[str, Any], int]]
-LegacyHandoff = Callable[[dict[str, Any], list[dict[str, Any]], bool], Awaitable[Any]]
+ResponsePreparation = Callable[[dict[str, Any], list[dict[str, Any]] | None], tuple[dict[str, Any], int]]
+PreparedToolExecutor = Callable[[dict[str, Any]], Coroutine[Any, Any, tuple[Any, int]]]
 
 
 @dataclass(slots=True)
@@ -49,7 +49,7 @@ class ClaimedTurnInput:
     gate: ModelExecutionGate
     settle_cancel: Callable[[], None]
     delivery: ConversationDelivery
-    handoff: LegacyHandoff
+    execute_tool: PreparedToolExecutor
     publish_validated: Callable[[str], None] | None = None
 
 
@@ -69,14 +69,18 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         response = await complete(messages, tools)
         if response is None:
             raise ModelFailure("context_cancelled")
-        response, output_count = turn.prepare_response(response)
+        response, output_count = turn.prepare_response(response, tools)
         sensitive_processed = sensitive_processed or output_count > 0
         return response
 
     async def execute_tool(call: dict[str, Any]) -> Any:
-        # Keep stable source IDs and local context records for the independent
-        # investigation, with only this Turn's tool request added to that history.
-        return await turn.handoff(call, [*prepared.handoff_context, messages[-1]], sensitive_processed)
+        nonlocal sensitive_processed
+        result = await call_until_stopped(turn.gate, lambda: turn.execute_tool(call), turn.settle_cancel)
+        if result is None:
+            raise ModelFailure("context_cancelled")
+        value, count = result
+        sensitive_processed = sensitive_processed or count > 0
+        return value
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
         if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:

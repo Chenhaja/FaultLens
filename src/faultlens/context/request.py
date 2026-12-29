@@ -1,7 +1,7 @@
 """Model-visible request preparation for the existing conversation path."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Protocol
 
 from faultlens.config import Settings
@@ -21,7 +21,6 @@ class PreparedConversation:
     tools: list[dict[str, Any]]
     summary: dict[str, Any] | None
     sensitive_processed: bool
-    handoff_context: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ConversationContextPreparer(Protocol):
@@ -69,7 +68,4 @@ class ConversationContextPreparerAdapter:
             saved_summary=history.saved_summary, tools=tools, render_request=request,
             anchor_message_id=str(running.source_message_id) if running is not None else None,
         )
-        return PreparedConversation(
-            protocol_messages(request(safe_messages)), tools, summary, input_count > 0,
-            [{"runtime_data": item} for item in reference_data] + safe_messages,
-        )
+        return PreparedConversation(protocol_messages(request(safe_messages)), tools, summary, input_count > 0)

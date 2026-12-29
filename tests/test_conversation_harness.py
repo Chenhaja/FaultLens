@@ -22,7 +22,7 @@ class FakeContext:
     async def prepare(self, context: ConversationHistory, model) -> PreparedConversation:
         return PreparedConversation(
             messages=context.messages,
-            tools=[{"type": "function", "function": {"name": "create_investigation"}}],
+            tools=[{"type": "function", "function": {"name": "ask_user"}}],
             summary=None,
             sensitive_processed=False,
         )
@@ -51,8 +51,8 @@ class FakeGate:
         yield "running"
 
 
-async def unexpected_handoff(call, messages, sensitive_processed):
-    raise AssertionError("ordinary reply must not hand off")
+async def unexpected_tool(call):
+    raise AssertionError("ordinary reply must not execute a tool")
 
 
 def test_harness_assembles_one_turn_from_narrow_capabilities_and_delivers() -> None:
@@ -63,11 +63,11 @@ def test_harness_assembles_one_turn_from_narrow_capabilities_and_delivers() -> N
         context=FakeContext(),
         preparer=FakeContext(),
         model=FakeModel().complete,
-        prepare_response=lambda response: (response, 0),
+        prepare_response=lambda response, tools: (response, 0),
         gate=FakeGate(),
         settle_cancel=lambda: None,
         delivery=delivery,
-        handoff=unexpected_handoff,
+        execute_tool=unexpected_tool,
     )))
 
     assert result.status is AgentRunStatus.NONE

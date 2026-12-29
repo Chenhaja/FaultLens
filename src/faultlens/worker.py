@@ -295,7 +295,7 @@ async def run() -> None:
             result = await run_turn(assemble_claimed_turn(
                 pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
-                worker_run_id=worker_run_id, investigation_task=investigation_task,
+                worker_run_id=worker_run_id,
                 complete=complete, owned=owned, settle_cancel=settle_cancel,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
@@ -1016,7 +1016,7 @@ async def run() -> None:
                 execution_config(investigation_id),
             )
 
-    queue, _, investigation_task = create_queue(settings, execute, execute_investigation)
+    queue, _, _ = create_queue(settings, execute, execute_investigation)
     try:
         async with queue.open_async():
             await queue.run_worker_async(
