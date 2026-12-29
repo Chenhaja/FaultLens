@@ -277,8 +277,9 @@ async def recover_turn(
             return await admit(lambda: prepared.model_call(messages, tools))
 
         async def execute(call: dict[str, Any]) -> Any:
-            assert prepared.execute_tool is not None
-            return await admit(lambda: prepared.execute_tool(call))
+            executor = prepared.execute_tool
+            assert executor is not None
+            return await admit(lambda: executor(call))
 
         turn.run.messages[:] = recovered
         turn.run.model_turn_start = snapshot.frontier.model_turn
