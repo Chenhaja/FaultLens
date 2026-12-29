@@ -59,6 +59,7 @@ class ClaimedTurnInput:
     worker_run_id: str | None = None
     tool_execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
+    non_investigative_tools: frozenset[str] = frozenset()
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
@@ -107,6 +108,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             conversation_id=turn.conversation_id, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
             tool_context_factory=tool_context, tool_wal=turn.tool_wal,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
+            non_investigative_tools=turn.non_investigative_tools,
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
     )

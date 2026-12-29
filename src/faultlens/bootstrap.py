@@ -15,13 +15,15 @@ from faultlens.context.request import ConversationContextPreparerAdapter, fit_op
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
-from faultlens.model import ModelFailure
+from faultlens.model import ModelFailure, complete
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
+from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
 from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
@@ -29,6 +31,14 @@ from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
+
+
+async def complete_conversation(
+    settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    defer_arguments = any(tool["function"]["name"] == SUBMIT_SERVICE_MAPPING for tool in tools or ())
+    return await complete(settings, messages, tools=tools,
+                          defer_tool_arguments=frozenset({SUBMIT_SERVICE_MAPPING}) if defer_arguments else frozenset())
 
 
 def assemble_claimed_turn(
@@ -55,22 +65,28 @@ def assemble_claimed_turn(
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
-    capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
+    connections = {source: url for source, url in (
+        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
+    ) if url is not None}
+    capability = ConversationTools(
+        registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools,
+        submit_mapping=submit_turn_mapping if connections else None,
+    )
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
+        mapping = PostgresTurnServiceMapping(observation, getattr(settings, "evidence_retention_seconds", 2_592_000))
 
         def context_for(call: ToolCall) -> AgentToolContext:
+            if call.name == SUBMIT_SERVICE_MAPPING and connections:
+                return AgentToolContext(connections, {}, {SUBMIT_SERVICE_MAPPING: TurnMappingAccess(mapping.settle)})
             config, _ = observation_bindings.get(call.name, (None, None))
             if config is not None:
                 return config.context(ObservationAccess(observation.admit, observation.save))
             return AgentToolContext({}, {}, {})
 
         return context_for
-    connections = {source: url for source, url in (
-        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
-    ) if url is not None}
 
     async def service_mappings() -> list[dict[str, Any]]:
         return await asyncio.to_thread(load_verified_service_mappings, pool, connections)
@@ -81,8 +97,10 @@ def assemble_claimed_turn(
         except SensitiveFailure:
             raise ModelFailure("sensitive_processing_failed") from None
 
+    mapping_tools = frozenset({SUBMIT_SERVICE_MAPPING}) if connections else frozenset()
+
     def prepare_response(response: dict[str, Any], tools: list[dict[str, Any]] | None) -> tuple[dict[str, Any], int]:
-        safe_response, count = prepare_turn_response(policy, response)
+        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=mapping_tools if tools else frozenset())
         if tools:
             capability.validate_batch(safe_response)
         return safe_response, count
@@ -113,4 +131,5 @@ def assemble_claimed_turn(
         worker_run_id=str(worker_run_id),
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
+        non_investigative_tools=mapping_tools,
     )

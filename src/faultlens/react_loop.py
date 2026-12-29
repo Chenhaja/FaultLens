@@ -101,6 +101,7 @@ class AgentRunInput:
     recovered_tool_work: bool = False
     execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
+    non_investigative_tools: frozenset[str] = frozenset()
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -222,7 +223,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                                 or not isinstance(question, str) or not question.strip()):
                             return run_result(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
                         return run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
-                has_investigation_material |= bool(batch.calls)
+                has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)
                 continue
             content = _completed_text(message, finish)
             if content is None:

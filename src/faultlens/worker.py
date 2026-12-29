@@ -19,7 +19,7 @@ from faultlens.refresh import LegacyObservationBatch, Source
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
-from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.harness import run_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.config import Settings
@@ -312,7 +312,7 @@ async def run() -> None:
                 pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
                 worker_run_id=worker_run_id,
-                complete=complete, owned=owned, settle_cancel=settle_cancel,
+                complete=complete_conversation, owned=owned, settle_cancel=settle_cancel,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
             if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":
