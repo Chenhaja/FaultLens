@@ -330,6 +330,100 @@ def test_final_report_compensation_failures_are_view_metadata_not_assistant_mess
     assert failed["error_message"] == "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
 
 
+def test_worker_compensates_when_output_cap_is_reached_before_visible_report_text(delivery_db, monkeypatch) -> None:
+    """A provider can exhaust max_tokens on reasoning after tool work, before any prose."""
+    import httpx
+    from fastapi.testclient import TestClient
+    from procrastinate import App
+
+    from faultlens import worker
+    from faultlens.api import create_app
+    from faultlens.config import Settings
+    from test_conversation_http import runtime_items, stream_reply
+
+    origin = "http://testserver"
+    tokenizer = load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41")))
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="stub-only",
+        thinking="enabled", allow_egress=True, origins=(origin,), model_timeout=5,
+        max_input=2048, max_context=16384, max_response=4096, max_input_tokens=4096,
+        max_output_tokens=128, model_context_tokens=4224, token_reserve=32, token_counter=tokenizer,
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
+    )
+    # Run the API and real queue consumer in this process; only the stub may
+    # answer model requests, and the queue exits when the test job is done.
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    real_worker_loop = App.run_worker_async
+
+    async def drain_queue(queue, **kwargs):
+        await real_worker_loop(queue, **(kwargs | {"wait": False, "install_signal_handlers": False, "listen_notify": False}))
+
+    monkeypatch.setattr(App, "run_worker_async", drain_queue)
+    requests = []
+    question = "Check the reported queue latency."
+    handoff = "The user reported queue latency; check upstream request timing next."
+    private_fragment = "Not a visible report: consideration interrupted by the cap."
+
+    with TestClient(create_app(), base_url=origin, headers={"Origin": origin}) as client:
+        client.auth = (settings.auth_user, settings.auth_password)
+        created = client.post("/api/conversations")
+        assert created.status_code == 201, created.text
+        url = f"/api/conversations/{created.json()['id']}"
+        queued = client.post(f"{url}/messages", json={"content": question, "submission_id": str(uuid4())})
+        assert queued.status_code == 202, queued.text
+        turn = queued.json()
+        replies = iter([
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
+                "reasoning_content": "Read the original user statement.", "tool_calls": [{
+                "id": "read-original", "type": "function", "function": {"name": "read_context_message",
+                    "arguments": json.dumps({"message_id": turn["user_message_id"], "offset": 0})},
+            }]}}]},
+            {"choices": [{"finish_reason": "length", "message": {
+                "role": "assistant", "content": None, "reasoning_content": private_fragment,
+            }}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": handoff}}]},
+        ])
+
+        def model_stub(request):
+            assert str(request.url) == "https://model.invalid/chat/completions"
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  stream=httpx.ByteStream(stream_reply(next(replies))))
+
+        original_client = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(model_stub), **kwargs))
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(asyncio.wait_for(worker.run(), timeout=15))
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        history = response.json()
+        assert [(row["id"], row["status"], row.get("result_type")) for row in history["turns"]] == [
+            (turn["id"], "handed_off", "handoff"),
+        ]
+        assert [(row["role"], row["content"]) for row in history["messages"]] == [("user", question), ("assistant", handoff)]
+        investigation = history["active_investigation"]
+        detail = client.get(f"/api/investigations/{investigation['id']}")
+        assert detail.status_code == 200, detail.text
+        assert investigation["status"] == detail.json()["status"] == "running"
+        assert detail.json()["report"] is None
+        assert [(row["id"], row["result_type"], row["assistant_content"]) for row in detail.json()["turns"]] == [
+            (turn["id"], "handoff", handoff),
+        ]
+
+    initial, capped, compensation = requests
+    assert all(request["max_tokens"] == 128 and request["thinking"] == {"type": "enabled"} for request in requests)
+    assert {tool["function"]["name"] for tool in initial["tools"]} == {"ask_user", "read_context_message"}
+    assert capped["tools"] == initial["tools"]
+    assert compensation["tools"] == [] and "tool_choice" not in compensation
+    (material,) = runtime_items(compensation, "turn_tool_history")
+    assert material["data"][-1]["tool_call_id"] == "read-original"
+    assert json.loads(material["data"][-1]["content"])["content"] == question
+    assert private_fragment not in response.text + detail.text + json.dumps(compensation)
+
+
 def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db) -> None:
     conversation_id, _, first_turn = _seed_turn(delivery_db)
     assert running_investigation_context(delivery_db, conversation_id) is None
