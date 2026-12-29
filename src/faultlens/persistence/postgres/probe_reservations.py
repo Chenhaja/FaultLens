@@ -1,8 +1,8 @@
 """Durable admission/reconciliation for exact operator-approved TCP/TLS calls.
 
 This ledger is not Tool WAL. It never performs I/O to a probe target or returns
-permission to resend an existing call. Only a fresh, committed begin may be
-used alongside the transport's independent safety/send gates.
+permission to resend an existing call. Only a fresh, committed final admission
+may be used alongside the transport's independent safety/send gates.
 """
 from __future__ import annotations
 
@@ -140,9 +140,14 @@ class PostgresTcpTlsReservations:
 
     @contextmanager
     def _transaction(
-        self, *, allow_cancelling: bool = False,
+        self, *, allow_cancelling: bool = False, final_admission: bool = False,
     ) -> Iterator[tuple[Connection[dict[str, Any]], str]]:
         with self.pool.connection() as conn, conn.transaction():
+            if final_admission:
+                # In particular, do not hold the Turn fence indefinitely while
+                # waiting on a concurrent grant revocation.
+                conn.execute("SET LOCAL lock_timeout='1s'")
+                conn.execute("SET LOCAL statement_timeout='2s'")
             # Same lock order as Turn cancellation/delivery. Serializes all
             # reservations for the conversation across workers and grants.
             if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE",
@@ -159,7 +164,7 @@ class PostgresTcpTlsReservations:
         # Check both stable identities: the logical id and its batch position.
         rows = conn.execute(
             "SELECT id,call_id,call_index,authorization_id,requested_host,port,tls,attempt_id,worker_run_id,"
-            "state,result FROM conversation_tcp_tls_reservations "
+            "state,result,dispatch_state FROM conversation_tcp_tls_reservations "
             "WHERE conversation_id=%s AND turn_id=%s AND model_turn=%s AND (call_id=%s OR call_index=%s)",
             (self.conversation_id, self.turn_id, call.model_turn, call.call_id, call.call_index),
         ).fetchall()
@@ -242,8 +247,9 @@ class PostgresTcpTlsReservations:
             conn.execute(
                 "INSERT INTO conversation_tcp_tls_reservations "
                 "(id,conversation_id,turn_id,attempt_id,worker_run_id,model_turn,call_id,call_index,authorization_id,"
-                "requested_host,host,port,tls,reserved_at,expires_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::timestamptz+make_interval(secs=>%s))",
+                "requested_host,host,port,tls,reserved_at,expires_at,dispatch_state) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::timestamptz+make_interval(secs=>%s),"
+                "'eligible')",
                 (reservation, self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id,
                  call.model_turn, call.call_id, call.call_index, call.authorization_id, call.host, host,
                  call.port, call.tls, now, now, MAX_TIMEOUT_SECONDS),
@@ -259,7 +265,7 @@ class PostgresTcpTlsReservations:
         return row
 
     def begin(self, call: TcpTlsCall, receipt: UUID) -> None:
-        """Consume the receipt exactly once, checking claim, revocation and expiry.
+        """Record write-ahead intent exactly once; this is not dispatch authorization.
 
         A lost commit response is not permission to proceed. No transaction
         spans a network request; integration needs its own final send gate.
@@ -271,13 +277,40 @@ class PostgresTcpTlsReservations:
                 raise TcpTlsReservationDenied("reservation_not_usable")
             self._check_grant(conn, call, host)
             if conn.execute(
-                "UPDATE conversation_tcp_tls_reservations SET state='started',started_at=clock_timestamp() "
+                "UPDATE conversation_tcp_tls_reservations SET state='started',started_at=clock_timestamp(),"
+                "dispatch_state=CASE WHEN dispatch_state='eligible' THEN 'pending' ELSE dispatch_state END "
                 "WHERE id=%s AND expires_at>clock_timestamp() RETURNING id", (receipt,),
             ).fetchone() is None:
                 raise TcpTlsReservationDenied("reservation_expired")
 
+    def admit_dispatch(self, call: TcpTlsCall, receipt: UUID) -> None:
+        """Consume final durable permission without initiating transport.
+
+        A failed or ambiguous commit is not permission. A committed return is
+        only a ledger admission, not ordering against socket initiation. No
+        caller work runs inside this transaction.
+        """
+        host = call.canonical_host()
+        with self._transaction(final_admission=True) as (conn, _):
+            row = self._own_receipt(conn, call, receipt)
+            if row["state"] != "started" or row["dispatch_state"] != "pending":
+                raise TcpTlsReservationDenied("reservation_not_usable")
+            self._check_grant(conn, call, host)
+            updated = conn.execute(
+                "UPDATE conversation_tcp_tls_reservations SET dispatch_state='admitted' "
+                "WHERE id=%s AND state='started' AND dispatch_state='pending' "
+                "AND expires_at>clock_timestamp() RETURNING id",
+                (receipt,),
+            ).fetchone()
+            if updated is None:
+                expired = conn.execute(
+                    "SELECT 1 FROM conversation_tcp_tls_reservations "
+                    "WHERE id=%s AND expires_at<=clock_timestamp()", (receipt,),
+                ).fetchone()
+                raise TcpTlsReservationDenied("reservation_expired" if expired else "reservation_not_usable")
+
     def complete(self, call: TcpTlsCall, receipt: UUID, result: dict[str, Any]) -> None:
-        """Persist a bounded, caller-processed terminal summary, never raw exchange data."""
+        """Persist a bounded, caller-processed summary; settlement is not proof of dispatch."""
         summary = _bounded_summary(call, call.canonical_host(), result)
         with self._transaction(allow_cancelling=True) as (conn, status):
             row = self._own_receipt(conn, call, receipt)
