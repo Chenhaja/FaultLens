@@ -63,6 +63,7 @@ class RecoveryCall:
     call_id: str
     tool_name: str
     arguments: dict[str, Any]
+    call_index: int | None = None
 
     @property
     def key(self) -> tuple[str, str, int, str]:
@@ -162,7 +163,7 @@ def _frontier_calls(frontier: RecoveryFrontier) -> tuple[int, list[RecoveryCall]
             raise RecoveryRefused
         _arguments(arguments)
         calls.append(RecoveryCall(frontier.claim.conversation_id, frontier.claim.turn_id,
-                                  frontier.model_turn, call_id, tool_name, arguments))
+                                  frontier.model_turn, call_id, tool_name, arguments, len(calls)))
         ids.add(call_id)
     # Some ordered results can already be durable in the trusted checkpoint.
     # Preserve their exact content and rebuild only one result per call.
