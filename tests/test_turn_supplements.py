@@ -6,6 +6,7 @@ from base64 import b64encode
 from contextlib import suppress
 import json
 import os
+from threading import Event
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -14,7 +15,7 @@ from procrastinate import App
 import psycopg
 import pytest
 
-from faultlens import worker
+from faultlens import bootstrap, worker
 from faultlens.api import create_app
 from faultlens.config import Settings
 from faultlens.tokens import load_tokenizer
@@ -35,7 +36,8 @@ def _tools(*calls):
 
 @pytest.mark.parametrize("outcome", [
     "report", "early_answer", "early_question", "cancel_turn", "cancel_investigation", "invalid_response",
-    "tools_then_report", "included_before_cancel",
+    "tools_then_report", "included_before_cancel", "during_batch", "batch_failed", "batch_cancelled",
+    "batch_without_supplement",
 ])
 def test_running_continuation_settles_supplement_at_the_normal_response_boundary(delivery_db, monkeypatch, outcome):
     origin = "http://testserver"
@@ -65,6 +67,21 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
     return_batch, return_response = asyncio.Event(), asyncio.Event()
     next_request, return_report = asyncio.Event(), asyncio.Event()
     requests, replies = [], []
+    blocked_batch = outcome in {"during_batch", "batch_failed", "batch_cancelled", "batch_without_supplement"}
+    tool_release = [Event(), Event()] if blocked_batch else []
+    tool_started = [Event(), Event()] if blocked_batch else []
+    if blocked_batch:
+        def read_context_stub(_pool, _conversation_id, _message_id, offset):
+            tool_started[offset].set()
+            if not tool_release[offset].wait(timeout=10):
+                raise TimeoutError("Read-only tool stub was not released")
+            if offset == 1 and outcome == "batch_failed":
+                raise RuntimeError("Fixture read failed")
+            return {"status": "available", "content": f"Read-only result {offset}"}
+
+        # Replace only the read-only domain adapter, not Tool Pipeline or Harness.
+        monkeypatch.setattr(bootstrap, "read_context_message", read_context_stub)
+
     supplement = "  补充：22:03 回滚后仍有超时。\nKeep the original line breaks.  "
     report = f"Checkout report: Rollback timing is user-provided; {secret} is unverified."
     provider_reasoning = "Internal fixture reasoning should not enter an inclusion receipt."
@@ -194,6 +211,28 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 assert before["turns"][-1]["status"] == "running" and before["supplements"] == []
                 assert not any(message.get("content") == supplement for message in requests[1]["messages"])
 
+                if blocked_batch:
+                    replies.append(_tools(
+                        ("first-read", "read_context_message", {"message_id": first.json()["user_message_id"], "offset": 0}),
+                        ("second-read", "read_context_message", {"message_id": first.json()["user_message_id"], "offset": 1}),
+                    ))
+                    return_batch.set()
+                    assert await asyncio.to_thread(tool_started[0].wait, 5)
+                    assert len(requests) == 2
+
+                if outcome == "batch_without_supplement":
+                    for release in tool_release:
+                        release.set()
+                    await after_batch.wait()
+                    assert send("A first supplement after model admission").status_code == 409
+                    assert history()["supplements"] == []
+                    replies.append(_reply(report))
+                    return_response.set()
+                    final = await delivered()
+                    assert final["turns"][-1]["result_type"] == "report"
+                    assert len(requests) == 3 and not replies
+                    return
+
                 submission = str(uuid4())
                 accepted = send(supplement, submission)
                 assert accepted.status_code == 202, accepted.text
@@ -233,15 +272,48 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert send(supplement, submission).json() == receipt
                     return
 
-                replies.append(_tools(
-                    ("first-read", "read_context_message", {"message_id": first.json()["user_message_id"], "offset": 0}),
-                    ("second-read", "read_context_message", {"message_id": receipt["user_message_id"], "offset": 0}),
-                ))
-                return_batch.set()
+                if blocked_batch:
+                    tool_release[0].set()
+                    assert await asyncio.to_thread(tool_started[1].wait, 5)
+                    assert len(requests) == 2
+                    assert history()["supplements"] == pending["supplements"]
+                    if outcome == "batch_cancelled":
+                        cancelled = client.post(f"{url}/turns/{turn['id']}/cancel")
+                        assert cancelled.status_code == 202, cancelled.text
+                        # Check settlement while the read is still blocked.
+                        stopped = history()
+                        assert stopped["turns"][-1]["status"] in {"cancelling", "cancelled"}
+                        assert stopped["supplements"][0]["status"] == "not_included"
+                    tool_release[1].set()
+                    if outcome in {"batch_failed", "batch_cancelled"}:
+                        final = await delivered()
+                        status, reason = (("failed", "turn_execution_failed") if outcome == "batch_failed"
+                                          else ("cancelled", "turn_cancelled"))
+                        assert final["turns"][-1]["status"] == status
+                        assert final["active_investigation"] == investigation
+                        assert final["messages"] == pending["messages"]
+                        non_included, = final["supplements"]
+                        assert (non_included["status"], non_included["inclusion_model_round"], non_included["status_reason"]) == (
+                            "not_included", None, reason,
+                        )
+                        assert send(supplement, submission).json() == receipt
+                        assert len(requests) == 2 and not replies
+                        return
+                else:
+                    replies.append(_tools(
+                        ("first-read", "read_context_message", {"message_id": first.json()["user_message_id"], "offset": 0}),
+                        ("second-read", "read_context_message", {"message_id": receipt["user_message_id"], "offset": 0}),
+                    ))
+                    return_batch.set()
                 await after_batch.wait()
                 wire = requests[2]["messages"]
                 assert [message.get("tool_call_id") for message in wire[-3:-1]] == ["first-read", "second-read"]
-                assert json.loads(wire[-2]["content"])["status"] == "unavailable"
+                if outcome == "during_batch":
+                    assert [json.loads(message["content"])["content"] for message in wire[-3:-1]] == [
+                        "Read-only result 0", "Read-only result 1",
+                    ]
+                else:
+                    assert json.loads(wire[-2]["content"])["status"] == "unavailable"
                 assert wire[-1] == {"role": "user", "content": supplement}
                 assert sum(message.get("content") == supplement for message in wire) == 1
                 frozen = history()
@@ -339,6 +411,8 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 assert send(supplement, submission).json() == receipt
                 assert_durable_receipt(receipt, finish, inclusion)
             finally:
+                for release in tool_release:
+                    release.set()
                 consumer.cancel()
                 with suppress(asyncio.CancelledError):
                     await consumer

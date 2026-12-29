@@ -120,30 +120,36 @@ class PostgresTurnSupplements:
         )
         return True
 
-    async def close_first_request(self, investigation_id: UUID) -> bool:
+    def _delete_window(self, conn: Any, investigation_id: UUID) -> None:
+        if not self._lock(conn, investigation_id):
+            # Cancellation/failure settles admitted input under the Turn
+            # transition. Never treat a lost claim as proof of absence.
+            raise ModelFailure("supplement_claim_unavailable")
+        deleted = conn.execute(
+            "DELETE FROM turn_supplement_windows WHERE conversation_id=%s AND turn_id=%s AND attempt_id=%s "
+            "AND worker_run_id=%s AND investigation_id=%s",
+            (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id, investigation_id),
+        )
+        if deleted.rowcount != 1:
+            raise ModelFailure("supplement_request_unavailable")
+
+    async def close_window(self, investigation_id: UUID) -> bool:
         return await asyncio.to_thread(self._close, investigation_id)
 
     def _close(self, investigation_id: UUID) -> bool:
         with self.pool.connection() as conn:
-            if not self._lock(conn, investigation_id):
-                # Cancellation/failure settles admitted input under the Turn
-                # transition. Never treat a lost claim as proof of absence.
-                raise ModelFailure("supplement_claim_unavailable")
-            conn.execute(
-                "DELETE FROM turn_supplement_windows WHERE conversation_id=%s AND turn_id=%s AND attempt_id=%s "
-                "AND worker_run_id=%s AND investigation_id=%s",
-                (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id, investigation_id),
-            )
+            self._delete_window(conn, investigation_id)
             return conn.execute(
                 "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
                 "AND turn_attempt_id=%s AND investigation_id=%s AND status='pending'",
                 (self.conversation_id, self.turn_id, self.attempt_id, investigation_id),
             ).fetchone() is not None
 
-    def freeze_next_request(self, investigation_id: UUID) -> FrozenSupplement:
+    def close_and_freeze_next_request(self, investigation_id: UUID) -> FrozenSupplement | None:
+        # Serialize against HTTP submission and cancellation in the very same
+        # transaction that admits the next normal model request.
         conn = self._admission()
-        if not self._lock(conn, investigation_id):
-            raise ModelFailure("supplement_claim_unavailable")
+        self._delete_window(conn, investigation_id)
         request_id = uuid4()
         row = conn.execute(
             "UPDATE investigation_supplements s SET status='in_flight',request_id=%s FROM messages m "
@@ -153,7 +159,7 @@ class PostgresTurnSupplements:
             (request_id, self.conversation_id, self.turn_id, self.attempt_id, investigation_id),
         ).fetchone()
         if row is None:
-            raise ModelFailure("supplement_request_unavailable")
+            return None
         return FrozenSupplement(row["user_message_id"], request_id, row["content"])
 
     async def record_response(self, investigation_id: UUID, frozen: FrozenSupplement,
