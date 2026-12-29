@@ -266,7 +266,7 @@ def _assemble_stream(
                 raise ValueError
             delta = choice.get("delta")
             # Preserve a disabled-tool violation before generic protocol validation can mask it.
-            if not tools_allowed and (choice.get("finish_reason") == "tool_calls" or (
+            if not tools_allowed and (choice.get("finish_reason") in ("tool_calls", "function_call") or (
                 isinstance(delta, dict) and (delta.get("tool_calls") or delta.get("function_call"))
             )):
                 raise ModelFailure("tools_returned_when_disabled")
