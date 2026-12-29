@@ -1338,6 +1338,11 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness) ->
 
 
 def test_native_split_cancellation_preserves_history_and_starts_a_distinct_investigation(app: Harness) -> None:
+    # Fit the running Investigation context and all four messages. Budget
+    # rejection is covered separately; this test needs both calls in flight.
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
+                   FAULTLENS_MAX_CONTEXT_BYTES="8192")
+
     def question_reply(question: str, call_id: str) -> dict[str, Any]:
         return {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None, "tool_calls": [{
