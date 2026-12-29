@@ -113,6 +113,17 @@ def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def decode_history_tool_arguments(raw: str) -> dict[str, Any]:
+    """Decode arguments that can be represented in the V4.1 tool history."""
+    arguments = json.loads(raw, object_pairs_hook=_pairs)
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be an object")
+    _json(arguments)  # Reject NaN and Infinity without rewriting the wire value.
+    if any(not key or any(character in key for character in '\"<>\n\r') for key in arguments):
+        _invalid()
+    return arguments
+
+
 def _schema(schema: Any, depth: int = 0) -> None:
     """只接受本票需要的有限嵌套 JSON Schema 子集。"""
     if depth > 32:
@@ -232,13 +243,7 @@ def _validate(request: Any) -> None:
                 if not isinstance(function["name"], str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", function["name"]):
                     _invalid()
                 _text(function["arguments"])
-                arguments = json.loads(function["arguments"], object_pairs_hook=_pairs)
-                if not isinstance(arguments, dict):
-                    _invalid()
-                _json(arguments)  # 禁止 NaN、Infinity；保留实际 HTTP arguments 原文。
-                for key in arguments:
-                    if not key or any(character in key for character in '\"<>\n\r'):
-                        _invalid()
+                decode_history_tool_arguments(function["arguments"])
         elif role == "tool":
             _fields(message, {"role", "content", "tool_call_id"})
             _text(message["content"])

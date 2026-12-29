@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -18,6 +20,7 @@ from faultlens.persistence.postgres.conversation_repository import running_inves
 from faultlens.react_loop import AgentRunStatus
 from faultlens.service_mappings import list_mappings
 from faultlens.safety import SensitivePolicy
+from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
 from test_conversation_http import runtime_items, stream_reply
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
@@ -366,13 +369,15 @@ def test_ineligible_observation_cannot_prove_verified_or_explicit_candidate(deli
     assert not tempo.calls
 
 
-@pytest.mark.parametrize("wire_arguments", [b"{broken-input", b"{broken-input\\ud800"])
+@pytest.mark.parametrize("wire_arguments", ["{broken-input", "{broken-input\ud800", '{"":"broken-input"}',
+                                           '{"duplicate":"broken-input","duplicate":"other"}',
+                                           '{"<bad>":"broken-input"}'])
 def test_only_canonical_mapping_defers_bad_wire_arguments(delivery_db, monkeypatch, wire_arguments):
     bad = _call("bad", {})
     bad["function"]["arguments"] = "deferred-bad-argument-placeholder"
     replies = iter([
         stream_reply(_batch(bad, _call("good", {**MAPPING, "uncertainty": "private assertion"})))
-        .replace(b"deferred-bad-argument-placeholder", wire_arguments),
+        .replace(b"deferred-bad-argument-placeholder", json.dumps(wire_arguments)[1:-1].encode("ascii")),
         stream_reply(_answer()),
     ])
     requests = []
@@ -384,9 +389,13 @@ def test_only_canonical_mapping_defers_bad_wire_arguments(delivery_db, monkeypat
 
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **opts: original(transport=httpx.MockTransport(upstream), **opts))
-    turn = _claim(delivery_db, complete_conversation, allow_egress=True,
-                  model_url="https://model.invalid/chat/completions", model_timeout=1, max_response=16_384,
-                  model_context_tokens=8320, sensitive_secrets=("private assertion",))
+    tokenizer = load_tokenizer(os.environ.get(
+        "FAULTLENS_TEST_TOKENIZER_PATH", str(Path(__file__).resolve().parents[1] / ".local" / "deepseek-v41"),
+    ))
+    turn = _claim(delivery_db, complete_conversation, allow_egress=True, model_name="deepseek-flash",
+                  token_counter=tokenizer, model_url="https://model.invalid/chat/completions",
+                  model_timeout=1, max_response=16_384, model_context_tokens=8320,
+                  sensitive_secrets=("private assertion",))
     assert asyncio.run(run_turn(turn)).status is AgentRunStatus.NONE
     assert len(requests) == 2
     results = _tool_results(requests[-1]["messages"])

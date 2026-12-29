@@ -7,6 +7,7 @@ from typing import Any
 
 from faultlens.model import ModelFailure, validate_response
 from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.tokens import decode_history_tool_arguments
 from faultlens.tool_pipeline import encode_tool_result
 
 
@@ -31,12 +32,11 @@ def _prepare_deferred_arguments(function: dict[str, Any]) -> None:
     raw = function["arguments"]
     try:
         raw.encode("utf-8")  # The raw assistant arguments string must also round-trip.
-        arguments = json.loads(raw)
-        if "\x00" in raw or not isinstance(arguments, dict):
+        if "\x00" in raw:
             raise ValueError
-        encode_tool_result(arguments)
+        encode_tool_result(decode_history_tool_arguments(raw))
     except (ValueError, RecursionError):
-        # Keep the assistant/tool protocol replayable and the call distinct
-        # without persisting malformed text. The tool schema rejects this key.
+        # The history encoder requires a nonempty parameter name. Use a
+        # replayable key outside the mapping schema without storing raw text.
         digest = hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
-        function["arguments"] = json.dumps({"": digest})
+        function["arguments"] = json.dumps({"invalid_arguments_digest": digest})
