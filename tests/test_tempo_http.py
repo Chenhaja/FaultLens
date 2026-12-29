@@ -28,8 +28,9 @@ class TempoFixture:
             def do_GET(self) -> None:
                 parsed = urlsplit(self.path)
                 owner.calls.append((parsed.path, parse_qs(parsed.query)))
-                if parsed.path == "/api/search" and owner.search_reply is not None:
-                    reply = owner.search_reply()
+                reply_for_path = owner.replies.get(parsed.path)
+                if reply_for_path is not None:
+                    reply = reply_for_path()
                     if reply is None:
                         self.close_connection = True  # Simulate the upstream disconnecting before headers.
                         return
@@ -67,7 +68,7 @@ class TempoFixture:
                 return
 
         self.calls: list[tuple[str, dict[str, list[str]]]] = []
-        self.search_reply: Callable[[], tuple[int, dict[str, Any]] | None] | None = None
+        self.replies: dict[str, Callable[[], tuple[int, dict[str, Any]] | None]] = {}
         self.trace_payload: dict[str, Any] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
