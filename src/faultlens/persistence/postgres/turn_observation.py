@@ -9,6 +9,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from faultlens.persistence.postgres.turn_recovery import observation_receipt, observation_selection_matches
 from faultlens.tool_pipeline import ToolWalIdentity
 from faultlens.tools.observation import ObservationDenied, ObservationSnapshot
 
@@ -42,24 +43,9 @@ class PostgresTurnObservation:
             ).fetchone()
             if owner is None:
                 raise ObservationDenied("observation_not_allowed")
-            # The conversation pointer can retain a terminal report.
-            current = conn.execute(
-                "SELECT id,status,job_id,EXISTS (SELECT 1 FROM investigation_turns it "
-                "WHERE it.conversation_id=i.conversation_id AND it.investigation_id=i.id "
-                "AND it.turn_id=i.source_turn_id) AS canonical "
-                "FROM investigations i WHERE conversation_id=%s "
-                "AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE OF i",
-                (self.conversation_id,),
-            ).fetchone()
-            if self.selected_investigation_id is None:
-                selected_is_current = current is None
-            else:
-                selected_is_current = (
-                    current is not None and current["id"] == conversation["active_investigation_id"]
-                    == self.selected_investigation_id and current["status"] == "running"
-                    and current["job_id"] is None and current["canonical"]
-                )
-            if not selected_is_current:
+            if not observation_selection_matches(
+                conn, self.conversation_id, conversation["active_investigation_id"], self.selected_investigation_id,
+            ):
                 raise ObservationDenied("observation_not_allowed")
             yield conn
 
@@ -75,14 +61,33 @@ class PostgresTurnObservation:
             raise ObservationDenied("observation_not_allowed")
         result = snapshot.result
         with self._active() as conn:
+            receipt = None
+            authority = None
+            if (snapshot.source, snapshot.target) == ("prometheus", "query") and snapshot.recovery_arguments is not None:
+                authority = conn.execute(
+                    "SELECT recovery_frontier FROM turns WHERE conversation_id=%s AND id=%s",
+                    (self.conversation_id, self.turn_id),
+                ).fetchone()["recovery_frontier"]
+                receipt = observation_receipt(authority, self.worker_run_id, self.selected_investigation_id,
+                                              identity, snapshot.recovery_arguments, result)
             conn.execute(
                 "INSERT INTO turn_evidence (id,conversation_id,turn_id,model_turn,call_id,source,target,"
                 "connection_id,observed_start,observed_end,observed_at,query,step_seconds,"
-                "query_duration_ms,completeness,value,warnings,sensitive_processed) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "query_duration_ms,completeness,value,warnings,sensitive_processed,recovery_receipt) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (snapshot.id, self.conversation_id, self.turn_id, identity.model_turn, identity.call_id,
                  snapshot.source, snapshot.target, snapshot.connection_id, snapshot.start, snapshot.end,
                  snapshot.observed_at, snapshot.query, snapshot.step_seconds,
                  result["query_duration_ms"], result["completeness"], Jsonb(result["data"]),
-                 Jsonb(result["warnings"]), snapshot.sensitive_processed),
+                 Jsonb(result["warnings"]), snapshot.sensitive_processed, Jsonb(receipt) if receipt else None),
             )
+            if authority is not None:
+                # Bind the evidence commit to the frontier atomically. Retain
+                # only bounded identifiers so a vanished receipt is detectable
+                # without WAL End. Unsupported/oversized results are unproven.
+                ids = authority["committed_evidence_ids"]
+                updated = None
+                if receipt is not None and len(ids) < len(authority["messages"][-1]["tool_calls"]):
+                    updated = Jsonb({**authority, "committed_evidence_ids": [*ids, str(snapshot.id)]})
+                conn.execute("UPDATE turns SET recovery_frontier=%s WHERE conversation_id=%s AND id=%s",
+                             (updated, self.conversation_id, self.turn_id))

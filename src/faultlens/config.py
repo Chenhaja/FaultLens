@@ -14,6 +14,9 @@ from psycopg.conninfo import conninfo_to_dict
 from faultlens.tokens import InputTokenCounter, load_tokenizer
 
 
+DEFAULT_EVIDENCE_RETENTION_SECONDS = 2_592_000
+
+
 @dataclass(frozen=True)
 class Settings:
     """保存经过校验的部署配置，秘密不参与对象展示。
@@ -349,7 +352,7 @@ class Settings:
         if tempo_max_response < 256:
             raise ValueError("FAULTLENS_TEMPO_MAX_RESPONSE_BYTES 必须至少为 256")
         tempo_max_traces = limit("TEMPO_MAX_TRACES", 100)
-        evidence_retention_seconds = retention_limit("EVIDENCE_RETENTION_SECONDS", 2_592_000, 315_360_000)
+        evidence_retention_seconds = retention_limit("EVIDENCE_RETENTION_SECONDS", DEFAULT_EVIDENCE_RETENTION_SECONDS, 315_360_000)
         evidence_retention_max_bytes = retention_limit("EVIDENCE_RETENTION_MAX_BYTES", 536_870_912, 1_099_511_627_776)
         report_retention_seconds = retention_limit("REPORT_RETENTION_SECONDS", 31_536_000, 315_360_000)
         report_retention_max_bytes = retention_limit("REPORT_RETENTION_MAX_BYTES", 134_217_728, 1_099_511_627_776)

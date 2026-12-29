@@ -104,6 +104,7 @@ class AgentRunInput:
     recovered_tool_work: bool = False
     execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
+    before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
     after_batch: AfterBatch | None = None
 
     @property
@@ -153,7 +154,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             if finish == "tool_calls":
                 raw_calls = message.get("tool_calls")
-                if not isinstance(raw_calls, list) or runtime.execute_tool is None:
+                execute_tool = runtime.execute_tool
+                if not isinstance(raw_calls, list) or execute_tool is None:
                     return run_result(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
                 parsed_calls: list[ToolCall] = []
                 for raw_call in raw_calls:
@@ -178,7 +180,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     if runtime.worker_run_id is not None:
                         spec["identity"] = call.identity
                     try:
-                        result = await runtime.execute_tool(spec)
+                        result = await execute_tool(spec)
                     except Exception:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
@@ -193,6 +195,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 # A streamed tool-only reply can omit the null content delta.
                 # Conversation history needs the explicit null when replayed.
                 runtime.messages.append({"content": None, **message})
+                if runtime.before_tool_batch is not None:
+                    await runtime.before_tool_batch(model_turn, runtime.messages)
                 batch = await execute_batch(
                     parsed_calls, lambda call: run_tool(call), runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
