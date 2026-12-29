@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 from faultlens.config import Settings
+from faultlens.context.evidence_request import unavailable_evidence
 from faultlens.investigations import _bounded_snapshot, _validate_snapshot_range
 from faultlens.tool_pipeline import NormalizedToolResult, ToolCall
 from faultlens.tools.observation import ObservationDenied
@@ -15,10 +16,6 @@ from faultlens.tools.observation import ObservationDenied
 
 READ_EVIDENCE_TOOLS = {f"{source}_read_evidence": source for source in ("prometheus", "loki", "tempo")}
 SavedEvidenceReader = Callable[[UUID, str, str], dict[str, Any] | None]
-
-
-def unavailable_evidence() -> dict[str, Any]:
-    return {"status": "unavailable", "evidence_ids": [], "data": None, "next_cursor": None, "requeried": False}
 
 
 async def read_evidence(call: ToolCall, *, settings: Settings,

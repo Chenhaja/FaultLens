@@ -10,6 +10,7 @@ from uuid import UUID
 from psycopg_pool import ConnectionPool
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
+from faultlens.context.evidence_request import EvidenceRef, project_available_evidence
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
 from faultlens.conversations import read_context_message
@@ -19,10 +20,10 @@ from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
-from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence
+from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
-from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
+from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
@@ -47,8 +48,10 @@ def assemble_claimed_turn(
     connections = {source: url for source, url in (
         ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
     ) if url is not None}
-    retention_seconds = getattr(settings, "evidence_retention_seconds", 2_592_000)
+    retention_seconds = getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
+    selected: UUID | None = None
     tempo = TempoToolConfig.configured(settings)
     loki = LokiToolConfig.configured(settings)
     observation_bindings = {
@@ -62,12 +65,15 @@ def assemble_claimed_turn(
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
+    observation_sources = {name: name.split("_", 1)[0] for name in observation_bindings} | READ_EVIDENCE_TOOLS
     saved_reads = {name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections}
     observation_tools.update({name: partial(read_evidence, settings=settings, process=policy.process)
                               for name in saved_reads})
     capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
+        nonlocal selected
+        selected = selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
         evidence = PostgresTurnEvidence(observation, retention_seconds)
@@ -98,8 +104,25 @@ def assemble_claimed_turn(
             capability.validate_batch(safe_response)
         return safe_response, count
 
+    def live_evidence(refs: set[EvidenceRef]) -> set[EvidenceRef]:
+        # Model task creation shares this transaction with cancellation and
+        # availability. No external call runs while the locks are held.
+        conn = gate.admission_connection
+        if conn is None:
+            raise ModelFailure("turn_execution_failed")
+        conversation = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s",
+                                    (conversation_id,)).fetchone()
+        if conversation is None or not observation_selection_matches(conn, conversation_id,
+                                                                     conversation["active_investigation_id"], selected):
+            return set()
+        return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
+                                  selected_investigation_id=selected, retention_seconds=retention_seconds)
+
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
-        request = project_no_tool_request(messages) if tools == [] else messages
+        rendered = any(message["role"] == "system" for message in messages)
+        request = project_available_evidence(messages, observation_sources, live_evidence, rendered=rendered)
+        if tools == []:
+            request = project_no_tool_request(request)
         if connections:
             request = fit_optional_service_mappings(settings, request, tools)
         return complete(settings, request, tools=tools)
@@ -114,7 +137,7 @@ def assemble_claimed_turn(
         ),
         model=model_request,
         prepare_response=prepare_response,
-        gate=PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned),
+        gate=gate,
         settle_cancel=partial(settle_cancel, turn_id, attempt_id),
         delivery=store,
         execute_tool=execute_tool,

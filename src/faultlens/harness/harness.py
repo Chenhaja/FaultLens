@@ -217,7 +217,7 @@ async def recover_turn(
 
     execution_started = False
 
-    async def admit(operation: Callable[[], Awaitable[Any]]) -> Any:
+    async def admit(operation: Callable[[], Awaitable[Any]], *, model: bool = False) -> Any:
         nonlocal execution_started
 
         async def invoke() -> Any:
@@ -227,9 +227,13 @@ async def recover_turn(
         # coroutine does not execute external I/O until after that scope exits.
         task = None
         try:
-            boundary = (source.begin_continuation(snapshot)
-                        if not execution_started and snapshot.frontier is not None and snapshot.frontier.proof_id is not None
-                        else source.admit(claim))
+            proof = snapshot.frontier is not None and snapshot.frontier.proof_id is not None
+            if proof and not execution_started:
+                boundary = source.begin_continuation(snapshot)
+            elif proof and model:
+                boundary = source.admit_model(snapshot)
+            else:
+                boundary = source.admit(claim)
             with boundary:
                 task = asyncio.create_task(invoke())
             execution_started = True
@@ -274,7 +278,7 @@ async def recover_turn(
         prepared = turn.run
 
         async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Any:
-            return await admit(lambda: prepared.model_call(messages, tools))
+            return await admit(lambda: prepared.model_call(messages, tools), model=True)
 
         async def execute(call: dict[str, Any]) -> Any:
             assert prepared.execute_tool is not None

@@ -29,7 +29,7 @@ SEARCH = {
 SEARCH_REQUEST = ("/api/search", {"query": [SEARCH["query"]], "start": ["1700000000"],
                                  "end": ["1700000060"], "limit": ["2"]})
 REPORT = "Reviewed the bounded Tempo search snapshot."
-TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace"}
+TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence"}
 
 
 def _tempo_reply(*calls):

@@ -1,0 +1,86 @@
+"""Request-only projection of availability for canonical evidence references."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import json
+from typing import Any
+from uuid import UUID
+
+from faultlens.prompt import REQUEST_CONTEXT_TYPE, request_context_message
+from faultlens.tool_pipeline import encode_tool_result
+
+
+EvidenceRef = tuple[UUID, str]
+
+
+def evidence_id(value: Any) -> UUID | None:
+    try:
+        return UUID(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def unavailable_evidence() -> dict[str, Any]:
+    return {"status": "unavailable", "evidence_ids": [], "data": None, "next_cursor": None, "requeried": False}
+
+
+def project_available_evidence(
+    messages: list[dict[str, Any]], sources_by_tool: Mapping[str, str],
+    available: Callable[[set[EvidenceRef]], set[EvidenceRef]], *, rendered: bool,
+) -> list[dict[str, Any]]:
+    """Check request data without retaining another copy or changing protocol history."""
+    calls: dict[str, str | None] = {}
+    results: dict[int, set[EvidenceRef] | None] = {}
+    links: dict[int, list[tuple[dict[str, Any], list[tuple[dict[str, Any], EvidenceRef | None]]]]] = {}
+    refs: set[EvidenceRef] = set()
+    envelope_index = (next((i for i, msg in enumerate(messages) if msg.get("role") != "system"), None)
+                      if rendered else None)
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if message.get("role") == "assistant":
+            calls = {call["id"]: sources_by_tool.get(call["function"]["name"])
+                     for call in message.get("tool_calls") or []}
+        elif message.get("role") == "tool" and (source := calls.get(message.get("tool_call_id"))) is not None:
+            result = json.loads(content)
+            if not isinstance(result, dict) or result.get("status") != "success":
+                continue
+            ids = result.get("evidence_ids")
+            if not isinstance(ids, list) or not ids or any(evidence_id(value) is None for value in ids):
+                results[index] = None
+                continue
+            current = {(identifier, source) for value in ids if (identifier := evidence_id(value)) is not None}
+            results[index] = current
+            refs.update(current)
+        elif (index == envelope_index and message.get("role") == "user" and isinstance(content, str)
+              and content.startswith('{"type":"' + REQUEST_CONTEXT_TYPE + '","version":1,"items":[')):
+            envelope = json.loads(content)
+            entries = []
+            for item in envelope["items"]:
+                rows = []
+                if item.get("kind") == "running_investigation":
+                    for row in item["data"]["evidence"]:
+                        identifier = evidence_id(row.get("evidence_id"))
+                        source = row.get("source")
+                        ref = (identifier, source) if identifier is not None and isinstance(source, str) else None
+                        if ref is not None:
+                            refs.add(ref)
+                        rows.append((row, ref))
+                entries.append((item, rows))
+            links[index] = entries
+
+    live = available(refs) if refs else set()
+    projected = list(messages)
+    for index, needed in results.items():
+        if needed is None or not needed <= live:
+            projected[index] = {**messages[index], "content": encode_tool_result(unavailable_evidence())}
+    for index, entries in links.items():
+        changed = False
+        items = []
+        for item, rows in entries:
+            if rows and (retained := [row for row, ref in rows if ref in live]) != [row for row, _ in rows]:
+                changed = True
+                item = {**item, "data": {**item["data"], "evidence": retained}}
+            items.append(item)
+        if changed:
+            projected[index] = request_context_message(items)
+    return projected

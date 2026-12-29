@@ -17,7 +17,7 @@ from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.conversations import history
 from faultlens.harness import TurnInput, recover_turn, run_turn
 from faultlens.investigation_view import investigation_view
-from faultlens.investigations import cancel
+from faultlens.investigations import cancel, cleanup_evidence
 from faultlens.persistence.postgres.conversation_repository import (
     PostgresConversationRepository, deliver_turn, running_investigation_context,
 )
@@ -311,6 +311,7 @@ def test_later_unrecorded_model_invocation_clears_an_older_proven_batch(delivery
 @pytest.mark.parametrize("conflict", [
     "arguments", "order", "selection", "recovery-selection", "deleted-with-end", "deleted-without-end", "expired", "owner",
     "recovery-connection", "egress-denied", "evidence-connection", "evidence-duration",
+    "retired-before-load", "retired-during-requery",
 ])
 def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monkeypatch, _local_tokenizer, conflict):
     queries = []
@@ -374,6 +375,15 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
     elif conflict == "evidence-duration":
         with delivery_db.connection() as conn:
             conn.execute("UPDATE turn_evidence SET query_duration_ms=query_duration_ms+1 WHERE turn_id=%s", (original[1],))
+    elif conflict == "retired-before-load":
+        cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+
+    rereads = []
+
+    async def reread(call):
+        rereads.append(call.call_id)
+        cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        return {"status": "success", "data": {"synthetic": "new observation"}}
 
     async def forbidden(*args):
         pytest.fail("a mismatched receipt or claim reached model/requery")
@@ -382,8 +392,9 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
         delivery_db, original if conflict == "owner" else replacement, forbidden,
         selected_investigation_id=uuid4() if conflict == "recovery-selection" else selected,
         prometheus_connection_id={"recovery-connection": "https://different.test", "egress-denied": None}.get(conflict, _METRIC_URL),
-        replay_read_only={"prometheus_query": forbidden},
+        replay_read_only={"prometheus_query": reread if conflict == "retired-during-requery" else forbidden},
     )
+    assert rereads == (["sibling"] if conflict == "retired-during-requery" else [])
     assert result.error_code == ("turn_recovery_owner_lost" if conflict == "owner" else "turn_recovery_unproven")
     after = history(delivery_db, original[0])["turns"][-1]
     assert after["id"] == original[1] and after["assistant_message_id"] is None

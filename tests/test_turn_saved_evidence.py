@@ -9,12 +9,15 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 from faultlens.harness import run_turn
 from faultlens.investigations import cleanup_evidence
-from faultlens.react_loop import AgentRunStatus
+from faultlens.persistence.postgres.conversation_repository import deliver_turn
+from faultlens.react_loop import AgentRunResult, AgentRunStatus
 from faultlens.tokens import load_tokenizer
-from test_investigation_delivery_postgres import delivery_db, isolated_delivery_settings  # noqa: F401
+from test_conversation_http import Harness, app, runtime_items  # noqa: F401
+from test_investigation_delivery_postgres import _seed_turn, delivery_db, isolated_delivery_settings  # noqa: F401
 from test_turn_loki_queries import _claimed_turn, _observations, _report_reply, _tool_reply, loki  # noqa: F401
 
 
@@ -93,7 +96,7 @@ def test_retirement_withholds_an_already_read_page_from_the_next_model_request(
             assert secret in json.dumps(messages)
             cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
             if tools_disabled_next:
-                return {'choices': [{'finish_reason': 'length', 'message': {'role': 'assistant', 'content': None}}]}
+                return {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': None}}]}
             return _tool_reply(('old-id', 'loki_read_evidence', {'evidence_id': evidence_id}))
         assert requests == 3 and (tools == []) is tools_disabled_next
         assert secret not in json.dumps(messages)
@@ -110,3 +113,104 @@ def test_retirement_withholds_an_already_read_page_from_the_next_model_request(
     evidence_id = _snapshot(delivery_db, UUID(turn.turn_id), 'loki', loki.url, [secret])
     assert asyncio.run(run_turn(turn)).status is (AgentRunStatus.HANDOFF if tools_disabled_next else AgentRunStatus.REPORT)
     assert requests == 3 and not loki.calls
+
+
+def test_read_is_scoped_to_owned_or_delivered_selected_turn_and_exact_config(delivery_db, loki, token_counter):
+    conversation, _, origin = _seed_turn(delivery_db)
+    linked = _snapshot(delivery_db, origin, 'loki', loki.url, ['delivered observation'])
+    investigation = deliver_turn(delivery_db, conversation, origin, [],
+                                 AgentRunResult(AgentRunStatus.HANDOFF, report='Need more information'))
+    _, _, failed = _seed_turn(delivery_db, conversation)
+    failed_link = _snapshot(delivery_db, failed, 'loki', loki.url, ['failed linked data'])
+    deliver_turn(delivery_db, conversation, failed, [], AgentRunResult(AgentRunStatus.FAILED),
+                 selected_investigation_id=investigation)
+    _, _, unlinked = _seed_turn(delivery_db, conversation)
+    orphan = _snapshot(delivery_db, unlinked, 'loki', loki.url, ['cancelled unlinked data'])
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s", (unlinked,))
+    _, _, foreign = _seed_turn(delivery_db)
+    outsider = _snapshot(delivery_db, foreign, 'loki', loki.url, ['foreign data'])
+    requests = 0
+
+    async def complete(_settings, messages, *, tools):
+        nonlocal requests
+        requests += 1
+        wire = json.dumps(messages)
+        if requests == 1:
+            assert failed_link not in wire and expired not in wire
+            return _tool_reply(*((name, 'loki_read_evidence', {'evidence_id': identifier})
+                                 for name, identifier in identifiers.items()))
+        assert requests == 2
+        results = dict(_observations(messages))
+        assert list(results) == list(identifiers)
+        assert all(results[name]['status'] == 'success' for name in ('own', 'linked'))
+        assert all(results[name] == {'status': 'unavailable', 'data': None, 'next_cursor': None,
+                                     'requeried': False, 'evidence_ids': []}
+                   for name in identifiers if name not in ('own', 'linked'))
+        assert 'delivered observation' in wire and 'own snapshot' in wire
+        assert not any(needle in wire for needle in ('failed linked data', 'cancelled unlinked data',
+                                                     'foreign data', 'wrong source', 'wrong connection', 'old payload'))
+        return _report_reply()
+
+    turn = _claimed_turn(delivery_db, complete, conversation_id=conversation, loki_url=loki.url,
+                         token_counter=token_counter, model_name='deepseek-flash', evidence_retention_seconds=3600)
+    owner = UUID(turn.turn_id)
+    expired = _snapshot(delivery_db, owner, 'loki', loki.url, ['old payload'], age=3601)
+    identifiers = {
+        'own': _snapshot(delivery_db, owner, 'loki', loki.url, ['own snapshot']),
+        'wrong-source': _snapshot(delivery_db, owner, 'tempo', loki.url, ['wrong source']),
+        'wrong-connection': _snapshot(delivery_db, owner, 'loki', loki.url + '/other', ['wrong connection']),
+        'linked': linked, 'failed': failed_link, 'unlinked': orphan, 'foreign': outsider, 'expired': expired,
+    }
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    assert requests == 2 and not loki.calls
+
+
+def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_exposure(app: Harness, loki):
+    from test_turn_loki_queries import LOGS
+
+    app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_LOKI_TIMEOUT_SECONDS='2',
+                   FAULTLENS_MAX_INPUT_TOKENS='8192', FAULTLENS_MODEL_CONTEXT_TOKENS='8320',
+                   FAULTLENS_MAX_CONTEXT_BYTES='32768', FAULTLENS_MAX_RESPONSE_BYTES='32768')
+    app.replies = [_tool_reply(('query', 'loki_query_logs', LOGS)),
+                   _tool_reply(('clarify', 'ask_user', {'question': 'Which region?'}))]
+    app.start()
+    app.worker()
+    app.wait_for_worker_startup(timeout=30)
+    conversation = app.create()
+    assert app.send(conversation, 'Inspect saved log evidence before investigating further').status_code == 202
+    first = app.history(conversation, 'handed_off')
+    investigation = first['active_investigation']['id']
+    _, observation = _observations(app.calls[1]['body']['messages'])[0]
+    identifier, = observation['evidence_ids']
+    endpoint = f'/api/investigations/{investigation}'
+    original_detail = app.client.get(endpoint).json()
+    assert original_detail['evidence'] == original_detail['tool_calls'] == []
+
+    def read_linked(body):
+        scope, = runtime_items(body, 'running_investigation')
+        assert [item['evidence_id'] for item in scope['data']['evidence']] == [identifier]
+        return _tool_reply(('read', 'loki_read_evidence', {'evidence_id': identifier}))
+
+    def retire_after_page(body):
+        assert _observations(body['messages'])[-1][1]['status'] == 'success'
+        assert 'timeout' in json.dumps(body)
+        with ConnectionPool(app.env['FAULTLENS_DATABASE_DSN']) as conn_pool:
+            cleanup_evidence(conn_pool, retention_seconds=3600, max_bytes=0)
+        assert app.client.get(endpoint).json() == original_detail
+        return _tool_reply(('retired', 'loki_read_evidence', {'evidence_id': identifier}))
+
+    def report_without_retired(body):
+        assert [result['status'] for _, result in _observations(body['messages'])] == ['unavailable', 'unavailable']
+        assert 'timeout' not in json.dumps(body)
+        scope, = runtime_items(body, 'running_investigation')
+        assert scope['data']['evidence'] == []
+        return _report_reply()
+
+    app.replies.extend([read_linked, retire_after_page, report_without_retired])
+    assert app.send(conversation, 'The region is EU').status_code == 202
+    final = app.history(conversation, 'succeeded')
+    assert len(final['turns']) == 2 and final['turns'][-1]['investigation_id'] == investigation
+    detail = app.client.get(endpoint).json()
+    assert detail['evidence'] == detail['tool_calls'] == []
+    assert len(loki.calls) == 1 and len(app.calls) == 5 and not app.reply_overflow
