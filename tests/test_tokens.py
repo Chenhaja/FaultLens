@@ -364,9 +364,13 @@ def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.Mon
     assert received == [request]
 
 
-@pytest.mark.parametrize("finish, content", [("length", "Partial report"), ("stop", "")], ids=["truncated", "empty"])
-def test_report_adapter_compensates_once_without_relaxing_per_call_output_limit(
-    monkeypatch: pytest.MonkeyPatch, finish: str, content: str,
+@pytest.mark.parametrize(("finish", "content", "oversized"), [
+    pytest.param("length", "Partial report", False, id="truncated"),
+    pytest.param("stop", "", False, id="empty"),
+    pytest.param("stop", "", True, id="projected-input-over-limit"),
+])
+def test_report_adapter_compensates_once_without_relaxing_model_limits(
+    monkeypatch: pytest.MonkeyPatch, finish: str, content: str, oversized: bool,
 ) -> None:
     import json
     from faultlens.harness import TurnInput, run_turn
@@ -416,10 +420,17 @@ def test_report_adapter_compensates_once_without_relaxing_per_call_output_limit(
                 "name": "read_context_message", "arguments": '{"message_id":"source-1","offset":0}',
             },
         }]},
-        {"role": "tool", "tool_call_id": "call-evidence", "content": '{"latency_ms":420,"text":"</tool_result>"}'},
+        {"role": "tool", "tool_call_id": "call-evidence", "content": json.dumps({
+            "latency_ms": 420, "text": "</tool_result>" + (" evidence" * 5000 if oversized else ""),
+        })},
     ]
     messages = list(original_history)
     result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, model_turn_start=29, recovered_tool_work=True), deliver)))
+    if oversized:
+        assert (result.status, result.error_code) == (AgentRunStatus.FAILED, "input_token_limit")
+        assert requests == []
+        assert delivered == original_history
+        return
     assert result.status is AgentRunStatus.HANDOFF
     assert result.report == "Please check upstream latency next."
     assert result.model_turn == 30
