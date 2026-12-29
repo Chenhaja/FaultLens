@@ -85,10 +85,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-interface PendingSubmission { digest: string; submission_id: string }
+interface SubmissionMetadata {
+  reference_ids: string[];
+  association: { investigation_id: string; question_id: string } | null;
+}
+interface PendingSubmission { digest: string; submission_id: string; metadata?: SubmissionMetadata }
 const pendingKey = 'faultlens.pending-submissions';
 
-/** 仅保存正文摘要用于确认同次提交，原始正文只留在页面内存。 */
+/** 保存提交摘要及关联身份；原始正文只留在页面内存。 */
 async function contentDigest(content: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -102,6 +106,13 @@ function readPending(): Record<string, PendingSubmission> {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('未确认提交记录无效，请保留草稿后清理当前标签存储。');
   for (const entry of Object.values(parsed)) {
     if (!entry || typeof entry !== 'object' || typeof entry.digest !== 'string' || !/^[0-9a-f]{64}$/.test(entry.digest) || 'content' in entry || typeof entry.submission_id !== 'string') {
+      throw new Error('未确认提交记录无效，请保留草稿后清理当前标签存储。');
+    }
+    const metadata = entry.metadata;
+    if (metadata !== undefined && (!metadata || !Array.isArray(metadata.reference_ids)
+        || !metadata.reference_ids.every((id: unknown) => typeof id === 'string')
+        || (metadata.association !== null && (typeof metadata.association?.investigation_id !== 'string'
+          || typeof metadata.association?.question_id !== 'string')))) {
       throw new Error('未确认提交记录无效，请保留草稿后清理当前标签存储。');
     }
   }
@@ -169,6 +180,7 @@ export default function App() {
   const refresh = useRef<{ id: string; read: () => Promise<void> } | null>(null);
   const viewGeneration = useRef(0);
   const draft = selected ? drafts[selected] ?? '' : '';
+  const pendingSubmission = selected ? pending.current[selected] : undefined;
   const legacyDetailId = investigation?.id === investigationId && investigation.turns === undefined ? investigationId : null;
   const linkedInvestigationId = selected
     ? conversation?.active_investigation?.id ?? [...(conversation?.turns ?? [])].reverse().find(turn => turn.investigation_id)?.investigation_id ?? null
@@ -627,20 +639,28 @@ export default function App() {
     setBusy(true);
     setError('');
     try {
-      const waiting = conversation?.active_investigation;
-      const association = waiting?.status === 'waiting_user' && waiting.waiting_question
-        ? { investigation_id: waiting.id, question_id: waiting.waiting_question.id } : {};
-      const digest = await contentDigest(`${submitted}\\0${referenceIds.slice().sort().join(',')}\\0${JSON.stringify(association)}`);
       const previous = pending.current[id];
+      const waiting = conversation?.active_investigation;
+      const metadata = previous?.metadata ?? {
+        reference_ids: referenceIds.slice(),
+        association: waiting?.status === 'waiting_user' && waiting.waiting_question
+          ? { investigation_id: waiting.id, question_id: waiting.waiting_question.id } : null,
+      };
+      const association = metadata.association
+        ? { investigation_id: metadata.association.investigation_id, question_id: metadata.association.question_id } : {};
+      const digest = await contentDigest(`${submitted}\\0${metadata.reference_ids.slice().sort().join(',')}\\0${JSON.stringify(association)}`);
       if (previous && previous.digest !== digest) {
-        throw new Error('存在结果不明的提交。请重新输入原文确认，摘要匹配后才可沿用原提交身份；当前草稿未发送。');
+        // 旧记录仅在重新得到的完整摘要匹配时才可沿用，不能改用新的身份发送。
+        throw new Error(previous.metadata
+          ? '存在结果不明的提交。请重新输入原文确认，摘要匹配后才可沿用原提交身份；当前草稿未发送。'
+          : '存在结果不明的旧提交，无法确认原正文、调查问题或引用；当前草稿未发送。');
       }
-      const submission = previous ?? { digest, submission_id: crypto.randomUUID() };
+      const submission = { digest, submission_id: previous?.submission_id ?? crypto.randomUUID(), metadata };
       pending.current[id] = submission;
       // 存储失败则不发送，避免断网后失去可重传身份。
       sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       await request(`/api/conversations/${encodeURIComponent(id)}/messages`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id, reference_ids: referenceIds, ...association }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: submitted, submission_id: submission.submission_id, reference_ids: metadata.reference_ids, ...association }),
       });
       delete pending.current[id];
       sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
@@ -728,7 +748,9 @@ export default function App() {
         <button className="subtle" disabled={busy} onClick={() => { setError(''); setReload(current => current + 1); }}>重新读取</button>
       </header>
       {error && <div className="error" role="alert">{error}</div>}
-      {selected && pending.current[selected] && <p role="status">存在结果不明的提交，浏览器未保存原文。请重新输入原文确认，摘要匹配后才会沿用原提交身份；不会自动补发。</p>}
+      {pendingSubmission && <p role="status">存在结果不明的提交，浏览器未保存原文。{pendingSubmission.metadata
+        ? '请重新输入原文确认；重传会沿用原提交身份、调查问题关联和引用，不会自动补发。'
+        : '请重新输入原文并恢复原引用；只有完整摘要匹配才会沿用原提交身份，不会自动补发。'}</p>}
       <div className={`conversation-layout${selected && inspectorInvestigation ? '' : ' single-column'}`}>
         <section className="conversation-column" aria-label={selected ? '会话工作区' : '调查工作区'}>
           <div className="messages" ref={scroller} onScroll={() => {
@@ -883,7 +905,7 @@ export default function App() {
       {!investigationId && !directInvestigation && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
         {referenceCandidates.length > 0 && <label htmlFor="investigation-references">引用已完成调查报告（可多选，不会重跑或读取底层材料）</label>}
-        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={referenceIds} disabled={busy || active || loading} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
+        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={pendingSubmission?.metadata?.reference_ids ?? referenceIds} disabled={busy || active || loading || !!pendingSubmission?.metadata} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
         <textarea id="message" ref={input} value={draft} disabled={!selected || busy} rows={3}
           placeholder={selected ? '描述你的问题，请勿输入密钥或凭证' : '请先新建或选择会话'}
           onChange={event => { if (selected) setDrafts(current => ({ ...current, [selected]: event.target.value })); }} />
