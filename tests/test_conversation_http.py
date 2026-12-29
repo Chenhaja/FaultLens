@@ -1787,6 +1787,51 @@ def test_conversation_turn_caps_tools_and_compensates_once(app: Harness) -> None
     assert "截断正文" not in json.dumps(checkpoint, ensure_ascii=False)
 
 
+def test_conversation_turn_rejects_tool_returned_on_final_round_without_compensation(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768")
+    app.start()
+    conversation = app.create()
+    content = "检查用户陈述：队列延迟 20 秒"
+    accepted = app.send(conversation, content)
+    assert accepted.status_code == 202, accepted.text
+    source_id = accepted.json()["user_message_id"]
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
+            "id": f"read-{index}", "type": "function", "function": {"name": "read_context_message",
+                "arguments": json.dumps({"message_id": source_id, "offset": 0})},
+        }]}}]} for index in range(1, 31)
+    ]
+    app.worker()
+
+    history = app.history(conversation, "failed")
+    turn, = history["turns"]
+    assert turn["id"] == accepted.json()["id"]
+    assert turn["error_code"] == "tools_returned_when_disabled"
+    assert turn["assistant_message_id"] is None and turn["investigation_id"] is None
+    assert turn["report_id"] is None and "result_type" not in turn
+    assert history["active_investigation"] is None
+    assert [(message["id"], message["role"], message["content"]) for message in history["messages"]] == [
+        (source_id, "user", content),
+    ]
+    assert len(app.calls) == 30 and not app.reply_overflow
+    assert all(call["body"]["max_tokens"] == 128 for call in app.calls)
+    assert app.calls[29]["body"]["tools"] == []
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        wal = conn.execute(
+            "SELECT model_turn,call_id,tool_name,status FROM investigation_tool_calls "
+            "WHERE turn_id=%s ORDER BY model_turn,call_index", (turn["id"],),
+        ).fetchall()
+        model_turn, checkpoint = conn.execute(
+            "SELECT model_turn,turn_checkpoint FROM turns WHERE id=%s", (turn["id"],),
+        ).fetchone()
+    assert wal == [(index, f"read-{index}", "read_context_message", "completed") for index in range(1, 30)]
+    assert model_turn == 30
+    assert [message["tool_call_id"] for message in checkpoint if message["role"] == "tool"] == [
+        f"read-{index}" for index in range(1, 30)
+    ]
+
+
 @pytest.mark.parametrize(("name", "arguments", "failure"), [
     ("read_context_message", {"message_id": "archived-original", "offset": 8}, None),
     ("read_context_message", {"message_id": "archived-original", "offset": -1}, "invalid_context_read_arguments"),
