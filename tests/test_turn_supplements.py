@@ -40,13 +40,15 @@ def _tools(*calls):
 @pytest.mark.parametrize("outcome", [
     "report", "early_answer", "early_question", "cancel_turn", "cancel_investigation", "invalid_response",
     "tools_then_report", "included_before_cancel", "during_batch", "batch_failed", "batch_cancelled",
-    "late_first_supplement", "late_early_answer", "late_early_question", "successive_supplements", "successive_then_unusable",
-    "exit_before_freeze", "exit_after_inclusion",
+    "late_first_supplement", "late_early_answer", "late_early_question", "penultimate_question",
+    "successive_supplements", "successive_then_unusable", "exit_before_freeze", "exit_after_inclusion",
 ])
 def test_running_continuation_settles_supplement_at_the_normal_response_boundary(delivery_db, monkeypatch, outcome):
     origin = "http://testserver"
     secret = "fixture-private-region"
     exit_case = outcome.startswith("exit_")
+    penultimate = outcome == "penultimate_question"
+    final_round = 30  # The specified limit; do not replace the runtime limit in this case.
     thinking = "enabled" if outcome in {"tools_then_report", "included_before_cancel"} else "disabled"
     settings = Settings(
         dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
@@ -102,6 +104,9 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
 
         # Replace only the read-only domain adapter, not Tool Pipeline or Harness.
         monkeypatch.setattr(bootstrap, "read_context_message", read_context_stub)
+    elif penultimate:
+        # Advance the real loop with one small, I/O-free read per round.
+        monkeypatch.setattr(bootstrap, "read_context_message", lambda *_: {"status": "available", "content": "Fixture read"})
 
     supplement = "  补充：22:03 回滚后仍有超时。\nKeep the original line breaks.  "
     report = f"Checkout report: Rollback timing is user-provided; {secret} is unverified."
@@ -120,13 +125,15 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
     async def model_stub(request):
         assert str(request.url) == settings.model_url, "Unexpected outbound request"
         requests.append(json.loads(request.content))
-        if len(requests) == 2:
+        # requests[0] belongs to the setup Turn, so the continuation's
+        # model round equals its index in requests.
+        if len(requests) == (final_round if penultimate else 2):
             first_request.set()
             await return_batch.wait()
-        if len(requests) == 3:
+        if len(requests) == (final_round + 1 if penultimate else 3):
             after_batch.set()
             await return_response.wait()
-        if len(requests) == 4:
+        if not penultimate and len(requests) == 4:
             next_request.set()
             await return_report.wait()
         assert replies, "Unexpected model request"
@@ -223,6 +230,10 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 assert initial["turns"][0]["status"] == "handed_off"
                 assert investigation["status"] == "running"
 
+                if penultimate:
+                    replies.extend(_tools((f"read-{round_number}", "read_context_message", {
+                        "message_id": first.json()["user_message_id"], "offset": 0,
+                    })) for round_number in range(1, final_round - 1))
                 continuation = send("It began after the checkout deployment; read the prior messages.")
                 assert continuation.status_code == 202 and continuation.json()["status"] == "queued", continuation.text
                 turn = continuation.json()
@@ -230,7 +241,12 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 await first_request.wait()
                 before = history()
                 assert before["turns"][-1]["status"] == "running" and before["supplements"] == []
-                assert not any(message.get("content") == supplement for message in requests[1]["messages"])
+                boundary_request = requests[-1]
+                assert not any(message.get("content") == supplement for message in boundary_request["messages"])
+                if penultimate:
+                    assert len(requests) == final_round and not replies
+                    assert boundary_request["tools"]
+                    assert boundary_request["messages"][-1]["tool_call_id"] == f"read-{final_round - 2}"
 
                 if blocked_batch:
                     replies.append(_tools(
@@ -314,23 +330,38 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert len(claimed_jobs) == 2 and failed_job.id == claimed_jobs[-1]
                     return
 
-                if outcome in {"early_answer", "early_question", "late_early_answer", "late_early_question"}:
+                if outcome in {"early_answer", "early_question", "late_early_answer", "late_early_question", "penultimate_question"}:
                     stale = "Stale: this response cannot reflect the newly accepted supplement."
-                    replies.append(_reply(stale) if outcome.endswith("answer") else _tools((
+                    stale_reply = _reply(stale) if outcome.endswith("answer") else _tools((
                         "stale-question", "ask_user", {"question": stale, "missing_information_significance": "Scope"},
-                    )))
+                    ))
+                    if penultimate:
+                        stale_reply["choices"][0]["message"]["content"] = stale
+                    replies.append(stale_reply)
                     (return_response if late_first else return_batch).set()
                     try:
                         await asyncio.wait_for((next_request if late_first else after_batch).wait(), timeout=3)
                     except TimeoutError:
                         pytest.fail(f"No next normal model request: {history()['turns'][-1]}")
-                    wire = requests[-1]
-                    assert wire["tools"] and wire["tools"] == requests[-2]["tools"]
-                    assert wire["messages"] == [*requests[-2]["messages"], {"role": "user", "content": supplement}]
+                    wire, previous = requests[-1], requests[-2]
+                    supplement_message = {"role": "user", "content": supplement}
+                    if penultimate:
+                        assert len(requests) == final_round + 1
+                        assert wire["tools"] == []
+                        assert any(message["role"] == "system"
+                                   and "Write the final investigation report" in message["content"]
+                                   for message in wire["messages"])
+                        assert wire["messages"].count(supplement_message) == 1
+                        assert wire["messages"][-1] == supplement_message
+                        final_prompt = json.dumps(wire["messages"])
+                        assert stale not in final_prompt and "stale-question" not in final_prompt
+                    else:
+                        assert wire["tools"] and wire["tools"] == previous["tools"]
+                        assert wire["messages"] == [*previous["messages"], supplement_message]
                     assert history()["supplements"] == pending["supplements"]
                     assert send("Still only one unresolved supplement").status_code == 409
 
-                    if outcome.endswith("question"):
+                    if outcome.endswith("question") and not penultimate:
                         fresh = "After the rollback, did every checkout region still time out?"
                         arguments = {"question": fresh, "missing_information_significance": "Scope after rollback"}
                         updated = _tools(("fresh-question", "ask_user", arguments))
@@ -351,7 +382,7 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     latest = final["turns"][-1]
                     assert len(final["turns"]) == 2 and latest["id"] == turn["id"]
                     assert latest["status"] == "succeeded" and latest["error_code"] is None
-                    result_type = "handoff" if finish == "tool_calls" else "report" if late_first else None
+                    result_type = "handoff" if finish == "tool_calls" else "report" if late_first or penultimate else None
                     assert latest.get("result_type") == result_type
                     assert final["active_investigation"] == {
                         **investigation, "status": "completed" if result_type == "report" else "running",
@@ -359,7 +390,7 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert final["messages"][-1]["content"] == fresh
                     assert stale not in json.dumps(final)
                     included, = final["supplements"]
-                    included_round = 3 if late_first else 2
+                    included_round = final_round if penultimate else 3 if late_first else 2
                     assert (included["status"], included["inclusion_model_round"], included["status_reason"]) == (
                         "included", included_round, None,
                     )
