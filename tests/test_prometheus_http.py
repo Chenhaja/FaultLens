@@ -1269,20 +1269,32 @@ def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: H
         gate.execute("CREATE TRIGGER pause_report_insert AFTER INSERT ON investigation_reports FOR EACH ROW EXECUTE FUNCTION pause_report_insert()")
         release_model.set()
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            waiting = gate.execute("SELECT count(*) FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE 'INSERT INTO investigation_reports%'").fetchone()[0]
-            if waiting == 1: break
-            time.sleep(0.02)
-        assert waiting == 1
         with ThreadPoolExecutor(max_workers=1) as executor:
-            cancelling = executor.submit(app.client.post, f"/api/investigations/{investigation_id}/cancel")
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                blocked = gate.execute("SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0 AND query LIKE 'SELECT id,status FROM investigations WHERE id=%'").fetchone()[0]
-                if blocked: break
-                time.sleep(0.02)
-            assert blocked == 1 and not cancelling.done()
-            gate.execute("SELECT pg_advisory_unlock(28002)")
+            try:
+                report_writers = []
+                while time.monotonic() < deadline:
+                    report_writers = gate.execute(
+                        "SELECT pid FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid)) "
+                        "AND wait_event='advisory' AND query LIKE 'INSERT INTO investigation_reports%%'",
+                        (gate.info.backend_pid,),
+                    ).fetchall()
+                    if report_writers:
+                        break
+                    time.sleep(0.02)
+                (report_pid,), = report_writers
+                cancelling = executor.submit(app.client.post, f"/api/investigations/{investigation_id}/cancel")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    blocked, = gate.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))",
+                        (report_pid,),
+                    ).fetchone()
+                    if blocked:
+                        break
+                    time.sleep(0.02)
+                assert blocked == 1 and not cancelling.done()
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(28002)")
             response = cancelling.result(timeout=10)
         gate.execute("DROP TRIGGER pause_report_insert ON investigation_reports")
         gate.execute("DROP FUNCTION pause_report_insert()")
