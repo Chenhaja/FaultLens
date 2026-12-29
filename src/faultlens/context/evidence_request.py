@@ -1,16 +1,72 @@
-"""Request-only projection of availability for canonical evidence references."""
+"""Model-request projection of retained references and live-only observations."""
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 import json
 from typing import Any
 from uuid import UUID
 
+from faultlens.config import Settings
+from faultlens.context.report_request import project_no_tool_request
+from faultlens.context.request import fit_optional_service_mappings, fits_request
 from faultlens.prompt import REQUEST_CONTEXT_TYPE, request_context_message
-from faultlens.tool_pipeline import encode_tool_result
+from faultlens.tool_pipeline import TemporaryToolResult, encode_tool_result
 
 
 EvidenceRef = tuple[UUID, str]
+_TEMPORARY_GUIDANCE = {
+    "role": "system",
+    "content": "Use temporary observations only as non-retrievable clues for this Turn. Do not quote their "
+               "payload, cite them as retained evidence, or claim they can be reloaded. State that limitation "
+               "if a conclusion relies on them.",
+}
+
+
+@dataclass(slots=True)
+class TemporaryEvidence:
+    """One request overlay for a live Turn; only metadata is in the transcript."""
+
+    # Key by exact message identity, not by provider IDs that may repeat across
+    # model rounds or older checkpoint history. Keep references until projected.
+    _pending: dict[int, tuple[dict[str, Any], TemporaryToolResult]] = field(default_factory=dict, repr=False)
+
+    def stage(self, message: dict[str, Any], result: TemporaryToolResult) -> None:
+        self._pending[id(message)] = (message, result)
+
+    def take(self, admit: Callable[[], None]) -> dict[int, tuple[dict[str, Any], TemporaryToolResult]]:
+        """Consume the batch at admission; denied material is never projected."""
+        pending, self._pending = self._pending, {}
+        if pending:
+            admit()
+        return pending
+
+
+def project_temporary_evidence(
+    settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+    pending: Mapping[int, tuple[dict[str, Any], TemporaryToolResult]],
+) -> list[dict[str, Any]]:
+    def render(view: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if tools == []:
+            view = project_no_tool_request(view)
+        return fit_optional_service_mappings(settings, view, tools)
+
+    request = render(messages)
+    if not pending:
+        return request
+    index = next((i for i, message in enumerate(messages) if message["role"] != "system"), len(messages))
+    projected = [*messages[:index], _TEMPORARY_GUIDANCE, *messages[index:]]
+    for i, message in enumerate(projected):
+        if (entry := pending.get(id(message))) is None:
+            continue
+        _, result = entry
+        projected[i] = {**message, "content": encode_tool_result({**result.metadata, "data": result.data})}
+        candidate = render(projected)
+        if fits_request(settings, candidate, tools or []):
+            request = candidate
+        else:
+            projected[i] = message
+    return request
 
 
 def evidence_id(value: Any) -> UUID | None:

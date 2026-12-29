@@ -154,11 +154,6 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
         "completeness": "partial" if warnings else "empty" if empty else "complete",
         "requeried": True,
     }
-    try:
-        observation.save(identity, ObservationSnapshot(
-            evidence_id, "loki", target, connection_id, query, start, end, result, safe.redaction_count > 0,
-        ))
-    except ObservationDenied:
-        return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",
-                                     "evidence_ids": [], "requeried": True}, safe.redaction_count)
-    return NormalizedToolResult(result, safe.redaction_count)
+    return observation.finish(identity, ObservationSnapshot(
+        evidence_id, "loki", target, connection_id, query, start, end, result, safe.redaction_count > 0,
+    ), safe.redaction_count)

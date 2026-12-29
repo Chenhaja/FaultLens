@@ -17,7 +17,9 @@ from faultlens.recovery import (
 )
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.safety import SensitiveFailure
-from faultlens.tool_pipeline import AfterBatch, ToolCall, ToolContextFactory, ToolWalIdentity, ToolWalRecorder
+from faultlens.tool_pipeline import (
+    AfterBatch, TemporaryToolResult, ToolCall, ToolContextFactory, ToolWalIdentity, ToolWalRecorder,
+)
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
@@ -74,6 +76,7 @@ class ClaimedTurnInput:
     check_recovered_material: Callable[[RecoverySnapshot], bool] | None = None
     check_recovery_model_admission: Callable[[RecoverySnapshot], None] | None = None
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
+    stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
@@ -198,6 +201,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             before_tool_batch=record_frontier if frontier is not None else None,
             non_investigative_tools=turn.non_investigative_tools,
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
+            stage_temporary_result=turn.stage_temporary_result,
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id, recovery_count=turn.recovery_count,
         selected_investigation_id=selected_investigation_id,
@@ -335,6 +339,10 @@ async def recover_turn(
             if decision is RecoveryDecision.REREAD:
                 try:
                     saved = await admit(lambda: replay[call.tool_name](call))
+                    # Recovery consumes only the metadata if a permitted reread
+                    # cannot be saved; never put its payload in a reconstructed transcript.
+                    if isinstance(saved, TemporaryToolResult):
+                        saved = saved.metadata
                     # Do not let a reread masquerade as the original observation.
                     saved = {**saved, "recovery_observation": "new"} if isinstance(saved, dict) else {
                         "recovery_observation": "new", "result": saved,

@@ -87,11 +87,6 @@ def _discover(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norm
         "warnings": warnings, "query_duration_ms": safe.value["duration_ms"],
         "completeness": "partial" if warnings else "complete" if data else "empty", "requeried": True,
     }
-    try:
-        observation.save(identity, ObservationSnapshot(
-            evidence_id, "prometheus", target, connection_id, None, start, end, result, safe.redaction_count > 0,
-        ))
-    except ObservationDenied:
-        return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",
-                                     "evidence_ids": [], "requeried": True}, safe.redaction_count)
-    return NormalizedToolResult(result, safe.redaction_count)
+    return observation.finish(identity, ObservationSnapshot(
+        evidence_id, "prometheus", target, connection_id, None, start, end, result, safe.redaction_count > 0,
+    ), safe.redaction_count)

@@ -118,13 +118,13 @@ class ConversationContextPreparerAdapter:
             enriched = [
                 *view[:index], _MAPPING_GUIDANCE, request_context_message([*envelope["items"], item]), *view[index + 1:],
             ]
-            if _fits_request(self.settings, enriched, tools):
+            if fits_request(self.settings, enriched, tools):
                 return enriched
             size //= 2
         return view
 
 
-def _fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
+def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
     payload = build_request_payload(settings, messages, tools)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return (len(encoded) <= settings.max_context
@@ -149,7 +149,7 @@ def _project_historical_topology(
         item = runtime_item("historical_topology", "derived_turn_topology", rows[:size])
         view = [*messages[:index], _TOPOLOGY_GUIDANCE, request_context_message([*envelope["items"], item]),
                 *messages[index + 1:]]
-        if _fits_request(settings, view, tools or []):
+        if fits_request(settings, view, tools or []):
             return view
     return messages
 
@@ -175,7 +175,7 @@ def fit_optional_service_mappings(
     if not isinstance(items, list):
         return messages
     retained = [item for item in items if not isinstance(item, dict) or item.get("kind") != "verified_service_mappings"]
-    if len(retained) == len(items) or _fits_request(settings, messages, tools or []):
+    if len(retained) == len(items) or fits_request(settings, messages, tools or []):
         return messages
     return [
         *(message for message in messages[:index] if message != _MAPPING_GUIDANCE),

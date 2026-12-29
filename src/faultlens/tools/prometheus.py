@@ -90,15 +90,10 @@ def _query(
         "warnings": warnings, "query_duration_ms": safe.value.get("duration_ms"),
         "completeness": "partial" if warnings else "empty" if empty else "complete", "requeried": True,
     }
-    try:
-        observation.save(identity, ObservationSnapshot(
-            evidence_id, "prometheus", "query", connection_id, request.query, request.start, request.end,
-            result, safe.redaction_count > 0,
-            observed_at=request.start if request.mode == "instant" else None,
-            step_seconds=request.step.total_seconds() if request.step is not None else None,
-            recovery_arguments=arguments,
-        ))
-    except ObservationDenied:
-        return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",
-                                     "evidence_ids": [], "requeried": True}, safe.redaction_count)
-    return NormalizedToolResult(result, safe.redaction_count)
+    return observation.finish(identity, ObservationSnapshot(
+        evidence_id, "prometheus", "query", connection_id, request.query, request.start, request.end,
+        result, safe.redaction_count > 0,
+        observed_at=request.start if request.mode == "instant" else None,
+        step_seconds=request.step.total_seconds() if request.step is not None else None,
+        recovery_arguments=arguments,
+    ), safe.redaction_count)

@@ -362,6 +362,14 @@ class BoundToolPipeline:
 
 
 @dataclass(frozen=True, slots=True)
+class TemporaryToolResult:
+    """Request-only tool data kept separate from its JSON-safe lifecycle result."""
+
+    metadata: dict[str, Any]
+    data: Any = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class NormalizedToolResult:
     value: Any
     redaction_count: int

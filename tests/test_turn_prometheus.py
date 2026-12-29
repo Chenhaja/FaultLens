@@ -6,24 +6,31 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+from threading import local
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 
+from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn
-from faultlens.conversations import history
+from faultlens.config import Settings
+from faultlens.conversations import cancel_turn, history
 from faultlens.harness import run_turn
 from faultlens.investigation_view import canonical_investigation_detail
+from faultlens.model import ModelFailure
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
+from faultlens.tool_pipeline import ToolWalEventKind
 from faultlens.tool_registry import build_default_registry
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
-from test_conversation_http import Harness, app
+from test_conversation_http import Harness, app, runtime_items
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_prometheus_http import PrometheusFixture, configure_conversation_metric
+from test_turn_recovery import _Interrupted, _assembled, _claimed_turn, _replace_owner
 
 
 REPORT = {"choices": [{"finish_reason": "stop", "message": {
@@ -156,6 +163,228 @@ def _wait_for_topology(dispatcher):
     # Background refresh has no production drain; synchronize on its in-process slot.
     assert dispatcher._slot.acquire(timeout=5)
     dispatcher._slot.release()
+
+
+def _reject_evidence_insert(pool):
+    with pool.connection() as conn:
+        conn.execute("""
+            CREATE FUNCTION fixture_reject_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'fixture snapshot storage failed'; END $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER fixture_reject_snapshot BEFORE INSERT ON turn_evidence
+            FOR EACH ROW WHEN (NEW.call_id = 'transient') EXECUTE FUNCTION fixture_reject_snapshot()
+        """)
+
+
+def test_claimed_snapshot_write_failure_is_live_only_and_preserves_sibling_report(
+    delivery_db, prometheus, evidence_tokenizer, monkeypatch,
+):
+    marker = "not-retained-fixture-series"
+    payloads = {
+        "/api/v1/series": [{"service_name": marker, "private_field": "fixture redaction input"}],
+        "/api/v1/labels": ["job"],
+    }
+    current = local()
+    prometheus.on_request = lambda path: setattr(current, "path", path.partition("?")[0])
+    prometheus.reply = lambda: (200, {"status": "success", "data": payloads[current.path]})
+    _reject_evidence_insert(delivery_db)
+    requests = []
+    report = "Reviewed a retained label list and a non-retrievable observation; attribution remains uncertain."
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(messages)
+        if len(requests) == 1:
+            return _batch(("transient", "prometheus_discover", {**SERIES, **WINDOW}),
+                          ("retained", "prometheus_discover", LABELS))
+        results = dict(_tool_results(messages))
+        if len(requests) == 2:
+            assert list(results) == ["transient", "retained"]
+            transient = results["transient"]
+            assert transient["status"] == "temporary" and transient["persistence"] == "not_persisted"
+            assert transient["reloadable"] is False and transient["evidence_ids"] == []
+            assert transient["data"]["data"] == [{"service_name": marker, "private_field": "[REDACTED]"}]
+            assert any(message["role"] == "system" and "Do not quote" in message["content"] for message in messages)
+            assert results["retained"]["status"] == "success" and results["retained"]["data"]["data"] == ["job"]
+            assert len(results["retained"]["evidence_ids"]) == 1
+            return _batch(("verify", "submit_service_mapping", {
+                "service": "fixture-service", "source": "prometheus", "query_identifier": "series",
+                "status": "verified", "uncertainty": "No retained reference.",
+            }))
+        assert len(requests) == 3 and results["verify"]["status"] == "rejected"
+        assert marker not in json.dumps(messages)
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]}
+
+    dispatcher = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+    turn = _claimed(delivery_db, complete, prometheus_url=prometheus.url, topology_refresh=dispatcher,
+                    model_name="deepseek-flash", token_counter=evidence_tokenizer, max_context=32768)
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.REPORT, result.error_code
+    assert len(requests) == 3
+    assert sorted(path.partition("?")[0] for path in prometheus.calls) == ["/api/v1/labels", "/api/v1/series"]
+    _wait_for_topology(dispatcher)
+
+    retained_id, = dict(_tool_results(requests[1]))["retained"]["evidence_ids"]
+    with delivery_db.connection() as conn:
+        assert conn.execute("SELECT id::text,call_id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)).fetchall() == [
+            {"id": retained_id, "call_id": "retained"},
+        ]
+        wal = conn.execute("SELECT call_id,result FROM investigation_tool_calls WHERE turn_id=%s ORDER BY model_turn,call_index",
+                           (turn.turn_id,)).fetchall()
+        checkpoint = conn.execute("SELECT turn_checkpoint,recovery_frontier FROM turns WHERE id=%s", (turn.turn_id,)).fetchone()
+        assert conn.execute("SELECT id FROM service_mapping_versions").fetchone() is None
+    durable = wal[0]["result"]
+    assert wal[0]["call_id"] == "transient" and durable["persistence"] == "not_persisted"
+    assert durable["evidence_ids"] == [] and durable["reloadable"] is False and not durable.get("data")
+    assert dict(_tool_results(checkpoint["turn_checkpoint"]))["transient"] == durable
+    api_settings = SimpleNamespace(
+        dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture", origins=("http://testserver",),
+        model_key="", sensitive_secrets=(), sensitive_fields=(), sensitive_patterns=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
+    )
+    monkeypatch.setattr(Settings, "load", lambda: api_settings)
+    with TestClient(create_app()) as client:
+        client.auth = (api_settings.auth_user, api_settings.auth_password)
+        response = client.get(f"/api/conversations/{turn.conversation_id}")
+        assert response.status_code == 200
+        past = response.json()
+        delivered, = past["turns"]
+        response = client.get(f"/api/investigations/{delivered['investigation_id']}")
+        assert response.status_code == 200
+        investigation = response.json()
+    assert investigation["report"] == past["messages"][-1]["content"] == report
+    assert investigation["evidence"] == [] and checkpoint["recovery_frontier"] is None
+    assert marker not in json.dumps([wal, checkpoint, past, investigation], default=str)
+
+
+@pytest.mark.parametrize("loss", ["selection", "claim", "cancellation"])
+def test_claimed_transient_snapshot_cannot_cross_lost_admission(delivery_db, prometheus, loss):
+    marker = "transient-not-admitted"
+    prometheus.payload = {"status": "success", "data": [marker]}
+    _reject_evidence_insert(delivery_db)
+    requests = []
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(messages)
+        assert len(requests) == 1, "lost admission must not start a second model request"
+        return _batch(("transient", "prometheus_discover", LABELS))
+
+    turn = _claimed(delivery_db, complete, prometheus_url=prometheus.url)
+    recorder = turn.tool_wal
+
+    async def lose_admission_after_tool_end(event):
+        await recorder(event)
+        if event.kind is not ToolWalEventKind.END:
+            return
+        if loss == "cancellation":
+            assert cancel_turn(delivery_db, UUID(turn.conversation_id), UUID(turn.turn_id))["status"] == "cancelling"
+        else:
+            with delivery_db.connection() as conn:
+                if loss == "claim":
+                    conn.execute("UPDATE turns SET attempt_id=%s WHERE id=%s", (uuid4(), turn.turn_id))
+                else:
+                    investigation_id = uuid4()
+                    conn.execute(
+                        "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,"
+                        "request_id,job_id,status,model_context) SELECT %s,conversation_id,user_message_id,id,id,"
+                        "%s,job_id,'queued','[]'::jsonb FROM turns WHERE id=%s",
+                        (investigation_id, uuid4(), turn.turn_id),
+                    )
+                    conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s",
+                                 (investigation_id, turn.conversation_id))
+
+    turn.tool_wal = lose_admission_after_tool_end
+    if loss == "cancellation":
+        with pytest.raises(ModelFailure, match="context_cancelled"):
+            asyncio.run(run_turn(turn))
+    elif loss == "claim":
+        with pytest.raises(RuntimeError):
+            asyncio.run(run_turn(turn))
+    else:
+        assert asyncio.run(run_turn(turn)).error_code == "observation_not_allowed"
+    wal = _row(delivery_db, "SELECT result FROM investigation_tool_calls WHERE turn_id=%s", (turn.turn_id,))
+    assert wal["result"]["persistence"] == "not_persisted" and marker not in json.dumps(wal)
+    assert len(requests) == 1 and prometheus.calls == [LABELS_PATH]
+
+
+def test_claimed_snapshot_failure_drops_payload_that_exceeds_model_token_budget(delivery_db, prometheus, evidence_tokenizer):
+    marker = "bounded-temporary-marker"
+    prometheus.payload = {"status": "success", "data": [f"{marker}-{index}" for index in range(450)]}
+    _reject_evidence_insert(delivery_db)
+    turn, result, requests = _run_batch(
+        delivery_db, _batch(("transient", "prometheus_discover", LABELS)), prometheus_url=prometheus.url,
+        model_name="deepseek-flash", token_counter=evidence_tokenizer, max_context=65536,
+        prometheus_max_response=32768, max_input_tokens=3200,
+    )
+    assert result.status is AgentRunStatus.REPORT, result.error_code
+    assert len(requests) == 2 and prometheus.calls == [LABELS_PATH]
+    observed = dict(_tool_results(requests[1][0]))["transient"]
+    assert observed["persistence"] == "not_persisted" and not observed.get("data")
+    assert marker not in json.dumps(requests[1][0])
+    assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
+
+
+def test_claimed_temporary_snapshot_can_reach_the_final_no_tools_request(delivery_db, prometheus, evidence_tokenizer):
+    _reject_evidence_insert(delivery_db)
+    marker = "terminal-fixture-observation"
+    prometheus.payload = {"status": "success", "data": [marker]}
+    requests = []
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(messages)
+        if len(requests) < 29:
+            return _batch((f"invalid-{len(requests)}", "prometheus_discover", {"operation": "invalid"}))
+        if len(requests) == 29:
+            return _batch(("transient", "prometheus_discover", LABELS))
+        assert len(requests) == 30 and tools == []
+        return REPORT
+
+    turn = _claimed(delivery_db, complete, prometheus_url=prometheus.url, model_name="deepseek-flash",
+                    token_counter=evidence_tokenizer, max_context=32768)
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    final_history, = runtime_items({"messages": requests[-1]}, "turn_tool_history")
+    observed = dict(_tool_results(final_history["data"]))["transient"]
+    assert observed["data"]["data"] == [marker] and observed["evidence_ids"] == []
+    assert prometheus.calls == [LABELS_PATH]
+
+
+def test_claimed_recovery_reuses_only_snapshot_failure_metadata_without_reread(delivery_db, prometheus, evidence_tokenizer):
+    marker = "not-reloadable-fixture-metric"
+    prometheus.payload = {"status": "success", "data": {"resultType": "vector", "result": [
+        {"metric": {"job": marker}, "value": [1700000000, "1"]},
+    ]}}
+    _reject_evidence_insert(delivery_db)
+    claim = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _batch(("transient", "prometheus_query", {"mode": "instant", "query": "up"}))
+
+    original = _assembled(delivery_db, claim, evidence_tokenizer, initial,
+                          prometheus_url=prometheus.url, prometheus_bearer_token=None)
+    recorder = original.tool_wal
+
+    async def stop_after_durable_tool_end(event):
+        await recorder(event)
+        if event.kind is ToolWalEventKind.END:
+            raise _Interrupted
+
+    original.tool_wal = stop_after_durable_tool_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(original))
+    frontier = _row(delivery_db, "SELECT recovery_frontier FROM turns WHERE id=%s", (original.turn_id,))["recovery_frontier"]
+    assert frontier["committed_evidence_ids"] == [] and marker not in json.dumps(frontier)
+
+    async def complete(_settings, messages, *, tools):
+        (call_id, observed), = _tool_results(messages)
+        assert call_id == "transient" and observed["persistence"] == "not_persisted"
+        assert observed["evidence_ids"] == [] and not observed.get("data") and marker not in json.dumps(messages)
+        return REPORT
+
+    replacement = _assembled(delivery_db, _replace_owner(delivery_db, claim), evidence_tokenizer, complete,
+                             recovering=True, prometheus_url=prometheus.url, prometheus_bearer_token=None)
+    assert asyncio.run(run_turn(replacement)).status is AgentRunStatus.REPORT
+    assert prometheus.calls == ["/api/v1/query?query=up"]
 
 
 def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(delivery_db, prometheus):

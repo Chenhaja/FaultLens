@@ -12,9 +12,10 @@ from psycopg import Error as PostgresError
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
-from faultlens.context.evidence_request import EvidenceRef, project_available_evidence
-from faultlens.context.report_request import project_no_tool_request
-from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
+from faultlens.context.evidence_request import (
+    EvidenceRef, TemporaryEvidence, project_available_evidence, project_temporary_evidence,
+)
+from faultlens.context.request import ConversationContextPreparerAdapter
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
@@ -35,7 +36,7 @@ from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, Tool
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
-from faultlens.tools.observation import ObservationAccess
+from faultlens.tools.observation import ObservationAccess, ObservationDenied
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
@@ -72,6 +73,8 @@ def assemble_claimed_turn(
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
     gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
     selected: UUID | None = None
+    observation: PostgresTurnObservation | None = None
+    temporary = TemporaryEvidence()
     prometheus = PrometheusToolConfig.configured(settings)
     tempo = TempoToolConfig.configured(settings)
     loki = LokiToolConfig.configured(settings)
@@ -97,7 +100,7 @@ def assemble_claimed_turn(
     )
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
-        nonlocal selected
+        nonlocal selected, observation
         selected = selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
@@ -163,14 +166,29 @@ def assemble_claimed_turn(
         return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
                                   selected_investigation_id=selected, retention_seconds=retention_seconds)
 
+    def admit_temporary_evidence() -> None:
+        # Recheck even when no retained evidence IDs caused a lookup. Share
+        # model admission's transaction; never hold its fences during I/O.
+        conn = gate.admission_connection
+        if conn is None or observation is None:
+            raise ModelFailure("observation_not_allowed")
+        try:
+            observation.check_admission(conn)
+        except ObservationDenied:
+            raise ModelFailure("observation_not_allowed") from None
+
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
+        pending = temporary.take(admit_temporary_evidence)
         rendered = any(message["role"] == "system" for message in messages)
         request = project_available_evidence(messages, observation_sources, live_evidence, rendered=rendered)
-        if tools == []:
-            request = project_no_tool_request(request)
-        if connections:
-            request = fit_optional_service_mappings(settings, request, tools)
-        return complete(settings, preparer.project_historical_topology(request, tools), tools=tools)
+
+        async def send() -> dict[str, Any]:
+            # Fit optional redacted data after leaving SQL admission, just like
+            # transport. Only the local claim/availability check fences task creation.
+            view = project_temporary_evidence(settings, request, tools, pending)
+            return await complete(settings, preparer.project_historical_topology(view, tools), tools=tools)
+
+        return send()
 
     if topology_refresh is not None and connections and settings.allow_egress and after_batch is None:
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
@@ -234,4 +252,5 @@ def assemble_claimed_turn(
         check_recovered_material=check_recovered_material if recovering else None,
         check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
+        stage_temporary_result=temporary.stage,
     )

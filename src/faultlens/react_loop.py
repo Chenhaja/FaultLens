@@ -11,6 +11,7 @@ from faultlens.model import ModelFailure
 from faultlens.tool_pipeline import (
     AfterBatch,
     CallState,
+    TemporaryToolResult,
     ToolBatchIdentity,
     ToolCall,
     ToolContextFactory,
@@ -106,6 +107,7 @@ class AgentRunInput:
     before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
     non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
+    stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -177,6 +179,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     mode = runtime.execution_mode(name) if runtime.execution_mode is not None else ExecutionMode.SERIAL
                     parsed_calls.append(ToolCall(call_id, name, arguments, mode=mode))
 
+                temporary: dict[str, TemporaryToolResult] = {}
+
                 async def run_tool(call: ToolCall) -> ToolCall:
                     spec: dict[str, Any] = {"id": call.call_id, "name": call.name, "arguments": call.arguments}
                     if call.context is not None:
@@ -189,6 +193,11 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
                         return call
+                    if isinstance(result, TemporaryToolResult):
+                        # Only metadata flows through Tool Pipeline hooks and WAL.
+                        if runtime.stage_temporary_result is not None:
+                            temporary[call.call_id] = result
+                        result = result.metadata
                     call.result = result
                     call.state = CallState.COMPLETED
                     return call
@@ -210,10 +219,11 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 )
                 if any(call.state is CallState.FAILED for call in batch.calls):
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
-                runtime.messages.extend(
-                    {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
-                    for call in batch.calls
-                )
+                for call in batch.calls:
+                    tool_message = {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
+                    if runtime.stage_temporary_result is not None and (pending := temporary.pop(call.call_id, None)) is not None:
+                        runtime.stage_temporary_result(tool_message, pending)
+                    runtime.messages.append(tool_message)
                 handoff = None
                 for call in batch.calls:
                     if call.name == "ask_user":
