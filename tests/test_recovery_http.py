@@ -363,33 +363,45 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         release_second.set()
 
 
-@pytest.mark.parametrize("invalid_sibling", [False, True], ids=["valid-batch", "invalid-sibling"])
-def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(app: Harness, invalid_sibling: bool) -> None:
-    """Crash after a committed observation but before WAL End, then use the real replacement path."""
+@pytest.mark.parametrize(("before_start", "invalid_sibling"), [
+    pytest.param(False, False, id="valid-batch"),
+    pytest.param(False, True, id="invalid-sibling"),
+    pytest.param(True, False, id="before-wal-start"),
+])
+def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
+    app: Harness, before_start: bool, invalid_sibling: bool,
+) -> None:
+    """Resume the original batch with no WAL Start or a committed observation but no WAL End."""
     from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
 
     upstream = PrometheusFixture()
     try:
         configure_conversation_metric(app, upstream)
-        first = conversation_metric_reply(query="up", call_id="saved")
+        first = conversation_metric_reply(query="process_start_time_seconds", call_id="refresh")
         calls = first["choices"][0]["message"]["tool_calls"]
+        if not before_start:
+            calls[:0] = conversation_metric_reply(query="up", call_id="saved")["choices"][0]["message"]["tool_calls"]
         if invalid_sibling:
             rejected = conversation_metric_reply(query="never-send", call_id="rejected")["choices"][0]["message"]["tool_calls"][0]
             rejected["function"]["arguments"] = json.dumps({"query": "never-send", "mode": "instant", "unexpected": True})
-            calls.append(rejected)
-        for query, identifier in (("process_start_time_seconds", "refresh"), ("scrape_duration_seconds", "unknown")):
-            calls.extend(conversation_metric_reply(query=query, call_id=identifier)["choices"][0]["message"]["tool_calls"])
+            calls.insert(1, rejected)
+        calls.extend(conversation_metric_reply(query="scrape_duration_seconds", call_id="unknown")["choices"][0]["message"]["tool_calls"])
         report = "已续接原轮次的指标观察。"
         app.replies = [first, {"choices": [{"finish_reason": "stop", "message": {
             "role": "assistant", "content": report,
         }}]}]
         app.start()
         conversation = app.create()
-        response = app.send(conversation, "请读取 Prometheus 指标")
-        assert response.status_code == 202
-        accepted = response.json()
-        crash = '''
-import os
+        question = "请读取 Prometheus 指标"
+        response = app.send(conversation, question)
+        assert response.status_code == 202, response.text
+        turn_id = response.json()["id"]
+        job, = queue_jobs(app)
+        assert job["status"] == "todo"
+        ready, release = app.tmp / "before-wal-start", app.tmp / "release-wal-start"
+        crash = f'''
+import os, time
+from pathlib import Path
 from faultlens import bootstrap, worker
 from faultlens.tool_pipeline import ToolWalEventKind
 from faultlens.tool_registry import ExecutionMode
@@ -404,55 +416,99 @@ def assemble_original(**kwargs):
 worker.assemble_claimed_turn = assemble_original
 
 original = bootstrap.record_tool_wal
-def crash_before_end(pool, event, *, attempt_id):
+def crash_at_wal(pool, event, *, attempt_id):
+    if {before_start!r} and event.kind is ToolWalEventKind.START:
+        # The live child has reached the real Start writer after the frontier
+        # commit. Let the test inspect its state before the supervisor runs.
+        Path({str(ready)!r}).touch()
+        deadline = time.monotonic() + 20
+        while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os._exit(74 if Path({str(release)!r}).exists() else 77)
     if event.kind is ToolWalEventKind.END and event.identity.call_id == "saved":
         os._exit(74)
     return original(pool, event, attempt_id=attempt_id)
-bootstrap.record_tool_wal = crash_before_end
+bootstrap.record_tool_wal = crash_at_wal
 worker.main()
 '''
-        assert supervised(app, crash).wait(timeout=25) == 74, app.log_text()
+        process = supervised(app, crash)
+        if before_start:
+            try:
+                wait_marker(ready)
+                assert process.poll() is None
+                assert queue_jobs(app) == [{**job, "status": "doing"}]
+                assert len(app.calls) == 1 and not upstream.calls
+                with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                    frontier, = conn.execute(
+                        "SELECT recovery_frontier FROM turns WHERE id=%s AND job_id=%s AND status='running'",
+                        (turn_id, job["id"]),
+                    ).fetchone()
+                    assert frontier["model_turn"] == 1 and frontier["committed_evidence_ids"] == []
+                    assert frontier["messages"][-1]["tool_calls"] == calls
+                    assert conn.execute(
+                        "SELECT 1 FROM investigation_tool_calls WHERE turn_id=%s", (turn_id,),
+                    ).fetchone() is None
+                    assert conn.execute("SELECT 1 FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchone() is None
+            finally:
+                release.touch()
+        assert process.wait(timeout=25) == 74, app.log_text()
         queued = app.history(conversation)
-        assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(accepted["id"], "queued")]
+        assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(turn_id, "queued")]
         assert len(queued["messages"]) == len(app.calls) == 1
-        assert upstream.calls == ["/api/v1/query?query=up"]
-        job, = queue_jobs(app)
-        assert job["status"] == "todo"
+        original_requests = [] if before_start else ["/api/v1/query?query=up"]
+        assert upstream.calls == original_requests
+        assert queue_jobs(app) == [job]
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-            persisted = conn.execute(
-                "SELECT e.id::text,w.status FROM turn_evidence e JOIN investigation_tool_calls w "
-                "USING (conversation_id,turn_id,model_turn,call_id) WHERE e.turn_id=%s", (accepted["id"],),
+            dead, = conn.execute(
+                "SELECT id FROM worker_runs WHERE child_started AND exit_code=74 "
+                "AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL",
             ).fetchone()
-            assert persisted is not None and persisted[1] == "running"
-            saved_id = persisted[0]
-            dead, = conn.execute("SELECT id FROM worker_runs WHERE exited_at IS NOT NULL AND reconciled_at IS NOT NULL").fetchall()
+            if not before_start:
+                saved_id, status = conn.execute(
+                    "SELECT e.id::text,w.status FROM turn_evidence e JOIN investigation_tool_calls w "
+                    "USING (conversation_id,turn_id,model_turn,call_id) WHERE e.turn_id=%s", (turn_id,),
+                ).fetchone()
+                assert status == "running"
         replacement = supervised(app, ONCE + "\nworker.main()\n")
         assert replacement.wait(timeout=25) == 0, app.log_text()
         delivered = app.history(conversation, "handed_off")
         turn, = delivered["turns"]
-        assert turn["id"] == accepted["id"] and turn["result_type"] == "report"
-        assert [message["content"] for message in delivered["messages"]] == ["请读取 Prometheus 指标", report]
+        assert (turn["id"], turn["result_type"]) == (turn_id, "report")
+        assert [(message["role"], message["content"]) for message in delivered["messages"]] == [
+            ("user", question), ("assistant", report),
+        ]
         assert queue_jobs(app) == [{**job, "status": "succeeded"}]
         assert len(app.calls) == 2 and not app.reply_overflow
-        assert upstream.calls == ["/api/v1/query?query=up", "/api/v1/query?query=process_start_time_seconds"]
+        assert upstream.calls == [*original_requests, "/api/v1/query?query=process_start_time_seconds"]
+        resumed = app.calls[1]["body"]["messages"]
+        assert [message["tool_calls"] for message in resumed if message.get("tool_calls")] == [calls]
         results = [(message["tool_call_id"], json.loads(message["content"]))
-                   for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
+                   for message in resumed if message["role"] == "tool"]
         assert [identifier for identifier, _ in results] == [call["id"] for call in calls]
+        by_id = dict(results)
         if invalid_sibling:
-            assert results[1][1] == {"status": "failed", "error_code": "invalid_observation_arguments",
-                                     "evidence_ids": [], "requeried": False}
-        saved, refreshed, unknown = [result for identifier, result in results if identifier != "rejected"]
-        assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
+            assert by_id["rejected"] == {"status": "failed", "error_code": "invalid_observation_arguments",
+                                         "evidence_ids": [], "requeried": False}
+        refreshed = by_id["refresh"]
         assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
-        assert len(refreshed["evidence_ids"]) == 1 and refreshed["evidence_ids"] != [saved_id]
-        assert unknown == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        fresh_id, = refreshed["evidence_ids"]
+        if not before_start:
+            saved = by_id["saved"]
+            assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
+            assert fresh_id != saved_id
+        assert by_id["unknown"] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            if before_start:
+                assert conn.execute(
+                    "SELECT id::text,call_id,model_turn,source,target,query,connection_id FROM turn_evidence "
+                    "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn_id),
+                ).fetchall() == [(fresh_id, "refresh", 1, "prometheus", "query", "process_start_time_seconds", upstream.url)]
             owner = conn.execute(
                 "SELECT worker_run_id,recovered_run_id,recovery_count,model_turn,recovery_frontier,job_id FROM turns WHERE id=%s",
-                (accepted["id"],),
+                (turn_id,),
             ).fetchone()
-        assert owner is not None and owner[0] != dead[0]
-        assert owner[1:] == (dead[0], 1, 2, None, job["id"])
+        assert owner is not None and owner[0] != dead
+        assert owner[1:] == (dead, 1, 2, None, job["id"])
     finally:
         upstream.close()
 
