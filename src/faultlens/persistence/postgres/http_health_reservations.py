@@ -108,9 +108,13 @@ class PostgresHttpHealthReservations:
 
     @contextmanager
     def _transaction(
-        self, *, allow_cancelling: bool = False,
+        self, *, allow_cancelling: bool = False, final_admission: bool = False,
     ) -> Iterator[tuple[Connection[dict[str, Any]], str]]:
         with self.pool.connection() as conn, conn.transaction():
+            if final_admission:
+                # Bound lock and statement waits while holding the Turn fence.
+                conn.execute("SET LOCAL lock_timeout='1s'")
+                conn.execute("SET LOCAL statement_timeout='2s'")
             # Same ordering as Turn cancellation/delivery; also serializes
             # the ledger across grants, Turns and worker runs.
             if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE",
@@ -125,8 +129,8 @@ class PostgresHttpHealthReservations:
 
     def _existing(self, conn: Connection[dict[str, Any]], call: HttpHealthCall) -> dict[str, Any] | None:
         rows = conn.execute(
-            "SELECT id,call_id,call_index,authorization_id,fingerprint,attempt_id,worker_run_id,state,result "
-            "FROM conversation_http_health_reservations WHERE conversation_id=%s AND turn_id=%s "
+            "SELECT id,call_id,call_index,authorization_id,fingerprint,attempt_id,worker_run_id,state,result,"
+            "dispatch_state FROM conversation_http_health_reservations WHERE conversation_id=%s AND turn_id=%s "
             "AND model_turn=%s AND (call_id=%s OR call_index=%s)",
             (self.conversation_id, self.turn_id, call.model_turn, call.call_id, call.call_index),
         ).fetchall()
@@ -140,7 +144,7 @@ class PostgresHttpHealthReservations:
         return row
 
     def _check_grant(self, conn: Connection[dict[str, Any]], call: HttpHealthCall) -> None:
-        # Serialize revocation with reservation and begin, without reading
+        # Serialize revocation with ledger admission, without reading
         # the HTTP spec or looking up any deployment credentials.
         grant = conn.execute(
             "SELECT revoked_at FROM conversation_http_health_authorizations "
@@ -213,8 +217,8 @@ class PostgresHttpHealthReservations:
             conn.execute(
                 "INSERT INTO conversation_http_health_reservations "
                 "(id,conversation_id,turn_id,attempt_id,worker_run_id,model_turn,call_id,call_index,authorization_id,"
-                "fingerprint,reserved_at,expires_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::timestamptz+make_interval(secs=>%s))",
+                "fingerprint,reserved_at,expires_at,dispatch_state) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::timestamptz+make_interval(secs=>%s),'eligible')",
                 (receipt, self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id,
                  call.model_turn, call.call_id, call.call_index, call.authorization_id, call.fingerprint,
                  now, now, _RESERVATION_TTL_SECONDS),
@@ -238,13 +242,39 @@ class PostgresHttpHealthReservations:
                 raise HttpHealthReservationDenied("reservation_not_usable")
             self._check_grant(conn, call)
             if conn.execute(
-                "UPDATE conversation_http_health_reservations SET state='started',started_at=clock_timestamp() "
+                "UPDATE conversation_http_health_reservations SET state='started',started_at=clock_timestamp(),"
+                "dispatch_state=CASE WHEN dispatch_state='eligible' THEN 'pending' ELSE dispatch_state END "
                 "WHERE id=%s AND expires_at>clock_timestamp() RETURNING id", (receipt,),
             ).fetchone() is None:
                 raise HttpHealthReservationDenied("reservation_expired")
 
+    def admit_dispatch(self, call: HttpHealthCall, receipt: UUID) -> None:
+        """Consume a begun receipt's durable admission once, without sending.
+
+        Only a successful committed return counts. An error or ambiguous
+        commit is not permission, and no request work runs inside this
+        transaction. This does not order admission against transport start.
+        """
+        call._validate()
+        with self._transaction(final_admission=True) as (conn, _):
+            row = self._own_receipt(conn, call, receipt)
+            if row["state"] != "started" or row["dispatch_state"] != "pending":
+                raise HttpHealthReservationDenied("reservation_not_usable")
+            self._check_grant(conn, call)
+            updated = conn.execute(
+                "UPDATE conversation_http_health_reservations SET dispatch_state='admitted' "
+                "WHERE id=%s AND state='started' AND dispatch_state='pending' "
+                "AND expires_at>clock_timestamp() RETURNING id", (receipt,),
+            ).fetchone()
+            if updated is None:
+                expired = conn.execute(
+                    "SELECT 1 FROM conversation_http_health_reservations "
+                    "WHERE id=%s AND expires_at<=clock_timestamp()", (receipt,),
+                ).fetchone()
+                raise HttpHealthReservationDenied("reservation_expired" if expired else "reservation_not_usable")
+
     def complete(self, call: HttpHealthCall, receipt: UUID, result: dict[str, Any]) -> None:
-        """Store a terminal summary that has already passed result policy."""
+        """Settle a begun receipt with a processed summary, not proof of dispatch."""
         call._validate()
         _validate_summary(result)
         with self._transaction(allow_cancelling=True) as (conn, status):
