@@ -175,10 +175,12 @@ def test_rcaeval_toolset_is_exactly_case_tools_plus_report():
 def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
     registry = ToolRegistry([AgentTool(name, schema(name), lambda **_: None) for name in
                              ("create_investigation", "prometheus_query", "describe_case")])
-    assert CHAT_TOOLSET.tool_names == frozenset({"create_investigation"})
+    assert CHAT_TOOLSET.tool_names == frozenset()
     assert "prometheus_query" in INVESTIGATION_TOOLSET.tool_names
     assert "describe_case" in RCA_EVAL_TOOLSET.tool_names
-    assert CHAT_TOOLSET.schemas(registry) == [schema("create_investigation")]
+    assert CHAT_TOOLSET.schemas(registry) == []
+    with pytest.raises(ValueError, match="outside ToolSet chat"):
+        toolset_for_schemas("chat", [schema("create_investigation")])
 
 
 def test_active_toolset_is_built_from_flow_configuration_and_checked_against_registry():
@@ -198,7 +200,7 @@ def test_worker_registry_aggregates_real_declarations_with_callable_entries():
 
     registry = _worker_tool_registry()
     assert registry.names() == frozenset({
-        "create_investigation", "ask_user", "submit_service_mapping", "submit_report",
+        "ask_user", "submit_service_mapping", "submit_report",
         "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
         "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
         "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
@@ -294,21 +296,22 @@ def test_validation_rejects_wrong_arguments_before_executor_and_unknown_registry
 
 
 @pytest.mark.parametrize("flow, permitted", [
-    ("chat", "create_investigation"),
-    ("investigation", "read_context_message"),
-    ("rcaeval", "describe_case"),
+    ("chat", ()),
+    ("investigation", ("read_context_message",)),
+    ("rcaeval", ("describe_case",)),
 ])
 def test_configured_flow_cannot_expose_a_newly_registered_tool(flow, permitted):
     calls = []
     registry = ToolRegistry([
         AgentTool(name, schema(name), lambda **_: calls.append(name))
-        for name in (permitted, "new_domain_tool")
+        for name in (*permitted, "new_domain_tool")
     ])
-    active = toolset_for_schemas(flow, [schema(permitted)])
-    assert active.schemas(registry) == [schema(permitted)]
+    allowed = [schema(name) for name in permitted]
+    active = toolset_for_schemas(flow, allowed)
+    assert active.schemas(registry) == allowed
     registry.get("new_domain_tool")
     with pytest.raises(ValueError, match="outside ToolSet"):
-        toolset_for_schemas(flow, [schema(permitted), schema("new_domain_tool")])
+        toolset_for_schemas(flow, [*allowed, schema("new_domain_tool")])
     with pytest.raises(ValueError, match="outside ToolSet"):
         validate_tool_call(registry, active, "new_domain_tool", {})
     assert calls == []
@@ -320,7 +323,6 @@ def test_owning_domains_publish_schemas_and_real_execution_entries():
 
     expected = {
         investigations: {
-            "create_investigation": (investigations.CREATE_INVESTIGATION_TOOL, investigations.handoff),
             "ask_user": (investigations.ASK_USER_TOOL, investigations.ask_user_receipt),
             "submit_report": (investigations.SUBMIT_REPORT_TOOL, investigations.complete),
             "read_context_message": (READ_CONTEXT_TOOL, investigations.read_context_original),

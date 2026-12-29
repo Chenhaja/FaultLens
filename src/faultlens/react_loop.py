@@ -56,7 +56,6 @@ class AgentRunResult:
     report: str = ""
     error_code: str | None = None
     question_receipt: dict[str, Any] | None = None
-    handoff: dict[str, Any] | None = None
     model_response: dict[str, Any] | None = None
     model_turn: int = 0
     failure_message: str | None = None
@@ -70,7 +69,7 @@ class AgentRunResult:
             "report": self.report or None,
             "error_code": self.error_code,
             "question_receipt": self.question_receipt,
-            "handoff": self.handoff,
+            "handoff": None,  # Preserve the late-delivery metadata shape.
             "model_turn": self.model_turn,
         }
 
@@ -217,16 +216,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 )
                 handoff = None
                 for call in batch.calls:
-                    if call.name == "create_investigation" and isinstance(call.result, dict):
-                        # The domain handoff is already persisted by its executor;
-                        # delivery only records the ReAct checkpoint for this Turn.
-                        if call.result.get("investigation_id") is not None:
-                            handoff = AgentRunResult(
-                                AgentRunStatus.HANDOFF,
-                                handoff=dict(call.result),
-                                model_turn=model_turn,
-                            )
-                            break
                     if call.name == "ask_user":
                         receipt = call.result
                         question = receipt.get("question") if isinstance(receipt, dict) else None
