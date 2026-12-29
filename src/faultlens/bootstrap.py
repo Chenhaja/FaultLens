@@ -46,6 +46,7 @@ def assemble_claimed_turn(
     observation_bindings = {
         "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
         "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+        "loki_discover": (loki, query_loki),
         "loki_query_logs": (loki, query_loki),
         "loki_query_stats": (loki, query_loki),
     }
