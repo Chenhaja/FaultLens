@@ -65,15 +65,18 @@ class PostgresTurnObservation:
             str(self.conversation_id), str(self.turn_id), str(self.worker_run_id),
         ):
             raise ObservationDenied("observation_not_allowed")
-        admitted = False
+        admitted = writes_finished = False
         try:
             with self.active_transaction() as conn:
                 admitted = True
                 self._write(conn, identity, snapshot)
+                writes_finished = True
         except PostgresError as exc:
-            if not admitted or exc.sqlstate is None or exc.sqlstate.startswith("08"):
-                # A failed fence read or an ambiguous transaction outcome is
-                # not a confirmed rollback of an admitted snapshot write.
+            state = exc.sqlstate or ""
+            confirmed = bool(state) and not state.startswith("08") and state != "40003"
+            if not admitted or not confirmed or (writes_finished and not state.startswith(("23", "40"))):
+                # On COMMIT, only a known integrity/rollback rejection proves
+                # non-persistence; disconnects and unknown outcomes do not.
                 raise
             logger.warning("Evidence snapshot persistence failed: %s", type(exc).__name__, extra={
                 "event": "evidence_snapshot_persistence_failed", "turn_id": identity.turn_id,
