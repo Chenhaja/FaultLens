@@ -15,6 +15,7 @@ from psycopg.conninfo import make_conninfo
 from faultlens import migrate
 from faultlens.api import create_app
 from faultlens.config import Settings
+from test_conversation_http import Harness, app
 
 ORIGIN = "http://testserver"
 OPERATOR = ("test-operator", "test-operator-password")
@@ -207,3 +208,69 @@ def test_approval_endpoints_require_operator_auth_origin_and_explicit_confirmati
         del client.headers["Origin"]
         assert client.delete(member).status_code == 403
         assert client.get(collection).json() == {"authorizations": [approval]}
+
+
+@pytest.mark.parametrize(("kind", "tool_name", "approval_body", "argument_fields"), [
+    ("tcp-tls", "tcp_tls_check",
+     {"host": "svc.example.test", "port": 443, "tls": True, "safety_confirmed": True},
+     ("host", "port", "tls")),
+    ("http-health", "http_health_check",
+     {"purpose": "Check readiness", "method": "HEAD", "scheme": "https", "host": "health.example.test",
+      "port": 443, "path": "/ready", "safety_confirmed": True},
+     ("fingerprint",)),
+])
+def test_conversation_approval_does_not_enable_probe_dispatch_on_turn_or_retry(
+    app: Harness, kind: str, tool_name: str, approval_body: dict[str, object], argument_fields: tuple[str, ...],
+) -> None:
+    app.start()
+    conversation, other = app.create(), app.create()
+    replies = []
+    for owner in (other, conversation):
+        approved = app.client.post(f"/api/conversations/{owner}/{kind}-authorizations", json=approval_body)
+        assert approved.status_code == 201, approved.text
+        approval = approved.json()
+        arguments = {"authorization_id": approval["id"], **{field: approval[field] for field in argument_fields}}
+        replies.append({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
+            "id": "probe-attempt", "type": "function", "function": {"name": tool_name, "arguments": json.dumps(arguments)},
+        }]}}]})
+    app.replies = replies
+    # Fail closed if an accidental binding reaches a probe boundary. The native
+    # API, Worker, and PostgreSQL still run; these stubs cannot make network calls.
+    app.worker('''
+from faultlens import http_health_transport, tcp_dns, tcp_tls
+
+def forbidden_probe(*args, **kwargs):
+    print("unexpected probe boundary", flush=True)
+    raise AssertionError("probe transport must be inert")
+
+tcp_dns.resolve = tcp_tls._connect = http_health_transport.request = forbidden_probe
+from faultlens import worker
+worker.main()
+''')
+    accepted = app.send(conversation, "Check the approved service.")
+    assert accepted.status_code == 202, accepted.text
+    first, = app.history(conversation, "failed")["turns"]
+    assert first["id"] == accepted.json()["id"] and first["can_retry"]
+
+    url = f"/api/conversations/{conversation}/turns/{first['id']}/retry"
+    submission = {"submission_id": str(uuid4())}
+    retried = app.client.post(url, json=submission)
+    assert retried.status_code == 202, retried.text
+    assert app.client.post(url, json=submission).json() == retried.json()
+    history = app.history(conversation, "failed")
+    assert [turn["id"] for turn in history["turns"]] == [first["id"], retried.json()["id"]]
+    assert [turn["error_code"] for turn in history["turns"]] == ["unsupported_tool_call"] * 2
+    assert [message["role"] for message in history["messages"]] == ["user"]
+    assert history["active_investigation"] is None
+    assert len(app.calls) == 2 and not app.reply_overflow
+    for call in app.calls:
+        assert {tool["function"]["name"] for tool in call["body"]["tools"]}.isdisjoint({
+            "tcp_tls_check", "http_health_check",
+        })
+    assert "unexpected probe boundary" not in app.log_text()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("""
+            SELECT (SELECT count(*) FROM conversation_tcp_tls_reservations),
+                   (SELECT count(*) FROM conversation_http_health_reservations),
+                   (SELECT count(*) FROM tcp_tls_checks), (SELECT count(*) FROM http_health_checks)
+        """).fetchone() == (0, 0, 0, 0)
