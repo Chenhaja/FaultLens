@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -422,6 +422,198 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
     assert material["data"][-1]["tool_call_id"] == "read-original"
     assert json.loads(material["data"][-1]["content"])["content"] == question
     assert private_fragment not in response.text + detail.text + json.dumps(compensation)
+
+
+@pytest.mark.parametrize("terminal", ["completed", "cancelled"])
+def test_worker_keeps_control_receipts_scoped_to_their_conversation_turn(delivery_db, monkeypatch, terminal) -> None:
+    """Run API admission, the real queue consumer, and the canonical control tools in-process."""
+    import httpx
+    from fastapi.testclient import TestClient
+    from procrastinate import App
+
+    from faultlens import worker
+    from faultlens.api import create_app
+    from faultlens.config import Settings
+    from test_conversation_http import runtime_items, stream_reply
+
+    origin = "http://testserver"
+    secret = "fixture-sensitive-region"
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="stub-only",
+        thinking="disabled", allow_egress=True, origins=(origin,), model_timeout=5,
+        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=8320, token_reserve=32,
+        token_counter=load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41"))),
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(secret,),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728, loki_url="https://loki.invalid",
+    )
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
+    real_worker_loop = App.run_worker_async
+
+    async def poll_queue(queue, **kwargs):
+        await real_worker_loop(queue, **(kwargs | {"install_signal_handlers": False, "listen_notify": False,
+                                                  "fetch_job_polling_interval": 0.05, "shutdown_graceful_timeout": 3}))
+
+    monkeypatch.setattr(App, "run_worker_async", poll_queue)
+    requests, replies = [], []
+
+    def model_stub(request):
+        assert str(request.url) == settings.model_url, "Unexpected outbound request"
+        requests.append(json.loads(request.content))
+        assert replies, "Unexpected model request"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=httpx.ByteStream(stream_reply(replies.pop(0))))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(model_stub), **kwargs))
+
+    def tool_reply(*calls):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+            for call_id, name, arguments in calls
+        ]}}]}
+
+    def question(text):
+        return tool_reply(("clarify", "ask_user", {"question": text, "missing_information_significance": "Limits the scope"}))
+
+    with TestClient(create_app(), base_url=origin, headers={"Origin": origin}) as client:
+        client.auth = (settings.auth_user, settings.auth_password)
+
+        def create():
+            response = client.post("/api/conversations")
+            assert response.status_code == 201, response.text
+            return f"/api/conversations/{response.json()['id']}"
+
+        def send(url, content):
+            response = client.post(f"{url}/messages", json={"content": content, "submission_id": str(uuid4())})
+            assert response.status_code == 202, response.text
+            assert response.json()["status"] == "queued"
+            return response.json()
+
+        async def delivered(url, turn, status):
+            while True:
+                response = client.get(url)
+                assert response.status_code == 200, response.text
+                current = response.json()
+                latest = current["turns"][-1]
+                assert latest["id"] == turn["id"]
+                if latest["status"] not in {"queued", "running"}:
+                    assert latest["status"] == status, latest
+                    return current
+                await asyncio.sleep(0.05)
+
+        url, other = create(), create()
+        foreign_text = "Private to another conversation"
+        foreign = send(other, foreign_text)
+        replies.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Noted."}}]})
+
+        async def exercise():
+            consumer = asyncio.create_task(worker.run())
+            try:
+                await delivered(other, foreign, "succeeded")
+                replies.append(question(f"Which region reported {secret}?"))
+                first = send(url, "Investigate checkout latency")
+                initial = await delivered(url, first, "handed_off")
+                investigation = initial["active_investigation"]["id"]
+                assert initial["active_investigation"] == {"id": investigation, "status": "running", "waiting_question": None}
+                assistant = initial["messages"][-1]
+                assert (assistant["role"], assistant["content"]) == ("assistant", "Which region reported [REDACTED]?")
+                assert initial["turns"][0]["assistant_message_id"] == assistant["id"]
+                assert len(requests) == 2 and not replies  # One model call for this Turn.
+
+                mapping = {"service": "checkout", "source": "loki", "query_identifier": "app",
+                           "status": "candidate", "uncertainty": f"Unconfirmed {secret}"}
+                next_text = "EU. Read the question and record a candidate mapping."
+                replies.extend([
+                    tool_reply(
+                        ("foreign", "read_context_message", {"message_id": foreign["user_message_id"], "offset": 0}),
+                        ("unproven", "submit_service_mapping", {**mapping, "status": "verified"}),
+                        ("own", "read_context_message", {"message_id": assistant["id"], "offset": 0}),
+                        ("candidate", "submit_service_mapping", mapping),
+                    ),
+                    {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Checkout mapping recorded."}}]}
+                    if terminal == "completed" else question("Which availability zone?"),
+                ])
+                next_turn = send(url, next_text)
+                continuation = await delivered(url, next_turn, "succeeded")
+                assert next_turn["id"] != first["id"] and continuation["supplements"] == []
+                assert len(requests) == 4 and not replies
+                next_request, after_tools = requests[2:4]
+                active, = runtime_items(next_request, "running_investigation")
+                assert active["data"]["investigation_id"] == investigation
+                assert next_request["messages"][-2:] == [
+                    {"role": "assistant", "content": assistant["content"]}, {"role": "user", "content": next_text},
+                ]
+                tool_results = [(item["tool_call_id"], json.loads(item["content"]))
+                                for item in after_tools["messages"] if item["role"] == "tool"]
+                assert [call_id for call_id, _ in tool_results] == ["foreign", "unproven", "own", "candidate"]
+                unavailable, rejection, original, mapping_receipt = [result for _, result in tool_results]
+                assert unavailable == {"message_id": foreign["user_message_id"], "status": "unavailable"}
+                assert rejection == {"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}
+                assert original == {"message_id": assistant["id"], "source": "assistant", "content": assistant["content"],
+                                    "offset": 0, "next_offset": None, "complete": True, "kind": "original_message"}
+                assert mapping_receipt["status"] == "saved" and mapping_receipt["mapping_status"] == "candidate"
+
+                detail_url = f"/api/investigations/{investigation}"
+                if terminal == "cancelled":
+                    assert continuation["active_investigation"]["waiting_question"] is None
+                    stopped = client.post(detail_url + "/cancel")
+                    assert stopped.status_code == 202 and stopped.json()["status"] == "cancelled"
+                detail = client.get(detail_url)
+                assert detail.status_code == 200 and detail.json()["status"] == terminal
+                assert [turn["id"] for turn in detail.json()["turns"]] == [first["id"], next_turn["id"]]
+
+                replies.append(question("Which endpoint now?"))
+                fresh = send(url, "Investigate a separate outage")
+                final = await delivered(url, fresh, "handed_off")
+                assert final["active_investigation"]["id"] != investigation
+                assert final["supplements"] == []
+                assert len(requests) == 5 and not replies
+                assert runtime_items(requests[-1], "running_investigation") == []
+                assert all(message["role"] != "tool" and "tool_calls" not in message for message in requests[-1]["messages"])
+                for view in (initial, continuation, detail.json(), final, *requests[1:]):
+                    visible = json.dumps(view)
+                    assert secret not in visible and foreign_text not in visible
+
+                # Neither the WAL nor the mapping write has a public read API for these receipts.
+                with delivery_db.connection() as conn:
+                    assert conn.execute(
+                        "SELECT task_name,args->>'turn_id' AS turn_id FROM procrastinate_jobs ORDER BY id"
+                    ).fetchall() == [{"task_name": "faultlens.answer", "turn_id": turn["id"]}
+                                     for turn in (foreign, first, next_turn, fresh)]
+                    ask = conn.execute(
+                        "SELECT w.result,t.response->'question_receipt' AS delivered_receipt "
+                        "FROM investigation_tool_calls w JOIN turns t ON w.turn_id=t.id "
+                        "WHERE w.turn_id=%s AND w.model_turn=1 AND w.call_id='clarify' AND w.status='completed'",
+                        (first["id"],),
+                    ).fetchone()
+                    assert ask["result"] == ask["delivered_receipt"]
+                    assert ask["result"] == {"status": "question", "call_id": "clarify", "question": assistant["content"],
+                                             "missing_information_significance": "Limits the scope", "question_id": ask["result"]["question_id"]}
+                    UUID(ask["result"]["question_id"])
+                    wal = conn.execute(
+                        "SELECT call_id,status,result FROM investigation_tool_calls "
+                        "WHERE turn_id=%s AND model_turn=1 ORDER BY call_index", (next_turn["id"],),
+                    ).fetchall()
+                    assert [(row["call_id"], row["result"]) for row in wal] == tool_results
+                    assert [row["status"] for row in wal] == ["completed", "failed", "completed", "completed"]
+                    saved = conn.execute(
+                        "SELECT m.status,m.uncertainty,r.selected_investigation_id::text AS selected "
+                        "FROM turn_service_mapping_receipts r JOIN service_mapping_versions m ON m.id=r.mapping_id "
+                        "WHERE r.turn_id=%s AND r.model_turn=1 AND r.call_id='candidate' AND m.id=%s",
+                        (next_turn["id"], mapping_receipt["mapping_id"]),
+                    ).fetchone()
+                    assert saved == {"status": "candidate", "uncertainty": "Unconfirmed [REDACTED]", "selected": investigation}
+            finally:
+                consumer.cancel()
+                with suppress(asyncio.CancelledError):
+                    await consumer
+
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(asyncio.wait_for(exercise(), timeout=20))
 
 
 def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db) -> None:
