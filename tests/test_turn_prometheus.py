@@ -13,11 +13,14 @@ import psycopg
 import pytest
 
 from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.conversations import history
 from faultlens.harness import run_turn
+from faultlens.investigation_view import canonical_investigation_detail
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
+from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 from test_conversation_http import Harness, app
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_prometheus_http import PrometheusFixture, configure_conversation_metric
@@ -54,7 +57,7 @@ def _batch(*calls):
     ]}}]}
 
 
-def _claimed(pool, complete, **options):
+def _claimed(pool, complete, *, topology_refresh=None, **options):
     conversation, _, turn = _seed_turn(pool)
     attempt, worker = uuid4(), uuid4()
     with pool.connection() as conn:
@@ -80,6 +83,7 @@ def _claimed(pool, complete, **options):
         pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        topology_refresh=topology_refresh,
     )
 
 
@@ -132,6 +136,8 @@ QUERY = {"query": "up", "mode": "range", "start": "2023-11-14T22:13:20Z",
 LABELS = {"operation": "label_names"}
 QUERY_PATH = "/api/v1/query_range?query=up&start=1700000000.000&end=1700000060.000&step=15s"
 LABELS_PATH = "/api/v1/labels"
+SERIES = {"operation": "series", "match": ['{job="api"}']}
+WINDOW = {"start": QUERY["start"], "end": QUERY["end"]}
 
 
 def _run_batch(pool, batch, **settings):
@@ -144,6 +150,89 @@ def _run_batch(pool, batch, **settings):
 
     turn = _claimed(pool, complete, **settings)
     return turn, asyncio.run(run_turn(turn)), requests
+
+
+def _wait_for_topology(dispatcher):
+    # Background refresh has no production drain; synchronize on its in-process slot.
+    assert dispatcher._slot.acquire(timeout=5)
+    dispatcher._slot.release()
+
+
+def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(delivery_db, prometheus):
+    prometheus.payload = {"status": "success", "data": [
+        {"service_name": "checkout", "job": "raw-series-marker"},
+        {"service_name": "checkout"},
+        {"service_name": "payments"},
+        {"service_name": "invalid selector{}"},
+        {"service_name": ["not-an-identifier"]},
+    ]}
+    dispatcher = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+    series = {**SERIES, **WINDOW}
+    turn, result, requests = _run_batch(
+        delivery_db, _batch(("series", "prometheus_discover", series)),
+        prometheus_url=prometheus.url, topology_refresh=dispatcher,
+    )
+    assert result.status is AgentRunStatus.REPORT and len(requests) == 2
+    (call_id, observed), = _tool_results(requests[1][0])
+    assert call_id == "series" and observed["status"] == "success"
+    evidence_id, = observed["evidence_ids"]
+
+    _wait_for_topology(dispatcher)
+    with delivery_db.connection() as conn:
+        assert conn.execute(
+            "SELECT id::text,target,observed_start,observed_end FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,),
+        ).fetchall() == [{"id": evidence_id, "target": "series", "observed_start": datetime.fromisoformat(series["start"]),
+                         "observed_end": datetime.fromisoformat(series["end"])}]
+        mappings = conn.execute(
+            "SELECT m.service,m.query_identifier,m.status,m.source,m.scope,m.evidence_id::text,m.connection_id "
+            "FROM service_mapping_versions m JOIN turn_topology_batches b ON b.id=m.turn_topology_batch_id "
+            "WHERE b.turn_id=%s ORDER BY m.service", (turn.turn_id,),
+        ).fetchall()
+        assert conn.execute("SELECT count(*) AS n FROM topology_refresh_evidence").fetchone() == {"n": 0}
+    delivered, = history(delivery_db, UUID(turn.conversation_id))["turns"]
+    detail = canonical_investigation_detail(delivery_db, delivered["investigation_id"])
+    assert detail["report"] == REPORT["choices"][0]["message"]["content"]
+    assert detail["evidence"] == detail["tool_calls"] == []
+    assert "raw-series-marker" not in json.dumps(detail, default=str)
+    assert prometheus.calls == ["/api/v1/series?start=1700000000.000&end=1700000060.000&match%5B%5D=%7Bjob%3D%22api%22%7D"]
+    assert mappings == [
+        {"service": service, "query_identifier": service, "status": "candidate", "source": "prometheus", "scope": None,
+         "evidence_id": evidence_id, "connection_id": prometheus.url}
+        for service in ("checkout", "payments")
+    ]
+
+
+@pytest.mark.parametrize(("args", "data", "path", "target"), [
+    pytest.param({**LABELS, **WINDOW}, ["service_name"], "/api/v1/labels", "label_names", id="timed-label-names"),
+    pytest.param({"operation": "label_values", "label": "service_name", **WINDOW}, ["checkout"],
+                 "/api/v1/label/service_name/values", "label_values:service_name", id="timed-label-values"),
+    pytest.param(SERIES, [{"service_name": "checkout"}], "/api/v1/series", "series", id="untimed-series"),
+    pytest.param({**SERIES, **WINDOW, "end": WINDOW["start"]}, [{"service_name": "checkout"}],
+                 "/api/v1/series", "series", id="zero-width-series"),
+    pytest.param({**SERIES, **WINDOW, "end": "2023-11-16T22:13:20Z"}, [{"service_name": "checkout"}],
+                 "/api/v1/series", "series", id="oversized-window"),
+    pytest.param({**SERIES, **WINDOW}, {"service_name": "checkout"}, "/api/v1/series", None, id="malformed-series"),
+])
+def test_claimed_discovery_does_not_derive_candidates_without_valid_timed_series(
+    delivery_db, prometheus, args, data, path, target,
+):
+    prometheus.payload = {"status": "success", "data": data}
+    dispatcher = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+    turn, result, requests = _run_batch(
+        delivery_db, _batch(("discover", "prometheus_discover", args)),
+        prometheus_url=prometheus.url, topology_refresh=dispatcher,
+    )
+    assert result.status is AgentRunStatus.REPORT and len(requests) == 2
+    (_, observed), = _tool_results(requests[1][0])
+    _wait_for_topology(dispatcher)
+    snapshot = _row(delivery_db, "SELECT id::text,target FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,))
+    if target is None:
+        assert observed["error_code"] == "invalid_response" and snapshot is None
+    else:
+        assert observed["status"] == "success"
+        assert snapshot == {"id": observed["evidence_ids"][0], "target": target}
+    assert _row(delivery_db, "SELECT service FROM service_mapping_versions") is None
+    assert [request.partition("?")[0] for request in prometheus.calls] == [path]
 
 
 @pytest.mark.parametrize(("tool", "arguments", "path", "target", "data"), [
