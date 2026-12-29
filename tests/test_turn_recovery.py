@@ -1024,7 +1024,7 @@ def test_assembled_replacement_refuses_unusable_proof_without_model_or_source(
     assert after["status"] == "failed" and after["assistant_message_id"] is None
 
 
-@pytest.mark.parametrize("countdown", ["selection", "retirement"])
+@pytest.mark.parametrize("countdown", ["selection", "retirement", "target"])
 def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
     delivery_db, monkeypatch, _local_tokenizer, countdown,
 ):
@@ -1059,6 +1059,13 @@ def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
             yield
         if countdown == "retirement":
             cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        elif countdown == "target":
+            with delivery_db.connection() as conn:
+                changed = conn.execute(
+                    "UPDATE turn_evidence SET target='changed-after-proof' WHERE turn_id=%s AND target='query'",
+                    (original[1],),
+                )
+                assert changed.rowcount == 1
         else:
             with delivery_db.connection() as conn:
                 conn.execute(
@@ -1070,7 +1077,7 @@ def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
     monkeypatch.setattr(PostgresTurnRecovery, "begin_continuation", changed_between_admissions)
 
     async def forbidden_model(*args, **kwargs):
-        pytest.fail("a stale selection or retired recovered body reached model admission")
+        pytest.fail("stale recovery proof reached the model")
 
     result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, forbidden_model, recovering=True)))
     assert result.error_code == "turn_recovery_unproven" and queries == ["up"]

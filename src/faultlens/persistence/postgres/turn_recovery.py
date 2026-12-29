@@ -463,8 +463,9 @@ class PostgresTurnRecovery:
                 ) for receipt in snapshot.domain_receipts
             }
             lock_turn_evidence_availability(conn)
-            # Prometheus already checked its target at proof consumption. Keep
-            # that contract; Loki and Tempo recheck each retained target.
+            # Recheck every retained target at model admission. Proof consumption
+            # and this admission are separate transactions, so a stored receipt
+            # can drift after the proof was consumed.
             live = conn.execute("""
                 SELECT e.id,e.target FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
                 WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s
@@ -473,7 +474,7 @@ class PostgresTurnRecovery:
                 FOR SHARE OF e
             """, (list(targets), self.conversation_id, self.turn_id, source, connection_id,
                   self.evidence_retention_seconds)).fetchall()
-            if {row["id"] for row in live if source == "prometheus" or row["target"] == targets[row["id"]]} != targets.keys():
+            if {row["id"] for row in live if row["target"] == targets[row["id"]]} != targets.keys():
                 raise RecoveryRefused
 
     @contextmanager
