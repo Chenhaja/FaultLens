@@ -193,7 +193,10 @@ def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> Tool
 
 # Flow policy is explicit and inert.  Adding a declaration does not alter any set.
 CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))  # Legacy declaration only.
-CONVERSATION_TOOLSET = ToolSet("conversation", frozenset({"ask_user", "read_context_message", "prometheus_query", "tempo_search"}))
+CONVERSATION_TOOLSET = ToolSet("conversation", frozenset({
+    "ask_user", "read_context_message", "prometheus_query",
+    "tempo_discover", "tempo_search", "tempo_read_trace",
+}))
 INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
     "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",

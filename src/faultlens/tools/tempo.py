@@ -1,10 +1,11 @@
-"""Bounded Tempo TraceQL search for a claimed conversation Turn."""
+"""Bounded Tempo observations for a claimed conversation Turn."""
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -15,12 +16,12 @@ from faultlens.tools.observation import ObservationAccess, ObservationDenied, Ob
 
 
 @dataclass(frozen=True, slots=True)
-class TempoSearchConfig:
+class TempoToolConfig:
     connection: Mapping[str, Any] = field(repr=False)
     options: Mapping[str, Any]
 
     @classmethod
-    def configured(cls, settings: Settings) -> TempoSearchConfig | None:
+    def configured(cls, settings: Settings) -> TempoToolConfig | None:
         if settings.tempo_url is None:
             return None
         return cls({
@@ -40,8 +41,8 @@ class TempoSearchConfig:
         return AgentToolContext({"tempo": dict(self.connection)}, dict(self.options), {"observe_tempo": observation})
 
 
-async def search_tempo(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
-    return await asyncio.to_thread(_search, call, process)
+async def observe_tempo(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
+    return await asyncio.to_thread(_observe, call, process)
 
 
 def _timestamp(value: str) -> datetime:
@@ -57,7 +58,7 @@ def _failure(code: str) -> NormalizedToolResult:
     return NormalizedToolResult({"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, 0)
 
 
-def _search(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
+def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
     context, identity = call.context, call.identity
     if context is None or identity is None:
         return _failure("observation_not_allowed")
@@ -69,22 +70,41 @@ def _search(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normal
         return _failure("egress_denied")
 
     arguments = call.arguments
+    query = start = end = None
+    empty_key = None
     try:
-        start, end = _timestamp(arguments["start"]), _timestamp(arguments["end"])
-        query = arguments["query"]
         connection_id = connection["url"]
         adapter = TempoAdapter(
             connection_id, username=connection.get("username"), password=connection.get("password"),
             bearer_token=connection.get("bearer_token"), **context.integration_config, admit=observation.admit,
         )
-        limit = arguments.get("limit", min(20, adapter.max_traces))
+        read: Callable[[], dict[str, Any]]
+        if call.name == "tempo_search":
+            target = "search"
+            start, end = _timestamp(arguments["start"]), _timestamp(arguments["end"])
+            query = arguments["query"]
+            limit = arguments.get("limit", min(20, adapter.max_traces))
+            read = partial(adapter.search, query, start, end, limit=limit)
+        elif call.name == "tempo_discover":
+            if arguments["operation"] == "tags":
+                target, empty_key, read = "tags", "tagNames", adapter.tags
+            elif arguments["operation"] == "tag_values" and "tag" in arguments:
+                tag = arguments["tag"]
+                target, empty_key, read = "tag_values:" + tag, "values", partial(adapter.tag_values, tag)
+            else:
+                return _failure("invalid_observation_arguments")
+        elif call.name == "tempo_read_trace":
+            trace_id = arguments["trace_id"]
+            target, empty_key, read = "trace:" + trace_id, "batches", partial(adapter.trace, trace_id)
+        else:
+            return _failure("observation_not_allowed")
         try:
-            raw = adapter.search(query, start, end, limit=limit)
+            raw = read()
         except TempoFailure as exc:
             if not exc.retryable:
                 raise
             # A fresh request still has to clear the Turn's last-use fence.
-            raw = adapter.search(query, start, end, limit=limit)
+            raw = read()
     except ObservationDenied:
         return _failure("observation_not_allowed")
     except TempoFailure as exc:
@@ -98,17 +118,18 @@ def _search(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normal
         return _failure("sensitive_processing_failed")
     warnings = safe.value["warnings"]
     completeness = raw["completeness"]
+    empty = completeness == "no_match" or (empty_key is not None and raw["data"].get(empty_key) == [])
     evidence_id = uuid4()
     result = {
         "status": "success", "evidence_ids": [str(evidence_id)], "data": safe.value,
         "warnings": warnings, "query_duration_ms": safe.value["duration_ms"],
         "completeness": "partial" if warnings or completeness in {"partial", "truncated"} else
-                        "empty" if completeness == "no_match" else "complete",
+                        "empty" if empty else "complete",
         "requeried": True,
     }
     try:
         observation.save(identity, ObservationSnapshot(
-            evidence_id, "tempo", "search", connection_id, query, start, end, result, safe.redaction_count > 0,
+            evidence_id, "tempo", target, connection_id, query, start, end, result, safe.redaction_count > 0,
         ))
     except ObservationDenied:
         return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",

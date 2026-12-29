@@ -27,7 +27,7 @@ from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
-from faultlens.tools.tempo import TempoSearchConfig, search_tempo
+from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 
 
 def assemble_claimed_turn(
@@ -41,9 +41,12 @@ def assemble_claimed_turn(
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    tempo = TempoToolConfig.configured(settings)
     observation_bindings = {
         "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
-        "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+        "tempo_discover": (tempo, observe_tempo),
+        "tempo_search": (tempo, observe_tempo),
+        "tempo_read_trace": (tempo, observe_tempo),
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
