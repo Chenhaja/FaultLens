@@ -24,7 +24,7 @@ class PostgresTurnObservation:
     selected_investigation_id: UUID | None
 
     @contextmanager
-    def _active(self) -> Iterator[Any]:
+    def active_transaction(self) -> Iterator[Any]:
         with self.pool.connection() as conn:
             conversation = conn.execute(
                 "SELECT active_investigation_id FROM conversations WHERE id=%s FOR UPDATE",
@@ -51,7 +51,7 @@ class PostgresTurnObservation:
 
     def admit(self) -> None:
         """Return only after the current claim/observation transaction commits."""
-        with self._active():
+        with self.active_transaction():
             pass
 
     def save(self, identity: ToolWalIdentity, snapshot: ObservationSnapshot) -> None:
@@ -60,7 +60,7 @@ class PostgresTurnObservation:
         ):
             raise ObservationDenied("observation_not_allowed")
         result = snapshot.result
-        with self._active() as conn:
+        with self.active_transaction() as conn:
             receipt = None
             authority = None
             if (snapshot.source, snapshot.target) == ("prometheus", "query") and snapshot.recovery_arguments is not None:

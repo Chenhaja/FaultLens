@@ -32,7 +32,7 @@ SEARCH = {
 SEARCH_REQUEST = ("/api/search", {"query": [SEARCH["query"]], "start": ["1700000000"],
                                  "end": ["1700000060"], "limit": ["2"]})
 REPORT = "Reviewed the bounded Tempo search snapshot."
-TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace"}
+TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence"}
 
 
 def _tempo_reply(*calls):
@@ -55,7 +55,7 @@ def test_claimed_tempo_discovery_persists_the_configured_metadata_read(delivery_
     turn, result, requests = _run_search(delivery_db, [_tempo_reply(("discover", "tempo_discover", args)), _report_reply()],
                                          tempo_url=tempo.url)
     assert result.status is AgentRunStatus.REPORT
-    assert "tempo_discover" in requests[0][1] and "tempo_read_evidence" not in requests[0][1]
+    assert {"tempo_discover", "tempo_read_evidence"} <= requests[0][1]
     assert tempo.calls == [(path, {})]
     (_, observed), = _observations(requests[1])
     assert observed["status"] == "success" and observed["data"]["data"][key] == value
