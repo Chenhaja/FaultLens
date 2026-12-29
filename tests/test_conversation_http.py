@@ -2445,10 +2445,44 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
                     json.dumps(continuation, ensure_ascii=False), json.dumps(report_round, ensure_ascii=False)):
         assert "handoff-private-call" not in payload and "question_receipt" not in payload
         assert "仅供本轮执行的时间范围说明" not in payload
+
+    # The completed Investigation remains selected for history, not for execution.
+    ordinary = "什么是指数退避？"
+    answer = "指数退避是按指数增长的间隔重试。"
+    app.replies.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": answer}}]})
+    response = app.send(conversation, ordinary)
+    assert response.status_code == 202, response.text
+    fresh = response.json()
+    assert fresh["status"] == "queued" and fresh["id"] not in {origin["id"], accepted["id"]}
+    after = app.history(conversation, "succeeded")
+    assert after["active_investigation"] == history["active_investigation"]
+    assert after["supplements"] == []
+    assert after["turns"][:-1] == history["turns"]
+    turn = after["turns"][-1]
+    assert (turn["id"], turn["user_message_id"]) == (fresh["id"], fresh["user_message_id"])
+    assert turn["investigation_id"] is None and "result_type" not in turn
+    assert after["messages"][:-2] == history["messages"]
+    assert [(item["role"], item["content"]) for item in after["messages"][-2:]] == [
+        ("user", ordinary), ("assistant", answer),
+    ]
+    assert app.client.get(f"/api/investigations/{investigation_id}").json() == detail
+
+    assert len(app.calls) == 4 and not app.reply_overflow
+    fresh_request = app.calls[-1]["body"]
+    for kind in ("running_investigation", "referenced_reports", "turn_tool_history"):
+        assert runtime_items(fresh_request, kind) == []
+    fresh_history = [*safe_history, ("assistant", report), ("user", ordinary)]
+    assert fresh_request["messages"][-len(fresh_history):] == [
+        {"role": role, "content": content} for role, content in fresh_history
+    ]
+    assert all(message["role"] != "tool" and "tool_calls" not in message for message in fresh_request["messages"])
+
     # The queue has no HTTP read model: inspect the actual submitted jobs, including any stray ones.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT task_name,args FROM procrastinate_jobs ORDER BY id").fetchall() == [
-            ("faultlens.answer", {"turn_id": origin["id"]}), ("faultlens.answer", {"turn_id": accepted["id"]}),
+            ("faultlens.answer", {"turn_id": origin["id"]}),
+            ("faultlens.answer", {"turn_id": accepted["id"]}),
+            ("faultlens.answer", {"turn_id": fresh["id"]}),
         ]
 
 
