@@ -88,13 +88,15 @@ class PostgresTurnObservation:
         receipt = None
         authority = None
         scope = snapshot.source, snapshot.target
-        if scope in {("prometheus", "query"), ("loki", "stats")} and snapshot.recovery_arguments is not None:
+        connection_key = {("loki", "stats"): "loki_stats_connection_id",
+                          ("tempo", "search"): "tempo_search_connection_id"}.get(scope)
+        if (scope == ("prometheus", "query") or connection_key is not None) and snapshot.recovery_arguments is not None:
             authority = conn.execute(
                 "SELECT recovery_frontier FROM turns WHERE conversation_id=%s AND id=%s",
                 (self.conversation_id, self.turn_id),
             ).fetchone()["recovery_frontier"]
-            if (scope == ("prometheus", "query") or (
-                    isinstance(authority, dict) and authority.get("loki_stats_connection_id") == snapshot.connection_id)):
+            if (connection_key is None or (
+                    isinstance(authority, dict) and authority.get(connection_key) == snapshot.connection_id)):
                 receipt = observation_receipt(authority, self.worker_run_id, self.selected_investigation_id,
                                               identity, snapshot.recovery_arguments, result)
         conn.execute(

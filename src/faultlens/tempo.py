@@ -22,6 +22,31 @@ class TempoFailure(RuntimeError):
         self.retryable = retryable
 
 
+MAX_SEARCH_TRACES = 1000
+
+
+def _timestamp(value: datetime, *, round_up: bool = False) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise TempoFailure("timezone_required")
+    timestamp = value.timestamp()
+    if not math.isfinite(timestamp):
+        raise TempoFailure("invalid_range")
+    # Tempo accepts integer seconds; round outward to preserve edge traces.
+    return str(math.ceil(timestamp) if round_up else math.floor(timestamp))
+
+
+def search_parameters(traceql: str, start: datetime, end: datetime, *, limit: int, max_traces: int) -> dict[str, str]:
+    """Validate and encode a search's actual wire scope without admitting I/O."""
+    if not isinstance(traceql, str) or not traceql.strip() or len(traceql.encode("utf-8")) > 4096 or "\x00" in traceql:
+        raise TempoFailure("invalid_traceql")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= max_traces:
+        raise TempoFailure("trace_limit")
+    if start.tzinfo is None or end.tzinfo is None or end <= start:
+        raise TempoFailure("invalid_range")
+    return {"query": traceql.strip(), "start": _timestamp(start), "end": _timestamp(end, round_up=True),
+            "limit": str(limit)}
+
+
 class TempoAdapter:
     """Perform bounded metadata discovery, TraceQL search, and trace lookup."""
 
@@ -49,7 +74,8 @@ class TempoAdapter:
             raise ValueError("Tempo 地址不受支持")
         if (username is not None) != (password is not None) or (bearer_token is not None and not bearer_token.strip()):
             raise ValueError("Tempo 认证配置不完整")
-        if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 60 or max_response_bytes < 256 or not 1 <= max_traces <= 1000:
+        if (not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 60
+                or max_response_bytes < 256 or not 1 <= max_traces <= MAX_SEARCH_TRACES):
             raise ValueError("Tempo 限额无效")
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
@@ -119,27 +145,10 @@ class TempoAdapter:
         params = {"scope": scope} if scope else None
         return self._request("/api/search/tag/" + quote(tag, safe="") + "/values", params)
 
-    @staticmethod
-    def _timestamp(value: datetime, *, round_up: bool = False) -> str:
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise TempoFailure("timezone_required")
-        timestamp = value.timestamp()
-        if not math.isfinite(timestamp):
-            raise TempoFailure("invalid_range")
-        # Tempo accepts integer seconds; round outward to preserve edge traces.
-        return str(math.ceil(timestamp) if round_up else math.floor(timestamp))
-
     def search(self, traceql: str, start: datetime, end: datetime, *, limit: int = 20) -> dict[str, Any]:
-        if not isinstance(traceql, str) or not traceql.strip() or len(traceql.encode("utf-8")) > 4096 or "\x00" in traceql:
-            raise TempoFailure("invalid_traceql")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= self.max_traces:
-            raise TempoFailure("trace_limit")
-        if start.tzinfo is None or end.tzinfo is None or end <= start:
-            raise TempoFailure("invalid_range")
-        search_start, search_end = self._timestamp(start), self._timestamp(end, round_up=True)
-        result = self._request("/api/search", {"query": traceql.strip(), "start": search_start,
-                                                "end": search_end, "limit": str(limit)})
-        result["search_range"] = {"start": search_start, "end": search_end, "rounding": "floor_start_ceil_end"}
+        params = search_parameters(traceql, start, end, limit=limit, max_traces=self.max_traces)
+        result = self._request("/api/search", params)
+        result["search_range"] = {"start": params["start"], "end": params["end"], "rounding": "floor_start_ceil_end"}
         if start.microsecond or end.microsecond:
             result["warnings"].append("tempo_search_range_rounded_outward_to_seconds")
         data = result["data"]
