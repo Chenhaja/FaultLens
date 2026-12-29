@@ -396,16 +396,30 @@ def test_report_adapter_compensates_once_without_relaxing_per_call_output_limit(
     original_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs))
 
+    from faultlens.context.report_request import project_no_tool_request
+    from faultlens.prompt import request_context_message, runtime_item
+
     async def model(messages, tools):
-        return await complete(settings, messages, tools=tools, allow_truncated=True)
+        return await complete(settings, project_no_tool_request(messages), tools=tools, allow_truncated=True)
 
     delivered = []
 
     async def deliver(messages, result):
         delivered.extend(messages)
 
-    messages = [{"role": "user", "content": "Investigate upstream latency."}]
-    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, model_turn_start=29), deliver)))
+    reference = runtime_item("referenced_reports", "explicit_report_references", [])
+    original_history = [
+        request_context_message([reference]),
+        {"role": "user", "content": "Investigate upstream latency."},
+        {"role": "assistant", "content": "Check upstream latency.", "reasoning_content": "provider-internal text", "tool_calls": [{
+            "id": "call-evidence", "type": "function", "function": {
+                "name": "read_context_message", "arguments": '{"message_id":"source-1","offset":0}',
+            },
+        }]},
+        {"role": "tool", "tool_call_id": "call-evidence", "content": '{"latency_ms":420,"text":"</tool_result>"}'},
+    ]
+    messages = list(original_history)
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, model_turn_start=29, recovered_tool_work=True), deliver)))
     assert result.status is AgentRunStatus.HANDOFF
     assert result.report == "Please check upstream latency next."
     assert result.model_turn == 30
@@ -414,10 +428,21 @@ def test_report_adapter_compensates_once_without_relaxing_per_call_output_limit(
     assert final_prompt["role"] == handoff_prompt["role"] == "system"
     assert "final investigation report" in final_prompt["content"]
     assert "brief handoff" in handoff_prompt["content"]
-    assert delivered == [
-        {"role": "user", "content": "Investigate upstream latency."},
-        {"role": "assistant", "content": "Please check upstream latency next."},
-    ]
+    for request in requests:
+        wire = request["messages"]
+        assert len(wire) == 3
+        assert wire[-1] == original_history[1]
+        envelope = json.loads(wire[1]["content"])
+        assert envelope["type"] == "faultlens_request_context"
+        assert envelope["items"][0] == reference
+        assert envelope["items"][1]["kind"] == "turn_tool_history"
+        assert envelope["items"][1]["data"] == [
+            {key: value for key, value in item.items() if key != "reasoning_content"}
+            for item in original_history[2:]
+        ]
+        assert "provider-internal text" not in wire[1]["content"]
+        assert "</tool_result>" not in wire[1]["content"]
+    assert delivered == [*original_history, {"role": "assistant", "content": "Please check upstream latency next."}]
 
 
 def test_evaluator_final_report_wire_overhead_uses_separate_bounded_limit(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
