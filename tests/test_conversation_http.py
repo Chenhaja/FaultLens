@@ -1758,19 +1758,111 @@ def test_conversation_report_commit_fault_leaves_no_formal_delivery(app: Harness
     assert read_result.get("message_id") == source_id and read_result.get("content") == content
 
 
-def test_conversation_turn_caps_tools_and_compensates_once(app: Harness) -> None:
+def _queue_turn_with_context_reads(app: Harness, content: str) -> tuple[str, dict[str, Any]]:
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
                    FAULTLENS_MAX_CONTEXT_BYTES="32768")
     app.start()
     conversation = app.create()
-    accepted = app.send(conversation, "检查用户陈述：队列延迟 20 秒")
-    source_id = accepted.json()["user_message_id"]
+    response = app.send(conversation, content)
+    assert response.status_code == 202, response.text
+    accepted = response.json()
+    source_id = accepted["user_message_id"]
+    # Reading the submitted message counts as investigative work without any external observation.
     app.replies = [
         {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
             "id": f"read-{index}", "type": "function", "function": {"name": "read_context_message",
                 "arguments": json.dumps({"message_id": source_id, "offset": 0})},
         }]}}]} for index in range(1, 30)
     ]
+    return conversation, accepted
+
+
+def test_conversation_turn_delivers_report_on_final_round_without_compensation(app: Harness) -> None:
+    content = "检查用户陈述：队列延迟 20 秒"
+    conversation, accepted = _queue_turn_with_context_reads(app, content)
+    report = "## 队列延迟核查\n现有材料仅为用户陈述；原因未知，下一步核查延迟指标。"
+    final_requested, release_final = threading.Event(), threading.Event()
+
+    def final_reply(_: dict[str, Any]) -> dict[str, Any]:
+        final_requested.set()
+        if not release_final.wait(10):
+            raise TimeoutError("test did not release the final report reply")
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]}
+
+    app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "10"
+    app.replies.append(final_reply)
+    app.worker()
+    try:
+        assert final_requested.wait(15), app.log_text()
+        before = app.history(conversation, "running")
+        (pending_turn,) = before["turns"]
+        assert pending_turn["id"] == accepted["id"] and pending_turn["assistant_message_id"] is None
+        assert before["active_investigation"] is None
+        assert [(message["role"], message["content"]) for message in before["messages"]] == [("user", content)]
+    finally:
+        release_final.set()
+
+    # The first terminal history read must contain the assistant body and completed Investigation together.
+    history = app.history(conversation, "handed_off")
+    turn, = history["turns"]
+    assert turn["id"] == accepted["id"] and turn["result_type"] == "report" and turn["report_id"] is None
+    assert turn["user_message_id"] == accepted["user_message_id"]
+    assert [(message["id"], message["role"], message["content"]) for message in history["messages"]] == [
+        (accepted["user_message_id"], "user", content),
+        (turn["assistant_message_id"], "assistant", report),
+    ]
+    investigation_id = turn["investigation_id"]
+    assert history["active_investigation"] == {"id": investigation_id, "status": "completed", "waiting_question": None}
+    response = app.client.get(f"/api/investigations/{investigation_id}")
+    assert response.status_code == 200, response.text
+    view = response.json()
+    assert view["id"] == investigation_id and view["status"] == "completed"
+    assert view["display_name"] == "队列延迟核查" and view["report"] == report
+    assert view["report_available"] and view["report_id"] is None
+    assert view["turns"] == [{
+        "id": accepted["id"], "result_type": "report", "user_message_id": accepted["user_message_id"],
+        "assistant_message_id": turn["assistant_message_id"], "assistant_content": report,
+        "error_code": None, "error_message": None,
+    }]
+    assert all(message["references"] == [] for message in history["messages"])
+    assert view["evidence"] == view["related_investigations"] == []
+    assert len(view["tool_calls"]) == 29
+    for index, call in enumerate(view["tool_calls"], 1):
+        assert call == {"id": str(UUID(call["id"])), "tool_name": "read_context_message", "model_turn": index,
+                        "call_index": 0, "status": "completed", "result": {}}
+    public = response.text + json.dumps(history, ensure_ascii=False)
+    assert all(field not in public for field in ('"tool_call_id"', '"arguments"', '"turn_checkpoint"', '"message_id"'))
+    assert all(f'"read-{index}"' not in public for index in range(1, 30))
+
+    assert len(app.calls) == 30 and not app.reply_overflow
+    requests = [call["body"] for call in app.calls]
+    assert all(request["tools"] for request in requests[:-1])
+    final_round = requests[-1]
+    assert final_round["tools"] == [] and final_round["max_tokens"] == 128
+    instruction, = [message["content"] for message in final_round["messages"]
+                    if message["role"] == "system" and "final investigation report" in message["content"]]
+    tool_history, = runtime_items(final_round, "turn_tool_history")
+    last_read = tool_history["data"][-1]
+    assert last_read["tool_call_id"] == "read-29"
+    assert json.loads(last_read["content"]) == {
+        "message_id": accepted["user_message_id"], "source": "user", "content": content,
+        "offset": 0, "next_offset": None, "complete": True, "kind": "original_message",
+    }
+
+    # Neither the durable job count nor request-only checkpoint guidance has a public read model.
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
+        model_turn, checkpoint = conn.execute("SELECT model_turn,turn_checkpoint FROM turns WHERE id=%s",
+                                             (accepted["id"],)).fetchone()
+    assert model_turn == 30
+    assert checkpoint[-2]["role"] == "tool" and checkpoint[-2]["tool_call_id"] == "read-29"
+    assert checkpoint[-1] == {"role": "assistant", "content": report}
+    stored = json.dumps(checkpoint, ensure_ascii=False)
+    assert instruction not in stored and "turn_tool_history" not in stored
+
+
+def test_conversation_turn_compensates_once_after_truncated_final_round(app: Harness) -> None:
+    conversation, accepted = _queue_turn_with_context_reads(app, "检查用户陈述：队列延迟 20 秒")
     report = "用户报告队列延迟，仍需核查延迟指标。"
     app.replies.extend([
         {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "截断正文"}}]},
@@ -1779,7 +1871,7 @@ def test_conversation_turn_caps_tools_and_compensates_once(app: Harness) -> None
     app.worker()
     history = app.history(conversation, "handed_off")
     turn, = history["turns"]
-    assert turn["id"] == accepted.json()["id"]
+    assert turn["id"] == accepted["id"] and turn["result_type"] == "handoff"
     assert history["messages"][-1]["content"] == report
     assert history["active_investigation"]["status"] == "running"
     assert len(app.calls) == 31 and not app.reply_overflow
