@@ -248,7 +248,8 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert history()["supplements"] == []
                     assert not any(message.get("content") == supplement for message in requests[2]["messages"])
 
-                submission = str(uuid4())
+                check_receipt_order = outcome == "successive_supplements"
+                submission = "00000000-0000-4000-8000-000000000002" if check_receipt_order else str(uuid4())
                 accepted = send(supplement, submission)
                 assert accepted.status_code == 202, accepted.text
                 receipt = accepted.json()
@@ -409,7 +410,7 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     first_included, = history()["supplements"]
                     assert (first_included["status"], first_included["inclusion_model_round"]) == ("included", 2)
                     later = "  Second supplement: only checkout-east was affected.  "
-                    later_submission = str(uuid4())
+                    later_submission = "00000000-0000-4000-8000-000000000001" if check_receipt_order else str(uuid4())
                     accepted_later = send(later, later_submission)
                     assert accepted_later.status_code == 202, accepted_later.text
                     later_receipt = accepted_later.json()
@@ -419,6 +420,22 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert send(later, later_submission).json() == later_receipt
                     assert send(later + "!", later_submission).status_code == 409
                     assert send("No third supplement while the second is pending").status_code == 409
+                    if check_receipt_order:
+                        # Give the later acceptance an earlier transaction time, then a tie.
+                        # Its lower submission UUID would also put it first in the tied case.
+                        accepted_order = [receipt["user_message_id"], later_receipt["user_message_id"]]
+                        orders = {}
+                        for timing, earlier_by in (("inverted", 1), ("equal", 0)):
+                            with delivery_db.connection() as conn:
+                                conn.execute(
+                                    "UPDATE investigation_supplements later "
+                                    "SET created_at=first.created_at - %s * interval '1 second' "
+                                    "FROM investigation_supplements first "
+                                    "WHERE first.user_message_id=%s AND later.user_message_id=%s",
+                                    (earlier_by, *accepted_order),
+                                )
+                            orders[timing] = [row["user_message_id"] for row in history()["supplements"]]
+                        assert orders == {"inverted": accepted_order, "equal": accepted_order}
                     admitted = history()
                     assert admitted["supplements"][0] == first_included
                     assert admitted["supplements"][1]["status"] == "pending_supplement"
