@@ -35,7 +35,7 @@ class TcpTlsFailure(ValueError):
 
 
 def approve(pool: ConnectionPool[Any], investigation_id: UUID, host: str, port: int, tls: bool) -> dict[str, Any]:
-    host = _validate_target(host, port)
+    host = validate_target(host, port)
     with pool.connection() as conn:
         row = conn.execute(
             "INSERT INTO tcp_tls_authorizations(id,investigation_id,host,port,tls) "
@@ -58,7 +58,7 @@ def execute(pool: ConnectionPool[Any], investigation_id: UUID, authorization_id:
     arguments = {"authorization_id": str(authorization_id), "host": host, "port": port, "tls": tls}
     if model_round < 1 or not call_id:
         raise TcpTlsFailure("invalid_call_identity")
-    host = _validate_target(host, port)
+    host = validate_target(host, port)
     with pool.connection() as conn:
         conn.execute("BEGIN")
         # This lock serializes reservation/replay, not network I/O. A live duplicate
@@ -198,7 +198,7 @@ def _denied_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     )
 
 
-def _validate_target(host: str, port: int) -> str:
+def validate_target(host: str, port: int) -> str:
     if not isinstance(host, str) or not host or len(host) > 253 or host != host.strip() or any(ch in host for ch in "/\\:@%?#"):
         raise TcpTlsFailure("invalid_target")
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
