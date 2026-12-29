@@ -209,10 +209,13 @@ def test_conversation_turn_uses_verified_service_mappings_as_context_only(tmp_pa
             FAULTLENS_MODEL_CONTEXT_TOKENS="4224",
             FAULTLENS_MAX_CONTEXT_BYTES="16384",
         )
+        # Keep the baseline request (including the current Tempo and control
+        # tool schemas) within both budgets. Only the optional mapping should
+        # cross the selected limit; the other limit still admits the mapping.
         if limit == "bytes":
-            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "4096"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "8192"
         elif limit == "tokens":
-            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1024"
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "2048"
         uncertainty = "historical <snapshot> PRIVATE-789" if limit is None else "unfit-mapping " * 650
         app.start()
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
