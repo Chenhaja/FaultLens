@@ -14,7 +14,7 @@ class ToolWalFenceLost(Exception):
     """The event no longer has an authorized Turn execution owner."""
 
 
-def record_tool_wal(pool: ConnectionPool[Any], event: ToolWalEvent) -> None:
+def record_tool_wal(pool: ConnectionPool[Any], event: ToolWalEvent, *, attempt_id: UUID | None = None) -> None:
     """Persist one event synchronously; the pipeline owns best-effort handling.
 
     A Start writes the entire pending batch atomically. Repeated Start events
@@ -34,8 +34,9 @@ def record_tool_wal(pool: ConnectionPool[Any], event: ToolWalEvent) -> None:
         owner = conn.execute(
             "SELECT t.id FROM turns t JOIN worker_runs w ON w.id=t.worker_run_id "
             "WHERE t.conversation_id=%s AND t.id=%s AND t.worker_run_id=%s AND t.status=ANY(%s) "
+            "AND (%s::uuid IS NULL OR t.attempt_id=%s) "
             "AND w.exited_at IS NULL AND w.reconciled_at IS NULL FOR UPDATE OF t FOR SHARE OF w",
-            (conversation_id, turn_id, worker_run_id, list(allowed)),
+            (conversation_id, turn_id, worker_run_id, list(allowed), attempt_id, attempt_id),
         ).fetchone()
         if owner is None:
             raise ToolWalFenceLost("tool WAL owner no longer holds the Turn")

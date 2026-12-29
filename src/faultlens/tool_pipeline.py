@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from faultlens.tool_registry import AgentTool, ExecutionMode, ToolRegistry, ToolSet, validate_tool_call
+from faultlens.tool_registry import AgentTool, ExecutionMode, ToolRegistry, ToolSet, finite_json, validate_tool_call
 
 
 logger = logging.getLogger("faultlens.tool_pipeline")
@@ -40,9 +41,9 @@ class AgentToolContext:
     context intentionally has no Harness, messages, checkpoint, WAL, or view.
     """
 
-    connections: Mapping[str, Any]
-    integration_config: Mapping[str, Any]
-    capabilities: Mapping[str, Any]
+    connections: Mapping[str, Any] = field(repr=False)
+    integration_config: Mapping[str, Any] = field(repr=False)
+    capabilities: Mapping[str, Any] = field(repr=False)
 
 
 class ToolWalEventKind(str, Enum):
@@ -102,6 +103,7 @@ class ToolCall:
     state: CallState = CallState.PENDING
     result: Any = None
     error: str | None = None
+    identity: ToolWalIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -321,11 +323,43 @@ class BoundToolPipeline:
     def validate(self, name: str, arguments: Any) -> None:
         validate_arguments(self._registry, self._selected, name, arguments)
 
+    def execution_mode(self, name: str) -> ExecutionMode:
+        self._selected.require(name)
+        return self._registry.get(name).execution_mode
+
     async def execute(self, call: ToolCall) -> ToolCall:
         async def dispatch(admitted: ToolCall) -> Any:
             return await self._executors[admitted.name](admitted)
 
         return await execute_call(call, self._registry, self._selected, dispatch)
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizedToolResult:
+    value: Any
+    redaction_count: int
+
+
+def normalize_tool_result(result: Any, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
+    safe, redaction_count = process(result)
+    encode_tool_result(safe)
+    return NormalizedToolResult(safe, redaction_count)
+
+
+def encode_tool_result(result: Any) -> str:
+    """Validate the model/persistence JSON representation without changing the domain result."""
+    def valid_text(value: Any) -> bool:
+        if isinstance(value, dict):
+            return all(valid_text(key) and valid_text(child) for key, child in value.items())
+        if isinstance(value, list):
+            return all(valid_text(child) for child in value)
+        return not isinstance(value, str) or "\x00" not in value
+
+    if not finite_json(result) or not valid_text(result):
+        raise ValueError("non-JSON tool result")
+    encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+    encoded.encode("utf-8")
+    return encoded
 
 
 def _record(call: ToolCall, recorder: Recorder | None) -> None:
@@ -424,6 +458,7 @@ async def execute_batch(
     async def run(call: ToolCall) -> None:
         try:
             async with semaphore:
+                call.identity = _wal_call_identity(wal_identity, call) if wal_identity is not None else None
                 await _call_wal(wal, ToolWalEventKind.RUNNING, wal_identity, call)
                 if context_factory is not None:
                     context = context_factory(call)

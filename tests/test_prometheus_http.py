@@ -25,6 +25,7 @@ class PrometheusFixture:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 owner.calls.append(self.path)
+                owner.authorizations.append(self.headers.get("Authorization"))
                 if owner.on_request is not None:
                     owner.on_request(self.path)
                 if owner.request_started is not None:
@@ -49,6 +50,7 @@ class PrometheusFixture:
         self.request_started: threading.Event | None = None
         self.release_request: threading.Event | None = None
         self.calls: list[str] = []
+        self.authorizations: list[str | None] = []
         self.payload: dict[str, Any] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -62,6 +64,232 @@ class PrometheusFixture:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+
+
+def conversation_metric_reply(query: str = "up", call_id: str = "metric-one") -> dict[str, Any]:
+    return {"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "tool_calls": [{"id": call_id, "type": "function", "function": {
+            "name": "prometheus_query", "arguments": json.dumps({"query": query, "mode": "instant"}),
+        }}],
+    }}]}
+
+
+def configure_conversation_metric(app: Harness, upstream: PrometheusFixture) -> None:
+    app.env.update(
+        FAULTLENS_PROMETHEUS_URL=upstream.url,
+        FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+        FAULTLENS_MAX_CONTEXT_BYTES="32768",
+    )
+
+
+@pytest.mark.parametrize("wal_failure", [False, True], ids=["durable-wal", "wal-unavailable"])
+def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harness, wal_failure: bool) -> None:
+    upstream = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, upstream)
+        private_label = "PRIVATE-789"
+        source_token = "observability-test-token"
+        app.env["FAULTLENS_PROMETHEUS_BEARER_TOKEN"] = source_token
+        upstream.payload = {"status": "success", "data": {"resultType": "vector", "result": [{
+            "metric": {"job": "api", "private_field": "fixture field value", "trace": private_label,
+                       "echoed_token": source_token}, "value": [1700000000, "1"],
+        }]}, "warnings": []}
+        report = "已读取本次指标快照。"
+        # The invalid domain query is listed first; its sibling still gets to
+        # make the one valid observation and the model receives both in order.
+        first = conversation_metric_reply(query="invalid;query", call_id="invalid-metric")
+        first["choices"][0]["message"]["tool_calls"].extend(
+            conversation_metric_reply()["choices"][0]["message"]["tool_calls"],
+        )
+        app.replies = [first, {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": report,
+        }}]}]
+        app.start()
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            if wal_failure:
+                conn.execute("""
+                    CREATE FUNCTION reject_turn_wal() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'fixture WAL unavailable'; END $$
+                """)
+                conn.execute("""
+                    CREATE TRIGGER reject_turn_wal BEFORE INSERT ON investigation_tool_calls
+                    FOR EACH ROW WHEN (NEW.turn_id IS NOT NULL) EXECUTE FUNCTION reject_turn_wal()
+                """)
+            else:
+                conn.execute("CREATE TABLE fixture_wal_changes (seq serial, call_id text, status text)")
+                conn.execute("""
+                    CREATE FUNCTION audit_turn_wal() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.status='completed' AND NOT EXISTS (
+                            SELECT 1 FROM turn_evidence WHERE conversation_id=NEW.conversation_id
+                              AND turn_id=NEW.turn_id AND model_turn=NEW.model_turn AND call_id=NEW.call_id
+                        ) THEN RAISE EXCEPTION 'WAL End preceded evidence'; END IF;
+                        INSERT INTO fixture_wal_changes(call_id,status) VALUES (NEW.call_id,NEW.status);
+                        RETURN NEW;
+                    END $$
+                """)
+                conn.execute("""
+                    CREATE TRIGGER audit_turn_wal AFTER INSERT OR UPDATE ON investigation_tool_calls
+                    FOR EACH ROW WHEN (NEW.turn_id IS NOT NULL) EXECUTE FUNCTION audit_turn_wal()
+                """)
+        app.worker()
+        conversation = app.create()
+        accepted = app.send(conversation, "请查询当前 Prometheus up 指标")
+        assert accepted.status_code == 202
+        history = app.history(conversation, "handed_off")
+        turn, = history["turns"]
+        assert upstream.calls == ["/api/v1/query?query=up"]
+        assert upstream.authorizations == ["Bearer " + source_token]
+        assert turn["id"] == accepted.json()["id"] and turn["result_type"] == "report"
+        assert history["messages"][-1]["content"] == report
+        assert len(app.calls) == 2 and not app.reply_overflow
+        assert {item["function"]["name"] for item in app.calls[0]["body"]["tools"]} == {
+            "ask_user", "read_context_message", "prometheus_query",
+        }
+        failed_call, metric_call = [m for m in app.calls[1]["body"]["messages"] if m["role"] == "tool"]
+        assert [failed_call["tool_call_id"], metric_call["tool_call_id"]] == ["invalid-metric", "metric-one"]
+        failed = json.loads(failed_call["content"])
+        assert failed == {"status": "failed", "error_code": "invalid_promql", "evidence_ids": [], "requeried": False}
+        payload = json.loads(metric_call["content"])
+        assert payload["status"] == "success" and payload["completeness"] == "complete"
+        sample, = payload["data"]["data"]["result"]
+        assert sample == {"metric": {"job": "api", "private_field": "[REDACTED]", "trace": "[REDACTED]",
+                                     "echoed_token": "[REDACTED]"}, "value": [1700000000, "1"]}
+        evidence_id, = payload["evidence_ids"]
+        detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
+        assert detail.status_code == 200 and detail.json()["report"] == report
+        assert detail.json()["evidence"] == [] and detail.json()["tool_calls"] == []
+        assert all(secret not in detail.text + json.dumps(history) + app.log_text()
+                   for secret in (private_label, source_token, "fixture field value"))
+        # The public read model deliberately does not expose raw artifacts. Use
+        # persisted ownership rows to verify the private evidence/WAL contract.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT id::text,source,model_turn,call_id,query,value,sensitive_processed FROM turn_evidence "
+                "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn["id"]),
+            ).fetchall() == [(evidence_id, "prometheus", 1, "metric-one", "up", payload["data"], True)]
+            records = conn.execute(
+                "SELECT model_turn,call_index,call_id,status,result FROM investigation_tool_calls "
+                "WHERE conversation_id=%s AND turn_id=%s ORDER BY call_index", (conversation, turn["id"]),
+            ).fetchall()
+            if wal_failure:
+                assert not records
+                assert "tool WAL event persistence failed (start)" in app.log_text()
+            else:
+                assert records == [(1, 0, "invalid-metric", "failed", failed),
+                                   (1, 1, "metric-one", "completed", payload)]
+                changes = conn.execute("SELECT call_id,status FROM fixture_wal_changes ORDER BY seq").fetchall()
+                assert changes[:2] == [("invalid-metric", "pending"), ("metric-one", "pending")]
+                for call_id, outcome in (("invalid-metric", "failed"), ("metric-one", "completed")):
+                    assert [state for name, state in changes if name == call_id] == ["pending", "running", outcome]
+        # Repeated public history/detail reads must not run a query or a model.
+        assert app.history(conversation) == history
+        assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
+        assert upstream.calls == ["/api/v1/query?query=up"] and len(app.calls) == 2
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("deny", ["connection", "egress"])
+def test_conversation_without_observation_authority_does_not_query(app: Harness, deny: str) -> None:
+    upstream = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, upstream)
+        if deny == "connection":
+            del app.env["FAULTLENS_PROMETHEUS_URL"]
+            # Even a model request for the registered tool is not a binding.
+            app.replies = [conversation_metric_reply()]
+        else:
+            app.env["FAULTLENS_MODEL_ALLOW_EGRESS"] = "false"
+        app.start(worker=True)
+        conversation = app.create()
+        accepted = app.send(conversation)
+        if deny == "connection":
+            assert accepted.status_code == 202
+            failed, = app.history(conversation, "failed")["turns"]
+            assert failed["error_code"] == "unsupported_tool_call"
+            assert len(app.calls) == 1
+        else:
+            assert accepted.status_code == 403  # Existing enqueue-time egress authorization.
+            assert not app.history(conversation)["turns"] and not app.calls
+        assert upstream.calls == []
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute("SELECT id FROM turn_evidence").fetchall() == []
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("fence", ["cancel", "owner"])
+def test_conversation_observation_rechecks_the_current_fence_at_dispatch(app: Harness, fence: str) -> None:
+    upstream = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, upstream)
+        app.replies = [conversation_metric_reply()]
+        app.start()
+        # Pause the real adapter at its transport boundary: the model call and
+        # batch admission have already run, but last-use observation hasn't.
+        app.worker(f"""
+from pathlib import Path
+import time
+from faultlens.prometheus import PrometheusAdapter
+from faultlens.worker import main
+
+request = PrometheusAdapter._request
+audit = Path({str(app.tmp)!r})
+
+def pause(self, *args, **kwargs):
+    (audit / 'metric-awaiting-admission').touch()
+    try:
+        deadline = time.monotonic() + 10
+        while not (audit / 'release-metric').exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('fixture observation gate')
+            time.sleep(0.01)
+        return request(self, *args, **kwargs)
+    finally:
+        (audit / 'metric-admission-finished').touch()
+
+PrometheusAdapter._request = pause
+main()
+""")
+        conversation = app.create()
+        accepted = app.send(conversation)
+        assert accepted.status_code == 202
+        turn_id = accepted.json()["id"]
+
+        def wait_marker(name: str) -> None:
+            deadline = time.monotonic() + 15
+            while not (app.tmp / name).exists():
+                assert time.monotonic() < deadline, app.log_text()
+                time.sleep(0.025)
+
+        wait_marker("metric-awaiting-admission")
+        if fence == "cancel":
+            cancelled = app.client.post(f"/api/conversations/{conversation}/turns/{turn_id}/cancel")
+            assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling"
+        else:
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                # Simulate the ownership fence changing before a stale executor
+                # enters the transport, while keeping the Turn status running.
+                assert conn.execute("UPDATE turns SET attempt_id=%s WHERE id=%s AND status='running'",
+                                    (uuid4(), turn_id)).rowcount == 1
+        (app.tmp / "release-metric").touch()
+        wait_marker("metric-admission-finished")
+        if fence == "cancel":
+            assert app.history(conversation, "cancelled")["turns"][0]["id"] == turn_id
+        assert upstream.calls == [] and len(app.calls) == 1 and not app.reply_overflow
+        if fence == "owner":
+            deadline = time.monotonic() + 10
+            while "tool WAL event persistence failed (end)" not in app.log_text():
+                assert time.monotonic() < deadline, app.log_text()
+                time.sleep(0.025)
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == []
+            if fence == "owner":
+                assert conn.execute("SELECT status,result FROM investigation_tool_calls WHERE turn_id=%s",
+                                    (turn_id,)).fetchall() == [("running", None)]
+    finally:
+        upstream.close()
 
 
 def test_prometheus_requests_identity_encoding_for_bounded_raw_response() -> None:

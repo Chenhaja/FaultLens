@@ -22,7 +22,7 @@ from faultlens.config import Settings
 # Compatibility aliases; the probe/mapping domains own these advertisements.
 from faultlens.tcp_tls import TCP_TLS_TOOL
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
-from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
+from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
 from faultlens.prompt import referenced_reports
@@ -799,17 +799,9 @@ def execute_prometheus_tool(
         query = None
     else:
         args = _require_keys(arguments, {"query", "mode"}, {"at", "start", "end", "step_seconds"})
-        if not isinstance(args["query"], str) or args["mode"] not in {"instant", "range"}:
-            raise ValueError("Prometheus 查询参数无效")
-        if args["mode"] == "instant":
-            at = _parse_time(args.get("at"))
-            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.query(args["query"], at=at))
-        else:
-            start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
-            if start is None or end is None or not isinstance(args.get("step_seconds"), (int, float)) or isinstance(args.get("step_seconds"), bool):
-                raise ValueError("区间查询参数无效")
-            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.query_range(args["query"], start, end, timedelta(seconds=float(args["step_seconds"]))))
-        target, query = "query", args["query"]
+        request = PrometheusQuery.parse(args)
+        raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: request.execute(adapter))
+        target, query = "query", request.query
     safe, count = policy.process(raw)
     evidence_id, call_record_id = uuid4(), uuid4()
     warnings = safe.get("warnings", []) if isinstance(safe, dict) else []

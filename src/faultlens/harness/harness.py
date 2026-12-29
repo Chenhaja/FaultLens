@@ -5,6 +5,7 @@ import asyncio
 import copy
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
+from uuid import UUID
 
 from faultlens.context.request import ConversationContextPreparer
 from faultlens.model import ModelFailure
@@ -13,6 +14,8 @@ from faultlens.recovery import (
     ReadOnlyReplay, RecoveryDecision, RecoveryFenceLost, RecoveryRefused, RecoverySource, encode_result, plan_recovery,
 )
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
+from faultlens.tool_pipeline import ToolContextFactory, ToolWalRecorder
+from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
 
@@ -51,6 +54,11 @@ class ClaimedTurnInput:
     delivery: ConversationDelivery
     execute_tool: PreparedToolExecutor
     publish_validated: Callable[[str], None] | None = None
+    bind_tool_context: Callable[[UUID | None], ToolContextFactory] | None = None
+    tool_wal: ToolWalRecorder | None = None
+    worker_run_id: str | None = None
+    tool_execution_mode: Callable[[str], ExecutionMode] | None = None
+    tool_concurrency: int = 4
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
@@ -60,6 +68,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     history = await turn.context.load()
     running = history.running_investigation
     selected_investigation_id = running.investigation_id if running is not None else None
+    tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
     prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
     messages = prepared.messages
     sensitive_processed = prepared.sensitive_processed
@@ -95,9 +104,11 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     return TurnInput(
         run=AgentRunInput(
             messages, model_call, tools=prepared.tools, execute_tool=execute_tool,
-            conversation_id=turn.conversation_id, turn_id=turn.turn_id,
+            conversation_id=turn.conversation_id, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
+            tool_context_factory=tool_context, tool_wal=turn.tool_wal,
+            execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
         ),
-        deliver=deliver, turn_id=turn.turn_id,
+        deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
     )
 
 

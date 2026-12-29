@@ -18,10 +18,14 @@ from faultlens.llm.response import prepare_turn_response
 from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
+from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
+from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
+from faultlens.tools.prometheus import PrometheusObservation, PrometheusToolConfig, query_prometheus
 
 
 def assemble_claimed_turn(
@@ -33,8 +37,22 @@ def assemble_claimed_turn(
     publish_validated: Callable[[str], None],
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
-    store = PostgresConversationRepository(pool, conversation_id, UUID(turn_id), attempt_id, worker_run_id)
-    capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id))
+    turn_uuid = UUID(turn_id)
+    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    prometheus = PrometheusToolConfig.configured(settings)
+    observation_tools = {"prometheus_query": partial(query_prometheus, process=policy.process)} if prometheus is not None else {}
+    capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
+
+    def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
+        observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
+                                              worker_run_id, selected_investigation_id)
+
+        def context_for(call: ToolCall) -> AgentToolContext:
+            if call.name == "prometheus_query" and prometheus is not None:
+                return prometheus.context(PrometheusObservation(observation.admit, observation.save_prometheus))
+            return AgentToolContext({}, {}, {})
+
+        return context_for
     connections = {source: url for source, url in (
         ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
     ) if url is not None}
@@ -43,9 +61,8 @@ def assemble_claimed_turn(
         return await asyncio.to_thread(load_verified_service_mappings, pool, connections)
 
     async def execute_tool(call: dict[str, Any]) -> tuple[Any, int]:
-        result = await capability.execute(call)
         try:
-            return policy.process(result)
+            return await capability.execute(call)
         except SensitiveFailure:
             raise ModelFailure("sensitive_processing_failed") from None
 
@@ -76,4 +93,9 @@ def assemble_claimed_turn(
         delivery=store,
         execute_tool=execute_tool,
         publish_validated=publish_validated,
+        bind_tool_context=bind_tool_context,
+        tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
+        worker_run_id=str(worker_run_id),
+        tool_execution_mode=capability.execution_mode,
+        tool_concurrency=getattr(settings, "conversation_concurrency", 4),
     )

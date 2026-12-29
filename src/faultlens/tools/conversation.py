@@ -3,17 +3,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import UUID
 
 from faultlens.model import ModelFailure
-from faultlens.tool_pipeline import BoundToolPipeline, CallState, ToolCall
-from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
+from faultlens.tool_pipeline import BoundToolPipeline, CallState, Executor, ToolCall, normalize_tool_result
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ExecutionMode, ToolRegistry
 
 
 class ConversationTools:
-    def __init__(self, registry: ToolRegistry, read_message: Callable[[UUID, int], dict[str, Any]]) -> None:
+    def __init__(
+        self, registry: ToolRegistry, read_message: Callable[[UUID, int], dict[str, Any]],
+        process: Callable[[Any], tuple[Any, int]], observation_tools: Mapping[str, Executor],
+    ) -> None:
+        self._process = process
+        self._observation_tools = frozenset(observation_tools)
+
         async def ask_user(call: ToolCall) -> Any:
             return registry.get("ask_user").executor(call.arguments, call.call_id)
 
@@ -27,12 +33,16 @@ class ConversationTools:
                 return {"status": "rejected", "error_code": "invalid_message_offset"}
             return await asyncio.to_thread(read_message, source, arguments["offset"])
 
-        # Do not bind protected or data-source tools from the global registry.
-        # Registry entries, model input and retained history cannot supply a binding.
+        # A protected tool needs an explicit scoped executor, never a binding
+        # to the global declaration's legacy executor or to retained history.
         self._pipeline = BoundToolPipeline(registry, CONVERSATION_TOOLSET, {
+            **observation_tools,
             "ask_user": ask_user,
             "read_context_message": read_context_message,
         })
+
+    def execution_mode(self, name: str) -> ExecutionMode:
+        return self._pipeline.execution_mode(name)
 
     def schemas(self) -> list[dict[str, Any]]:
         return [dict(schema) for schema in self._pipeline.schemas()]
@@ -44,10 +54,16 @@ class ConversationTools:
         calls = choice["message"]["tool_calls"]
         for call in calls:
             function = call["function"]
-            name = function["name"]
-            if not self._pipeline.contains(name):
+            if not self._pipeline.contains(function["name"]):
                 raise ModelFailure("unsupported_tool_call")
+        for call in calls:
+            function = call["function"]
+            name = function["name"]
             arguments = json.loads(function["arguments"])
+            if name in self._observation_tools:
+                # A bad observation within an admitted batch is a per-call
+                # failure; it must not suppress a sibling's usable evidence.
+                continue
             try:
                 self._pipeline.validate(name, arguments)
             except ValueError:
@@ -55,10 +71,15 @@ class ConversationTools:
             if name == "ask_user" and (len(calls) != 1 or not all(value.strip() for value in arguments.values())):
                 raise ModelFailure("invalid_tool_arguments")
 
-    async def execute(self, call: dict[str, Any]) -> Any:
-        admitted = await self._pipeline.execute(ToolCall(call["id"], call["name"], call["arguments"]))
+    async def execute(self, call: dict[str, Any]) -> tuple[Any, int]:
+        prepared = ToolCall(call["id"], call["name"], call["arguments"],
+                            context=call.get("context"), identity=call.get("identity"))
+        admitted = await self._pipeline.execute(prepared)
         if admitted.state is CallState.FAILED:
-            # Keep the existing fail-the-Turn contract for infrastructure errors;
-            # domain denials such as an unavailable message remain tool results.
+            if admitted.name in self._observation_tools and admitted.result["error_code"] == "invalid_arguments":
+                return {"status": "failed", "error_code": "invalid_observation_arguments",
+                        "evidence_ids": [], "requeried": False}, 0
+            # Keep the existing fail-the-Turn contract for infrastructure errors.
             raise ModelFailure("turn_execution_failed")
-        return admitted.result
+        safe = admitted.result if admitted.name in self._observation_tools else normalize_tool_result(admitted.result, self._process)
+        return safe.value, safe.redaction_count

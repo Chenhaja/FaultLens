@@ -14,8 +14,10 @@ from faultlens.tool_pipeline import (
     ToolContextFactory,
     ToolWalIdentity,
     ToolWalRecorder,
+    encode_tool_result,
     execute_batch,
 )
+from faultlens.tool_registry import ExecutionMode
 
 
 MAX_MODEL_TURNS = 30
@@ -97,6 +99,8 @@ class AgentRunInput:
     model_turn_start: int = 0
     recovery_count: int = 0
     recovered_tool_work: bool = False
+    execution_mode: Callable[[str], ExecutionMode] | None = None
+    tool_concurrency: int = 4
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -159,12 +163,16 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                             raise ValueError
                     except (TypeError, ValueError, json.JSONDecodeError):
                         return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_arguments")
-                    parsed_calls.append(ToolCall(call_id, function.get("name", ""), arguments))
+                    name = function.get("name", "")
+                    mode = runtime.execution_mode(name) if runtime.execution_mode is not None else ExecutionMode.SERIAL
+                    parsed_calls.append(ToolCall(call_id, name, arguments, mode=mode))
 
                 async def run_tool(call: ToolCall) -> ToolCall:
                     spec: dict[str, Any] = {"id": call.call_id, "name": call.name, "arguments": call.arguments}
                     if call.context is not None:
                         spec["context"] = call.context
+                    if runtime.worker_run_id is not None:
+                        spec["identity"] = call.identity
                     try:
                         result = await runtime.execute_tool(spec)
                     except Exception:
@@ -183,6 +191,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 runtime.messages.append({"content": None, **message})
                 batch = await execute_batch(
                     parsed_calls, lambda call: run_tool(call), runner=run_tool,
+                    concurrency_limit=runtime.tool_concurrency,
                     context_factory=runtime.tool_context_factory,
                     wal=runtime.tool_wal, wal_identity=identity,
                     assistant_content=message.get("content"),
@@ -190,7 +199,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 if any(call.state is CallState.FAILED for call in batch.calls):
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 runtime.messages.extend(
-                    {"role": "tool", "tool_call_id": call.call_id, "content": json.dumps(call.result, ensure_ascii=False)}
+                    {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
                     for call in batch.calls
                 )
                 for call in batch.calls:
