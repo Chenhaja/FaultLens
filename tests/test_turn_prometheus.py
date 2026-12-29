@@ -10,12 +10,13 @@ from threading import local
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
 from faultlens.api import create_app
-from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
 from faultlens.conversations import cancel_turn, history
 from faultlens.harness import run_turn
@@ -27,7 +28,7 @@ from faultlens.tokens import load_tokenizer
 from faultlens.tool_pipeline import ToolWalEventKind
 from faultlens.tool_registry import build_default_registry
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
-from test_conversation_http import Harness, app, runtime_items
+from test_conversation_http import Harness, app, runtime_items, stream_reply
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_prometheus_http import PrometheusFixture, configure_conversation_metric
 from test_turn_recovery import _Interrupted, _assembled, _claimed_turn, _replace_owner
@@ -157,6 +158,99 @@ def _run_batch(pool, batch, **settings):
 
     turn = _claimed(pool, complete, **settings)
     return turn, asyncio.run(run_turn(turn)), requests
+
+
+def test_claimed_turn_delivers_rejected_arguments_and_valid_observation_in_model_order(
+    delivery_db, prometheus, evidence_tokenizer, monkeypatch,
+):
+    simulated_secret = "fixture-private-value"
+    malformed_marker = "do-not-retain-malformed-text"
+    prometheus.payload = {"status": "success", "data": [{"job": "api", "private_field": simulated_secret}]}
+    batch = _batch(
+        ("syntax", "prometheus_discover", {}), ("observe", "prometheus_discover", SERIES),
+        ("array", "prometheus_discover", [malformed_marker]),
+        ("schema", "read_context_message", {"message_id": simulated_secret, "offset": "0"}),
+    )
+    batch["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = '{"query":"' + malformed_marker
+    replies = iter([stream_reply(batch), stream_reply(REPORT)])
+    requests = []
+
+    def model(request):
+        assert request.url.host == "model.invalid"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=httpx.ByteStream(next(replies)))
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr("faultlens.model.httpx.AsyncClient", lambda **opts: original(
+        transport=httpx.MockTransport(model), **opts,
+    ))
+    turn = _claimed(
+        delivery_db, complete_conversation, prometheus_url=prometheus.url, model_name="deepseek-flash",
+        token_counter=evidence_tokenizer, model_url="https://model.invalid/chat/completions", model_timeout=1,
+        model_context_tokens=8320, max_context=65_536, max_response=16_384, sensitive_secrets=(simulated_secret,),
+    )
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.REPORT, result.error_code
+    assert len(requests) == 2 and prometheus.calls == ["/api/v1/series?match%5B%5D=%7Bjob%3D%22api%22%7D"]
+    results = _tool_results(requests[1]["messages"])
+    assert [call_id for call_id, _ in results] == ["syntax", "observe", "array", "schema"]
+    bad_observation = {"status": "failed", "error_code": "invalid_observation_arguments",
+                       "evidence_ids": [], "requeried": False}
+    assert results[0][1] == results[2][1] == bad_observation
+    assert results[1][1]["status"] == "success"
+    assert results[1][1]["data"]["data"] == [{"job": "api", "private_field": "[REDACTED]"}]
+    assert results[3][1] == {"status": "failed", "error_code": "invalid_arguments"}
+    with delivery_db.connection() as conn:
+        wal = conn.execute("SELECT call_id,status,arguments,result FROM investigation_tool_calls "
+                           "WHERE turn_id=%s ORDER BY call_index", (turn.turn_id,)).fetchall()
+        checkpoint = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn.turn_id,)).fetchone()
+    assert [(row["call_id"], row["status"], row["result"]) for row in wal] == [
+        (call_id, "completed" if call_id == "observe" else "failed", outcome) for call_id, outcome in results
+    ]
+    assert wal[1]["arguments"] == SERIES
+    for payload in (requests[1], wal, checkpoint):
+        encoded = json.dumps(payload)
+        assert simulated_secret not in encoded and malformed_marker not in encoded
+
+
+@pytest.mark.parametrize("arguments", ["{malformed", '{"question":" ","missing_information_significance":"scope"}', "{}"])
+def test_claimed_turn_returns_invalid_ask_user_to_model_without_creating_a_handoff(
+    delivery_db, evidence_tokenizer, arguments,
+):
+    batch = _batch(("question", "ask_user", {}))
+    batch["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = arguments
+    turn, result, requests = _run_batch(
+        delivery_db, batch, model_name="deepseek-flash", token_counter=evidence_tokenizer,
+    )
+    assert result.status is AgentRunStatus.NONE and result.question_receipt is None
+    assert len(requests) == 2
+    assert _tool_results(requests[1][0]) == [("question", {"status": "failed", "error_code": "invalid_arguments"})]
+    assert _row(delivery_db, "SELECT status,investigation_id FROM turns WHERE id=%s", (turn.turn_id,)) == {
+        "status": "succeeded", "investigation_id": None,
+    }
+
+
+@pytest.mark.parametrize("violation", ["duplicate-id", "missing-id", "unknown-tool", "mixed-ask-user"])
+def test_claimed_turn_rejects_unrecoverable_tool_batches_before_any_execution(
+    delivery_db, prometheus, evidence_tokenizer, violation,
+):
+    name = {"unknown-tool": "tcp_tls_check", "mixed-ask-user": "ask_user"}.get(violation, "prometheus_discover")
+    batch = _batch(("observe", "prometheus_discover", LABELS), ("unadmitted", name, LABELS))
+    second = batch["choices"][0]["message"]["tool_calls"][1]
+    if violation == "duplicate-id":
+        second["id"] = "observe"
+    if violation == "missing-id":
+        del second["id"]
+    turn, result, requests = _run_batch(
+        delivery_db, batch, prometheus_url=prometheus.url, model_name="deepseek-flash", token_counter=evidence_tokenizer,
+    )
+    assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == {"unknown-tool": "unsupported_tool_call", "mixed-ask-user": "invalid_tool_arguments"}.get(
+        violation, "invalid_model_response",
+    )
+    assert len(requests) == 1 and not prometheus.calls
+    assert _row(delivery_db, "SELECT call_id FROM investigation_tool_calls WHERE turn_id=%s", (turn.turn_id,)) is None
 
 
 def _wait_for_topology(dispatcher):

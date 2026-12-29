@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import UUID
 
 from faultlens.model import ModelFailure
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING
-from faultlens.tool_pipeline import BoundToolPipeline, CallState, Executor, ToolCall, normalize_tool_result
+from faultlens.tool_pipeline import (
+    BoundToolPipeline, CallState, Executor, ToolBatchRejected, ToolCall, invalid_arguments_result, normalize_tool_result,
+)
 from faultlens.tool_registry import CONVERSATION_TOOLSET, ExecutionMode, ToolRegistry
 
 
@@ -24,6 +25,10 @@ class ConversationTools:
         self._submit_mapping = submit_mapping
 
         async def ask_user(call: ToolCall) -> Any:
+            # Admission validated both fields as strings. A blank question or
+            # explanation is a domain rejection, never a question receipt.
+            if any(not value.strip() for value in call.arguments.values()):
+                return invalid_arguments_result()
             return registry.get("ask_user").executor(call.arguments, call.call_id)
 
         async def read_context_message(call: ToolCall) -> Any:
@@ -51,28 +56,15 @@ class ConversationTools:
     def schemas(self) -> list[dict[str, Any]]:
         return [dict(schema) for schema in self._pipeline.schemas()]
 
-    def validate_batch(self, response: dict[str, Any]) -> None:
+    def validate_batch(self, response: dict[str, Any], advertised: frozenset[str]) -> None:
         choice = response["choices"][0]
         if choice["finish_reason"] != "tool_calls":
             return
-        calls = choice["message"]["tool_calls"]
-        for call in calls:
-            function = call["function"]
-            if not self._pipeline.contains(function["name"]):
-                raise ModelFailure("unsupported_tool_call")
-        for call in calls:
-            function = call["function"]
-            name = function["name"]
-            if name in self._observation_tools or name == SUBMIT_SERVICE_MAPPING:
-                # Per-call input errors must not suppress independent siblings.
-                continue
-            arguments = json.loads(function["arguments"])
-            try:
-                self._pipeline.validate(name, arguments)
-            except ValueError:
-                raise ModelFailure("invalid_tool_arguments") from None
-            if name == "ask_user" and (len(calls) != 1 or not all(value.strip() for value in arguments.values())):
-                raise ModelFailure("invalid_tool_arguments")
+        names = [call["function"]["name"] for call in choice["message"]["tool_calls"]]
+        try:
+            self._pipeline.validate_batch_names(names, advertised, singleton=frozenset({"ask_user"}))
+        except ToolBatchRejected as exc:
+            raise ModelFailure(str(exc)) from None
 
     async def execute(self, call: dict[str, Any]) -> tuple[Any, int]:
         prepared = ToolCall(call["id"], call["name"], call["arguments"],
@@ -89,6 +81,7 @@ class ConversationTools:
                     rejected = await self._submit_mapping(admitted)
                     safe = normalize_tool_result(rejected, self._process)
                     return safe.value, safe.redaction_count
+                return admitted.result, 0
             # Keep the existing fail-the-Turn contract for infrastructure errors.
             raise ModelFailure("turn_execution_failed")
         safe = admitted.result if admitted.name in self._observation_tools else normalize_tool_result(admitted.result, self._process)

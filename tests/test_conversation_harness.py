@@ -146,7 +146,6 @@ def _run_claimed_tool_turn(turn, *replies):
     ("tcp_tls_check", {"authorization_id": "retained"}, "unsupported_tool_call"),
     ("ask_user", {"question": "Which region?", "missing_information_significance": "Limits scope"},
      "invalid_tool_arguments"),
-    ("read_context_message", {"message_id": "bad sibling", "offset": "0"}, "invalid_tool_arguments"),
 ])
 def test_claimed_turn_rejects_the_whole_unadmitted_batch(name, arguments, error):
     class UnusedPool:

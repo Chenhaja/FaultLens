@@ -1550,7 +1550,6 @@ def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winne
     ("create_investigation", {"question": "哪项服务？", "scope": "用户陈述"}, "unsupported_tool_call"),
     ("http_health_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),
     ("tcp_tls_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),
-    ("ask_user", {"question": " ", "missing_information_significance": "需要限定范围。"}, "invalid_tool_arguments"),
 ])
 def test_conversation_turn_rejects_unadmitted_tool_without_extra_model_call(
     app: Harness, name: str, arguments: dict[str, Any], error: str,
