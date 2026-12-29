@@ -66,9 +66,10 @@ class ClaimedTurnInput:
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     frontier = turn.recovery_frontier
-    # The first request may be a summarization, or this may be a caller with
-    # an older frontier. Until proven absent, invalidate before either.
-    frontier_may_exist = frontier is not None
+    history = await turn.context.load()
+    # Reuse the initial context read's claim-scoped absence proof; an adapter
+    # that cannot prove absence still has to invalidate before any model work.
+    frontier_may_exist = frontier is not None and not history.recovery_frontier_absent
 
     async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
         nonlocal frontier_may_exist
@@ -85,7 +86,6 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             frontier_may_exist = False
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
 
-    history = await turn.context.load()
     running = history.running_investigation
     selected_investigation_id = running.investigation_id if running is not None else None
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None

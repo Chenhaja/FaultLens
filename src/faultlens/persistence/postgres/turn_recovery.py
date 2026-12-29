@@ -16,6 +16,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
 from faultlens.prometheus import PrometheusQuery
+from faultlens.prompt import request_context_message
 from faultlens.recovery import (
     RecoveryCall, RecoveryClaim, RecoveryFenceLost, RecoveryFrontier, RecoveryRefused, RecoverySnapshot, ToolReceipt,
     encode_result,
@@ -29,6 +30,20 @@ _MAX_BATCH_CALLS = 8
 _MAX_OBSERVATION_BYTES = 1024 * 1024
 _MAX_ARGUMENT_BYTES = 8 * 1024
 _SUPPORTED_TOOL = "prometheus_query"
+_EMPTY_REQUEST_CONTEXT = request_context_message([])
+
+
+def _single_input_request(messages: list[dict[str, Any]]) -> bool:
+    # Persist only the fresh conversation shape: system instructions, the
+    # empty runtime envelope, this Turn's user input, and the admitted batch.
+    # Neither model role alone nor a missing `tool` role excludes report text,
+    # referenced reports, summaries, or other independently retained material.
+    prefix = messages[:-1]
+    first_dialogue = next((i for i, message in enumerate(prefix) if message.get("role") != "system"), 0)
+    dialogue = prefix[first_dialogue:]
+    return (first_dialogue > 0 and len(dialogue) == 2 and dialogue[0] == _EMPTY_REQUEST_CONTEXT
+            and dialogue[1].get("role") == "user" and isinstance(dialogue[1].get("content"), str)
+            and set(dialogue[1]) == {"role", "content"})
 
 
 def _bounded_json(value: Any, limit: int) -> bool:
@@ -164,7 +179,7 @@ class PostgresTurnRecovery:
         # False certifies no write was attempted. True can mean an ambiguous
         # commit; require a fenced invalidation even after a returned PG error.
         try:
-            if (not _prometheus_batch(messages) or any(message.get("role") == "tool" for message in messages[:-1])
+            if (not _prometheus_batch(messages) or not _single_input_request(messages)
                     or not _bounded_json(messages, _MAX_FRONTIER_BYTES)):
                 return False
         except (ValueError, TypeError, RecursionError):
@@ -251,9 +266,8 @@ class PostgresTurnRecovery:
         selected = authority["selected_investigation_id"]
         selected = UUID(selected) if selected is not None else None
         messages = authority["messages"]
-        if not _prometheus_batch(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES):
-            raise RecoveryRefused
-        if (any(message.get("role") == "tool" for message in messages[:-1])
+        if (not _prometheus_batch(messages) or not _single_input_request(messages)
+                or not _bounded_json(messages, _MAX_FRONTIER_BYTES)
                 or not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"], selected)):
             raise RecoveryRefused
         # Only the final assistant message can supply calls for this frontier.
