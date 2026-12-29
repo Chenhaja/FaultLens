@@ -130,11 +130,8 @@ def deliver_turn(
     """
     investigation_id: UUID | None = None
     content = result.assistant_content if result.assistant_content.strip() else ""
-    failure_notice = None
     if result.status is AgentRunStatus.FAILED:
         content = ""
-        if not result.preserve_checkpoint:
-            failure_notice = result.failure_assistant_content
     # The notice belongs to the conversation and checkpoint, not a model response.
     legacy_response = (
         dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
@@ -235,7 +232,7 @@ def deliver_turn(
                 )
 
             assistant_id: UUID | None = None
-            assistant_body = failure_notice or content
+            assistant_body = result.failure_notice or content
             if assistant_body:
                 assistant_id = uuid4()
                 conn.execute(

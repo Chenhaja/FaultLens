@@ -322,6 +322,7 @@ def test_failed_report_compensation_appends_an_assistant_notice_without_deliveri
     assert result.model_turn == 1
     assert [tools for _, tools in requests] == [[], []]
     notice = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
+    assert result.failure_message == notice
     assistant = {"role": "assistant", "content": notice}
     assert messages == [{"role": "user", "content": "Continue the investigation"}, assistant]
     conversation_history = history(delivery_db, conversation)
@@ -812,7 +813,7 @@ def test_cancellation_of_claimed_continuation_keeps_history_and_fences_late_deli
 
     if result_type == "compensation-failure":
         late = AgentRunResult(AgentRunStatus.FAILED, error_code="handoff_failed",
-                              failure_assistant_content="The late failure notice cannot be delivered")
+                              failure_message="The late failure notice cannot be delivered")
     else:
         late = AgentRunResult(AgentRunStatus.REPORT, report="The late report cannot be delivered")
     assert deliver_turn(delivery_db, conversation, continuation, [], late,
@@ -1184,6 +1185,25 @@ def test_claimed_turn_failure_uses_legacy_safe_history_text(delivery_db) -> None
     assert _row(delivery_db, "SELECT status,error_code,error_message FROM turns WHERE id=%s", (turn_id,)) == {
         "status": "failed", "error_code": "model_timeout", "error_message": "处理失败，未保存助手回答（model_timeout）",
     }
+
+
+def test_failed_turn_preserves_checkpoint_without_delivering_failure_notice(delivery_db) -> None:
+    conversation, _, turn = _seed_turn(delivery_db)
+    checkpoint = [{"role": "user", "content": "Original checkpoint"}]
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE turns SET turn_checkpoint=%s,model_turn=1 WHERE id=%s", (Jsonb(checkpoint), turn))
+
+    result = AgentRunResult(
+        AgentRunStatus.FAILED, error_code="handoff_failed", model_turn=2,
+        failure_message="Report compensation was undeliverable", preserve_checkpoint=True,
+    )
+    messages = [{"role": "user", "content": "Unsaved checkpoint"}]
+
+    assert deliver_turn(delivery_db, conversation, turn, messages, result) is None
+    assert _row(delivery_db, "SELECT status,assistant_message_id,turn_checkpoint,model_turn FROM turns WHERE id=%s", (turn,)) == {
+        "status": "failed", "assistant_message_id": None, "turn_checkpoint": checkpoint, "model_turn": 1,
+    }
+    assert [message["role"] for message in history(delivery_db, conversation)["messages"]] == ["user"]
 
 
 def test_view_preserves_legacy_origin_when_a_failed_turn_is_linked(delivery_db) -> None:

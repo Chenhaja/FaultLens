@@ -191,6 +191,10 @@ def test_empty_handoff_fails_without_another_retry() -> None:
     result = asyncio.run(react_loop(AgentRunInput([], model)))
 
     assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "handoff_failed"
+    assert result.failure_message
+    assert result.failure_notice == result.failure_message
+    assert result.assistant_content == ""
     assert calls == 2
 
 
@@ -268,6 +272,7 @@ def test_tools_returned_when_tools_are_disabled_are_protocol_errors_without_exec
 
     assert result.status is AgentRunStatus.FAILED
     assert result.error_code == "tools_returned_when_disabled"
+    assert result.failure_notice is result.failure_message is None
     assert requested == [[]]
     assert executed == []
 
