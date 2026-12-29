@@ -187,6 +187,36 @@ def test_earlier_round_of_current_turn_proves_exact_identifier_and_mixed_batch_s
     assert investigation_view(delivery_db, investigation_id)["status"] == "completed"
 
 
+def test_prometheus_label_values_snapshot_matches_the_exact_label(delivery_db):
+    evidence_id = str(uuid4())
+    connection = "https://prometheus.invalid"
+    calls, receipts = [], []
+
+    async def model(_settings, messages, *, tools):
+        calls.append(tools)
+        if len(calls) == 1:
+            return _batch(_call("control", MAPPING))
+        if len(calls) == 2:
+            assertion = {**MAPPING, "source": "prometheus", "status": "verified", "evidence_id": evidence_id}
+            return _batch(_call("wrong", {**assertion, "query_identifier": "app-extra"}), _call("exact", assertion))
+        assert len(calls) == 3
+        receipts.append(_tool_results(messages))
+        return _answer()
+
+    turn = _claim(delivery_db, model, prometheus_url=connection, prometheus_username=None,
+                  prometheus_password=None, prometheus_bearer_token=None, prometheus_timeout=1,
+                  prometheus_max_response=2048, prometheus_max_points=10)
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,connection_id,"
+                     "completeness,value,acquisition_succeeded) "
+                     "VALUES (%s,%s,%s,1,'prior-discovery','prometheus','label_values:app',%s,'complete','{}',true)",
+                     (evidence_id, turn.conversation_id, turn.turn_id, connection))
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.NONE
+    result, = receipts
+    assert result["wrong"] == {"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}
+    assert result["exact"]["mapping_status"] == "verified"
+
+
 def test_mapping_only_can_use_prior_successful_formal_link_without_closing_investigation(delivery_db, loki):
     loki.payload = {"status": "success", "data": ["checkout"]}
     evidence_ids, receipts = [], []
@@ -336,28 +366,54 @@ def test_ineligible_observation_cannot_prove_verified_or_explicit_candidate(deli
     assert not tempo.calls
 
 
-def test_only_canonical_mapping_defers_bad_wire_arguments(delivery_db, monkeypatch):
+@pytest.mark.parametrize("wire_arguments", [b"{broken-input", b"{broken-input\\ud800"])
+def test_only_canonical_mapping_defers_bad_wire_arguments(delivery_db, monkeypatch, wire_arguments):
     bad = _call("bad", {})
-    bad["function"]["arguments"] = "{broken-input"
-    replies = iter([_batch(bad, _call("good", MAPPING)), _answer()])
+    bad["function"]["arguments"] = "deferred-bad-argument-placeholder"
+    replies = iter([
+        stream_reply(_batch(bad, _call("good", {**MAPPING, "uncertainty": "private assertion"})))
+        .replace(b"deferred-bad-argument-placeholder", wire_arguments),
+        stream_reply(_answer()),
+    ])
     requests = []
 
     def upstream(request):
         requests.append(json.loads(request.content))
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                              stream=httpx.ByteStream(stream_reply(next(replies))))
+                              stream=httpx.ByteStream(next(replies)))
 
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **opts: original(transport=httpx.MockTransport(upstream), **opts))
     turn = _claim(delivery_db, complete_conversation, allow_egress=True,
                   model_url="https://model.invalid/chat/completions", model_timeout=1, max_response=16_384,
-                  model_context_tokens=8320)
+                  model_context_tokens=8320, sensitive_secrets=("private assertion",))
     assert asyncio.run(run_turn(turn)).status is AgentRunStatus.NONE
     assert len(requests) == 2
     results = _tool_results(requests[-1]["messages"])
     assert results["bad"] == {"status": "rejected", "error_code": "invalid_service_mapping_arguments"}
     assert results["good"]["status"] == "saved"
     assert "broken-input" not in json.dumps(requests[-1])
+    assert "private assertion" not in json.dumps(requests[-1])
+    with delivery_db.connection() as conn:
+        version, = list_mappings(conn, connection_id=LOKI, scope=None)
+    assert version["uncertainty"] == "[REDACTED]"
+
+
+def test_malformed_mapping_with_unprocessable_sensitive_field_fails_closed(delivery_db):
+    requests = []
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        bad = _call("bad", {})
+        bad["function"]["arguments"] = '{"private_field":"malformed'
+        return _batch(bad, _call("good", MAPPING))
+
+    turn = _claim(delivery_db, model, sensitive_fields=("private_field",))
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "sensitive_processing_failed"
+    assert len(requests) == 1
+    with delivery_db.connection() as conn:
+        assert list_mappings(conn, connection_id=LOKI, scope=None) == []
 
 
 @pytest.mark.parametrize("restriction", ["unlinked", "audit-only", "other-conversation", "unattested", "legacy"])

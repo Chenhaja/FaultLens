@@ -108,7 +108,7 @@ class PostgresTurnServiceMapping:
               AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
               AND (e.target=%s OR e.query=%s
                    OR (e.source='tempo' AND e.target='trace:' || %s)
-                   OR (e.source='loki' AND e.target='label_values:' || %s))
+                   OR (e.source IN ('loki','prometheus') AND e.target='label_values:' || %s))
               AND ((e.turn_id=%s AND e.model_turn<%s) OR EXISTS (
                   SELECT 1 FROM investigation_turns link
                   JOIN turns prior ON (prior.conversation_id,prior.id)=(link.conversation_id,link.turn_id)

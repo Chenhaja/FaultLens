@@ -30,12 +30,13 @@ def prepare_turn_response(
 def _prepare_deferred_arguments(function: dict[str, Any]) -> None:
     raw = function["arguments"]
     try:
+        raw.encode("utf-8")  # The raw assistant arguments string must also round-trip.
         arguments = json.loads(raw)
-        if not isinstance(arguments, dict):
+        if "\x00" in raw or not isinstance(arguments, dict):
             raise ValueError
         encode_tool_result(arguments)
     except (ValueError, RecursionError):
         # Keep the assistant/tool protocol replayable and the call distinct
         # without persisting malformed text. The tool schema rejects this key.
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
         function["arguments"] = json.dumps({"": digest})

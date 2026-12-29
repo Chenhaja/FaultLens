@@ -378,12 +378,12 @@ import sys
 supervise([sys.executable, "-s", "-c", ''' + repr('''
 import os
 from faultlens import worker
-original = worker.complete
+original = worker.complete_conversation
 async def crash(*args, **kwargs):
     """只在本测试授权的进程完成真实替身调用后崩溃。"""
     await original(*args, **kwargs)
     os._exit(71)
-worker.complete = crash
+worker.complete_conversation = crash
 worker.main()
 ''') + '''])
 '''])
@@ -495,7 +495,7 @@ worker.save_fragment = crash
     elif window == "calling":
         app.delay = 1
         code += '''
-original_complete = worker.complete
+original_complete = worker.complete_conversation
 async def crash(*args, **kwargs):
     """真实 HTTP 请求在途且未返回时只退出本测试进程。"""
     async def exit_later():
@@ -504,7 +504,7 @@ async def crash(*args, **kwargs):
         os._exit(73)
     asyncio.create_task(exit_later())
     return await original_complete(*args, **kwargs)
-worker.complete = crash
+worker.complete_conversation = crash
 '''
     elif window == "success_uncommitted":
         code += '''
@@ -720,7 +720,7 @@ def test_cancelled_inflight_crash_settles_only_after_wait(app: Harness) -> None:
 import asyncio, os
 from pathlib import Path
 from faultlens import worker
-original = worker.complete
+original = worker.complete_conversation
 async def crash_on_cancel(*args, **kwargs):
     """取消已到达本地调用，但退出证明前故意保留执行者。"""
     try:
@@ -730,7 +730,7 @@ async def crash_on_cancel(*args, **kwargs):
         while not Path(RELEASE).exists():
             await asyncio.sleep(0.02)
         os._exit(80)
-worker.complete = crash_on_cancel
+worker.complete_conversation = crash_on_cancel
 worker.main()
 '''.replace("MARKER", repr(str(marker))).replace("RELEASE", repr(str(release)))
     process = supervised(app, code)
@@ -884,14 +884,14 @@ def test_postgres_guard_disconnect_and_heartbeat_loss_are_not_death(app: Harness
     child = ONCE + '''
 import asyncio
 from pathlib import Path
-original = worker.complete
+original = worker.complete_conversation
 async def barrier(*args, **kwargs):
     """模型调用前保持本任务执行者存活，直到测试释放。"""
     Path(STARTED).touch()
     while not Path(RELEASE).exists():
         await asyncio.sleep(0.02)
     return await original(*args, **kwargs)
-worker.complete = barrier
+worker.complete_conversation = barrier
 worker.main()
 '''.replace("STARTED", repr(str(started))).replace("RELEASE", repr(str(release)))
     app.spawn("guard-disconnect-supervisor", ["-c", '''

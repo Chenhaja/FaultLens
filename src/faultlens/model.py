@@ -114,6 +114,7 @@ def validate_response(
     if message.get("role") != "assistant":
         raise _invalid_response("message_structure")
     empty_prose = False
+    envelope = result
     if choice.get("finish_reason") == "stop":
         if calls:
             raise _invalid_response("tool_structure")
@@ -126,6 +127,7 @@ def validate_response(
         if not isinstance(calls, list) or not calls:
             raise _invalid_response("tool_structure")
         identifiers: set[str] = set()
+        checked_calls: list[dict[str, Any]] = []
         for call in calls:
             if not isinstance(call, dict) or call.get("type") != "function" or not isinstance(call.get("id"), str) or not call["id"] or call["id"] in identifiers:
                 raise _invalid_response("tool_structure")
@@ -134,13 +136,19 @@ def validate_response(
             if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not function["name"] or not isinstance(function.get("arguments"), str):
                 raise _invalid_response("tool_structure")
             if function["name"] in defer_tool_arguments:
+                # Validate every other field in the original envelope. Leave this
+                # text for the caller's sensitive processing and per-call parser.
+                checked_calls.append({**call, "function": {**function, "arguments": ""}})
                 continue
+            checked_calls.append(call)
             try:
                 arguments = json.loads(function["arguments"])
             except ValueError:
                 raise _invalid_response("tool_arguments") from None
             if not isinstance(arguments, dict):
                 raise _invalid_response("tool_arguments")
+        if defer_tool_arguments:
+            envelope = {**result, "choices": [{**choice, "message": {**message, "tool_calls": checked_calls}}]}
     if message.get("function_call") or message.get("refusal"):
         raise _invalid_response("unsupported_delta")
 
@@ -157,8 +165,8 @@ def validate_response(
                 check_text(child, depth + 1)
 
     try:
-        check_text(result)
-        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        check_text(envelope)
+        json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError):
         raise _invalid_response("unsafe_text") from None
     if empty_prose:
@@ -202,7 +210,10 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     except Exception:
         logger.exception("模型调用发生非预期故障", extra={"event": "model_failed", "error_code": "internal_error"})
         raise
-    logger.info("模型完整响应校验完成", extra={"event": "model_completed", "count": 1, "duration_ms": round((time.monotonic()-started)*1000), "output_bytes": len(json.dumps(result, ensure_ascii=False).encode())})
+    # A deferred argument can contain an unpaired surrogate. Count the decoded
+    # response safely without logging or modifying the text that policy sees.
+    output_bytes = len(json.dumps(result, ensure_ascii=False).encode("utf-8", errors="surrogatepass"))
+    logger.info("模型完整响应校验完成", extra={"event": "model_completed", "count": 1, "duration_ms": round((time.monotonic()-started)*1000), "output_bytes": output_bytes})
     return result
 
 
