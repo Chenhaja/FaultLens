@@ -86,6 +86,9 @@ class RecoverySnapshot:
     wal: tuple[ToolReceipt, ...] = ()
     domain_receipts: tuple[ToolReceipt, ...] = ()
     frontier: RecoveryFrontier | None = None
+    # An adapter may classify an already-proved request without dispatch. This
+    # is not an execution receipt and supplies no authority to replay anything.
+    reject_replay: Callable[[RecoveryCall], dict[str, Any] | None] | None = None
 
 
 class RecoveryFrontierWriter(Protocol):
@@ -119,6 +122,7 @@ ReadOnlyReplay = Callable[[RecoveryCall], Awaitable[Any]]
 
 class RecoveryDecision(Enum):
     REUSE = "reuse"
+    REJECT = "reject"
     REREAD = "reread"
     UNKNOWN = "unknown"
     CANNOT_CONTINUE = "cannot_continue"
@@ -218,8 +222,8 @@ def plan_recovery(
         if call.tool_name in {"ask_user", "create_investigation"}:
             raise RecoveryRefused
         probe = call.tool_name in _ACTIVE_PROBES
+        wal_receipt = wal.get(call.call_id)
         if frontier.proof_id is not None:
-            wal_receipt = wal.get(call.call_id)
             if wal_receipt is not None and isinstance(wal_receipt.result, dict):
                 if (wal_receipt.state == "failed" and wal_receipt.result ==
                         {"status": "failed", "error_code": "tool_execution_failed"}):
@@ -251,9 +255,16 @@ def plan_recovery(
             decision, result = RecoveryDecision.REUSE, terminal[0].result
         elif call.tool_name in _READ_ONLY_OBSERVATIONS:
             decision, result = RecoveryDecision.UNKNOWN, {"status": "unknown", "error_code": "tool_outcome_unknown"}
-            if reread_available and call.tool_name in replay:
-                decision, result = RecoveryDecision.REREAD, None
-                reread_available = False
+            if call.tool_name in replay:
+                rejection = (snapshot.reject_replay(call) if (
+                    frontier.proof_id is not None and snapshot.reject_replay is not None
+                    and (wal_receipt is None or wal_receipt.state in {"pending", "running"})
+                ) else None)
+                if rejection is not None:
+                    decision, result = RecoveryDecision.REJECT, rejection
+                elif reread_available:
+                    decision, result = RecoveryDecision.REREAD, None
+                    reread_available = False
         else:
             decision, result = RecoveryDecision.CANNOT_CONTINUE, None
         encode_result(result)

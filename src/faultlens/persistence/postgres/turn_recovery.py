@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -147,6 +147,12 @@ class PostgresTurnRecovery:
     # The caller supplies this from current admitted settings, never from the
     # saved model request or evidence. None means unavailable/egress denied.
     prometheus_connection_id: str | None = None
+    prometheus_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+
+    def _reject_replay(self, call: RecoveryCall) -> dict[str, Any] | None:
+        if call.tool_name == _SUPPORTED_TOOL and self.prometheus_argument_rejection is not None:
+            return self.prometheus_argument_rejection(call.arguments)
+        return None
 
     def _lock_claim(self, conn: Any, *, recovered: bool = True) -> Any:
         # Match delivery/observation lock order; never span external I/O.
@@ -263,7 +269,7 @@ class PostgresTurnRecovery:
                          row["tool_name"], row["arguments"]), row["status"], row["result"], row["call_index"],
         ) for row in rows)
         return RecoverySnapshot(claim, prior["turn_checkpoint"] if prior else None, current["turn_checkpoint"],
-                                wal, receipts, frontier)
+                                wal, receipts, frontier, reject_replay=self._reject_replay)
 
     def _load_frontier(
         self, conn: Any, current: Any, claim: RecoveryClaim,

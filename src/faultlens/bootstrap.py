@@ -37,7 +37,7 @@ from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess, ObservationDenied
-from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.prometheus import PrometheusToolConfig, prometheus_argument_rejection, query_prometheus
 from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
@@ -199,10 +199,23 @@ def assemble_claimed_turn(
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
                               connections=connections)
 
+    def recovered_body_is_safe(body: Any) -> bool:
+        try:
+            return bool(policy.process(body)[0] == body)
+        except SensitiveFailure:
+            return False
+
+    def reject_prometheus_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = prometheus_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
     recovery = PostgresTurnRecovery(
         pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
         prometheus_connection_id=(settings.prometheus_url
                                   if settings.prometheus_url is not None and settings.allow_egress else None),
+        prometheus_argument_rejection=reject_prometheus_arguments if recovering else None,
     )
 
     async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
@@ -218,13 +231,9 @@ def assemble_claimed_turn(
         # Refuse proofs whose saved model-visible material is no longer safe
         # under current deployment rules; rewriting could change call identity.
         assert snapshot.frontier is not None
-        try:
-            for body in (snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)]):
-                if policy.process(body)[0] != body:
-                    return False
-        except SensitiveFailure:
-            return False
-        return True
+        return all(recovered_body_is_safe(body) for body in (
+            snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)],
+        ))
 
     def check_recovery_model_admission(snapshot: RecoverySnapshot) -> None:
         conn = gate.admission_connection
