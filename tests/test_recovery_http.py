@@ -363,16 +363,17 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         release_second.set()
 
 
-@pytest.mark.parametrize(("crash_window", "invalid_sibling"), [
-    pytest.param("before-end", False, id="valid-batch"),
-    pytest.param("before-end", True, id="invalid-sibling"),
-    pytest.param("before-start", False, id="before-wal-start"),
-    pytest.param("before-running", False, id="before-wal-running"),
+@pytest.mark.parametrize(("crash_window", "invalid_sibling", "later_same_query"), [
+    pytest.param("before-end", False, False, id="valid-batch"),
+    pytest.param("before-end", False, True, id="later-same-query"),
+    pytest.param("before-end", True, False, id="invalid-sibling"),
+    pytest.param("before-start", False, False, id="before-wal-start"),
+    pytest.param("before-running", False, False, id="before-wal-running"),
 ])
 def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
-    app: Harness, crash_window: str, invalid_sibling: bool,
+    app: Harness, crash_window: str, invalid_sibling: bool, later_same_query: bool,
 ) -> None:
-    """Resume the original batch across gaps before WAL Start, Running, or End."""
+    """Resume the original batch without reusing its receipt for a new call."""
     from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
 
     before_start = crash_window == "before-start"
@@ -391,9 +392,21 @@ def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
             calls.insert(1, rejected)
         calls.extend(conversation_metric_reply(query="scrape_duration_seconds", call_id="unknown")["choices"][0]["message"]["tool_calls"])
         report = "已续接原轮次的指标观察。"
-        app.replies = [first, {"choices": [{"finish_reason": "stop", "message": {
+        app.replies = [first]
+        if later_same_query:
+            # Ask for the same observation as "saved", but in a new model round.
+            app.replies.append(conversation_metric_reply(query="up", call_id="later"))
+            sample_values = iter(("0", "1", "2"))
+
+            def observation() -> tuple[int, dict[str, Any]]:
+                return 200, {"status": "success", "data": {"resultType": "vector", "result": [{
+                    "metric": {"job": "api"}, "value": [1700000000, next(sample_values, "-1")],
+                }]}}
+
+            upstream.reply = observation
+        app.replies.append({"choices": [{"finish_reason": "stop", "message": {
             "role": "assistant", "content": report,
-        }}]}]
+        }}]})
         app.start()
         conversation = app.create()
         question = "请读取 Prometheus 指标"
@@ -531,8 +544,12 @@ worker.main()
             ("user", question), ("assistant", report),
         ]
         assert queue_jobs(app) == [{**job, "status": "succeeded"}]
-        assert len(app.calls) == 2 and not app.reply_overflow
-        assert upstream.calls == [*original_requests, "/api/v1/query?query=process_start_time_seconds"]
+        model_turns = 3 if later_same_query else 2
+        assert len(app.calls) == model_turns and not app.reply_overflow
+        expected_requests = [*original_requests, "/api/v1/query?query=process_start_time_seconds"]
+        if later_same_query:
+            expected_requests.append("/api/v1/query?query=up")
+        assert upstream.calls == expected_requests
         resumed = app.calls[1]["body"]["messages"]
         assert [message["tool_calls"] for message in resumed if message.get("tool_calls")] == [calls]
         results = [(message["tool_call_id"], json.loads(message["content"]))
@@ -550,6 +567,27 @@ worker.main()
             assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
             assert fresh_id != saved_id
         assert by_id["unknown"] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        if later_same_query:
+            final_input = app.calls[2]["body"]["messages"]
+            _, later_batch = [message["tool_calls"] for message in final_input if message.get("tool_calls")]
+            assert later_batch == [{**calls[0], "id": "later"}]
+            later_tool = final_input[-1]
+            assert (later_tool["role"], later_tool["tool_call_id"]) == ("tool", "later")
+            later = json.loads(later_tool["content"])
+            assert later["status"] == "success" and "recovery_observation" not in later
+            later_id, = later["evidence_ids"]
+            evidence = ((saved_id, saved, "0"), (fresh_id, refreshed, "1"), (later_id, later, "2"))
+            assert len({identifier for identifier, _, _ in evidence}) == 3
+            root = f"/api/investigations/{turn['investigation_id']}/evidence"
+            listing = app.client.get(root)
+            assert listing.status_code == 200, listing.text
+            assert {card["id"] for card in listing.json()["evidence"]} == {saved_id, fresh_id, later_id}
+            for identifier, payload, value in evidence:
+                sample = {"metric": {"job": "api"}, "value": [1700000000, value]}
+                assert payload["data"]["data"]["result"] == [sample]
+                snapshot = app.client.get(f"{root}/{identifier}")
+                assert snapshot.status_code == 200, snapshot.text
+                assert snapshot.json()["value"]["data"]["result"] == [sample]
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             if not has_saved:
                 assert conn.execute(
@@ -561,7 +599,7 @@ worker.main()
                 (turn_id,),
             ).fetchone()
         assert owner is not None and owner[0] != dead
-        assert owner[1:] == (dead, 1, 2, None, job["id"])
+        assert owner[1:] == (dead, 1, model_turns, None, job["id"])
     finally:
         upstream.close()
 
