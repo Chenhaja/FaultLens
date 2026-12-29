@@ -363,23 +363,27 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         release_second.set()
 
 
-@pytest.mark.parametrize(("before_start", "invalid_sibling"), [
-    pytest.param(False, False, id="valid-batch"),
-    pytest.param(False, True, id="invalid-sibling"),
-    pytest.param(True, False, id="before-wal-start"),
+@pytest.mark.parametrize(("crash_window", "invalid_sibling"), [
+    pytest.param("before-end", False, id="valid-batch"),
+    pytest.param("before-end", True, id="invalid-sibling"),
+    pytest.param("before-start", False, id="before-wal-start"),
+    pytest.param("before-running", False, id="before-wal-running"),
 ])
 def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
-    app: Harness, before_start: bool, invalid_sibling: bool,
+    app: Harness, crash_window: str, invalid_sibling: bool,
 ) -> None:
-    """Resume the original batch with no WAL Start or a committed observation but no WAL End."""
+    """Resume the original batch across gaps before WAL Start, Running, or End."""
     from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
 
+    before_start = crash_window == "before-start"
+    before_running = crash_window == "before-running"
+    has_saved = crash_window == "before-end"
     upstream = PrometheusFixture()
     try:
         configure_conversation_metric(app, upstream)
         first = conversation_metric_reply(query="process_start_time_seconds", call_id="refresh")
         calls = first["choices"][0]["message"]["tool_calls"]
-        if not before_start:
+        if has_saved:
             calls[:0] = conversation_metric_reply(query="up", call_id="saved")["choices"][0]["message"]["tool_calls"]
         if invalid_sibling:
             rejected = conversation_metric_reply(query="never-send", call_id="rejected")["choices"][0]["message"]["tool_calls"][0]
@@ -398,8 +402,36 @@ def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
         turn_id = response.json()["id"]
         job, = queue_jobs(app)
         assert job["status"] == "todo"
-        ready, release = app.tmp / "before-wal-start", app.tmp / "release-wal-start"
-        crash = f'''
+        ready, release = app.tmp / "wal-writer-ready", app.tmp / "release-wal-writer"
+        # At the Running gap, bound real adapter entries even on a regression:
+        # one model call per child, and no source I/O until replacement.
+        bounded_worker = '''
+import os
+from threading import Lock
+from faultlens import bootstrap
+from faultlens.prometheus import PrometheusAdapter
+
+model, request = bootstrap.complete, PrometheusAdapter._request
+model_used = False
+source_slots = 1
+source_lock = Lock()
+async def one_model(*args, **kwargs):
+    global model_used
+    if model_used:
+        os._exit(76)
+    model_used = True
+    return await model(*args, **kwargs)
+def bounded_request(*args, **kwargs):
+    global source_slots
+    with source_lock:
+        if not source_slots:
+            os._exit(76)
+        source_slots -= 1
+    return request(*args, **kwargs)
+bootstrap.complete = one_model
+PrometheusAdapter._request = bounded_request
+''' if before_running else ""
+        crash = bounded_worker + ("source_slots = 0\n" if before_running else "") + f'''
 import os, time
 from pathlib import Path
 from faultlens import bootstrap, worker
@@ -417,9 +449,12 @@ worker.assemble_claimed_turn = assemble_original
 
 original = bootstrap.record_tool_wal
 def crash_at_wal(pool, event, *, attempt_id):
-    if {before_start!r} and event.kind is ToolWalEventKind.START:
-        # The live child has reached the real Start writer after the frontier
-        # commit. Let the test inspect its state before the supervisor runs.
+    if ({before_start!r} and event.kind is ToolWalEventKind.START) or (
+        {before_running!r} and event.kind is ToolWalEventKind.RUNNING and event.identity.call_id == "refresh"
+    ):
+        # Pause before forwarding the selected event to the real WAL writer.
+        # At Running, the real batch Start has already committed;
+        # serial execution prevents a sibling from reaching source dispatch.
         Path({str(ready)!r}).touch()
         deadline = time.monotonic() + 20
         while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
@@ -432,7 +467,7 @@ bootstrap.record_tool_wal = crash_at_wal
 worker.main()
 '''
         process = supervised(app, crash)
-        if before_start:
+        if not has_saved:
             try:
                 wait_marker(ready)
                 assert process.poll() is None
@@ -445,9 +480,20 @@ worker.main()
                     ).fetchone()
                     assert frontier["model_turn"] == 1 and frontier["committed_evidence_ids"] == []
                     assert frontier["messages"][-1]["tool_calls"] == calls
-                    assert conn.execute(
-                        "SELECT 1 FROM investigation_tool_calls WHERE turn_id=%s", (turn_id,),
-                    ).fetchone() is None
+                    wal_rows = conn.execute(
+                        "SELECT model_turn,call_index,call_id,tool_name,arguments,status,result,completed_at "
+                        "FROM investigation_tool_calls WHERE conversation_id=%s AND turn_id=%s "
+                        "ORDER BY model_turn,call_index", (conversation, turn_id),
+                    ).fetchall()
+                    if before_running:
+                        assert wal_rows == [
+                            (1, 0, "refresh", "prometheus_query",
+                             {"query": "process_start_time_seconds", "mode": "instant"}, "pending", None, None),
+                            (1, 1, "unknown", "prometheus_query",
+                             {"query": "scrape_duration_seconds", "mode": "instant"}, "pending", None, None),
+                        ]
+                    else:
+                        assert not wal_rows
                     assert conn.execute("SELECT 1 FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchone() is None
             finally:
                 release.touch()
@@ -455,7 +501,7 @@ worker.main()
         queued = app.history(conversation)
         assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(turn_id, "queued")]
         assert len(queued["messages"]) == len(app.calls) == 1
-        original_requests = [] if before_start else ["/api/v1/query?query=up"]
+        original_requests = ["/api/v1/query?query=up"] if has_saved else []
         assert upstream.calls == original_requests
         assert queue_jobs(app) == [job]
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -463,13 +509,20 @@ worker.main()
                 "SELECT id FROM worker_runs WHERE child_started AND exit_code=74 "
                 "AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL",
             ).fetchone()
-            if not before_start:
+            if has_saved:
                 saved_id, status = conn.execute(
                     "SELECT e.id::text,w.status FROM turn_evidence e JOIN investigation_tool_calls w "
                     "USING (conversation_id,turn_id,model_turn,call_id) WHERE e.turn_id=%s", (turn_id,),
                 ).fetchone()
                 assert status == "running"
-        replacement = supervised(app, ONCE + "\nworker.main()\n")
+            elif before_running:
+                # Reconciliation must not invent a Running event or observation.
+                assert conn.execute(
+                    "SELECT call_id,status FROM investigation_tool_calls WHERE conversation_id=%s AND turn_id=%s "
+                    "ORDER BY call_index", (conversation, turn_id),
+                ).fetchall() == [("refresh", "pending"), ("unknown", "pending")]
+                assert conn.execute("SELECT 1 FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchone() is None
+        replacement = supervised(app, ONCE + bounded_worker + "\nworker.main()\n")
         assert replacement.wait(timeout=25) == 0, app.log_text()
         delivered = app.history(conversation, "handed_off")
         turn, = delivered["turns"]
@@ -492,13 +545,13 @@ worker.main()
         refreshed = by_id["refresh"]
         assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
         fresh_id, = refreshed["evidence_ids"]
-        if not before_start:
+        if has_saved:
             saved = by_id["saved"]
             assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
             assert fresh_id != saved_id
         assert by_id["unknown"] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-            if before_start:
+            if not has_saved:
                 assert conn.execute(
                     "SELECT id::text,call_id,model_turn,source,target,query,connection_id FROM turn_evidence "
                     "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn_id),
