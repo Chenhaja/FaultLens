@@ -334,7 +334,7 @@ def test_owning_domains_publish_schemas_and_real_execution_entries():
         tcp_tls: {"tcp_tls_check": (tcp_tls.TCP_TLS_TOOL, tcp_tls.execute)},
         http_health: {"http_health_check": (http_health.HTTP_HEALTH_TOOL, http_health.execute)},
         service_mappings: {"submit_service_mapping": (
-            service_mappings.SUBMIT_SERVICE_MAPPING_TOOL, service_mappings.append_mapping)},
+            service_mappings.SUBMIT_SERVICE_MAPPING_TOOL, service_mappings.save_admitted_mapping)},
         rcaeval_reader: {item["function"]["name"]: (item, rcaeval_reader.CaseReader.dispatch)
                          for item in rcaeval_reader.BENCHMARK_TOOLS},
     }
