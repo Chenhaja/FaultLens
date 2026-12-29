@@ -127,9 +127,10 @@ def prepare_model_tool_batch(
     history: list[dict[str, Any]] = []
     ids: set[str] = set()
     for raw_call in raw_calls:
-        call_id = raw_call.get("id") if isinstance(raw_call, dict) else None
-        function = raw_call.get("function") if isinstance(raw_call, dict) else None
-        name = function.get("name") if isinstance(function, dict) else None
+        if not isinstance(raw_call, dict) or not isinstance((function := raw_call.get("function")), dict):
+            raise ValueError("invalid tool call identity")
+        call_id = raw_call.get("id")
+        name = function.get("name")
         if not isinstance(call_id, str) or not call_id or call_id in ids or not isinstance(name, str) or not name:
             raise ValueError("invalid tool call identity")
         ids.add(call_id)
@@ -156,7 +157,7 @@ def invalid_arguments_result() -> dict[str, str]:
 
 
 def is_invalid_arguments_result(value: Any) -> bool:
-    return value == invalid_arguments_result()
+    return isinstance(value, dict) and value == invalid_arguments_result()
 
 
 @dataclass(frozen=True)
