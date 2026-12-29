@@ -35,13 +35,25 @@ class PostgresConversationRepository:
                 "ORDER BY e.observed_at DESC NULLS LAST,e.id LIMIT 20",
                 (self.conversation_id, running["id"]),
             ).fetchall() if running is not None else []
-            rows = conn.execute(
-                "SELECT id,role,content FROM messages WHERE conversation_id=%s ORDER BY seq",
-                (self.conversation_id,),
-            ).fetchall()
-            summary = conn.execute(
-                "SELECT context_summary FROM conversations WHERE id=%s", (self.conversation_id,),
-            ).fetchone()
+            # The public timeline keeps the formal identity. Omit the retired
+            # report from model input so a rebuilt summary cannot acquire it
+            # as a source again. Other dialogue is unchanged, even if equal.
+            rows = conn.execute("""
+                SELECT m.id,m.role,m.content
+                FROM messages m LEFT JOIN canonical_report_retirements retired
+                  ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
+                WHERE m.conversation_id=%s AND retired.report_id IS NULL ORDER BY m.seq
+            """, (self.conversation_id,)).fetchall()
+            # Compacted prose is indivisible. Ignore only summaries with known
+            # retired inputs and reconstruct from the safe formal history above.
+            summary = conn.execute("""
+                SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM canonical_report_retirements retired WHERE retired.conversation_id=c.id
+                    AND ((c.context_summary->'source_message_ids') ? retired.report_id::text
+                         OR c.context_summary->>'retired_through_message_id'=retired.report_id::text)
+                ) THEN NULL ELSE c.context_summary END AS context_summary
+                FROM conversations c WHERE c.id=%s
+            """, (self.conversation_id,)).fetchone()
             if summary is None:
                 raise RuntimeError("处理所属会话缺失")
             referenced = conn.execute(f"""
@@ -52,7 +64,7 @@ class PostgresConversationRepository:
                 JOIN investigations i ON i.id=x.investigation_id
                 LEFT JOIN investigation_reports r ON r.investigation_id=i.id
                 {CANONICAL_REPORT_JOIN}
-                WHERE t.id=%s AND t.conversation_id=%s AND (r.id IS NOT NULL OR canonical.report_id IS NOT NULL)
+                WHERE t.id=%s AND t.conversation_id=%s AND (r.id IS NOT NULL OR canonical.report IS NOT NULL)
                 ORDER BY x.investigation_id
             """, (self.turn_id, self.conversation_id)).fetchall()
         return ConversationHistory(

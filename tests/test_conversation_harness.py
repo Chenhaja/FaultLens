@@ -184,7 +184,7 @@ def test_claimed_turn_delivers_scoped_read_results_in_model_order_and_redacts():
         def execute(self, statement, parameters):
             message_id, conversation_id = parameters
             assert conversation_id == UUID(turn.conversation_id)
-            row = {"role": "user", "content": "original fixture-secret"} if message_id == own_id else None
+            row = {"role": "user", "content": "original fixture-secret", "reason": None} if message_id == own_id else None
             return SimpleNamespace(fetchone=lambda: row)
 
     turn = _claimed_turn(build_default_registry(), InMemoryPool())

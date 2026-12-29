@@ -24,6 +24,7 @@ from faultlens.tcp_tls import TCP_TLS_TOOL
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
 from faultlens.loki import LokiAdapter, LokiFailure
+from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
 from faultlens.prompt import referenced_reports
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.tool_pipeline import UserProgress, user_progress
@@ -45,12 +46,21 @@ def read_context_original(pool: ConnectionPool[Any], investigation_id: UUID, mes
             source_id = None
         if source_id is not None and investigation["conversation_id"] is not None:
             result = conversations.read_context_message(pool, investigation["conversation_id"], source_id, offset)
-            if result.get("status") != "unavailable":
+            if result.get("status") != "unavailable" or result.get("report_unavailable_reason") is not None:
+                # A retired formal identity is not a missing message. Never
+                # fall back to a copy in the legacy archive in this case.
                 return result
         row = conn.execute(
-            "SELECT message FROM investigation_context_originals WHERE investigation_id=%s AND id=%s",
-            (investigation_id, message_id),
+            """
+            SELECT CASE WHEN retired.report_id IS NULL THEN original.message END AS message,retired.reason
+            FROM investigation_context_originals original
+            LEFT JOIN canonical_report_retirements retired ON retired.conversation_id=%s
+              AND retired.report_id::text=original.message->>'id'
+            WHERE original.investigation_id=%s AND original.id=%s
+            """, (investigation["conversation_id"], investigation_id, message_id),
         ).fetchone()
+    if row is not None and row["reason"] is not None:
+        return {"message_id": message_id, "status": "unavailable", "report_unavailable_reason": row["reason"]}
     message = row["message"] if row is not None else None
     if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"} or not isinstance(message.get("content"), str):
         return {"message_id": message_id, "status": "unavailable"}
@@ -1811,7 +1821,7 @@ def cleanup_evidence(pool: ConnectionPool[Any], retention_seconds: int, max_byte
 
 
 def cleanup_reports(pool: ConnectionPool[Any], retention_seconds: int, max_bytes: int) -> int:
-    """按独立期限和容量清理报告，保留其身份和清理原因。"""
+    """Retire report availability and return only the number of legacy rows deleted."""
     with pool.connection() as conn:
         with conn.transaction():
             conn.execute("SELECT set_config('faultlens.retention_cleanup','on',true)")
@@ -1830,6 +1840,7 @@ def cleanup_reports(pool: ConnectionPool[Any], retention_seconds: int, max_bytes
                 ") DELETE FROM investigation_reports r USING saved s WHERE r.id=s.id",
                 (retention_seconds, retention_seconds, max_bytes),
             )
+            retire_canonical_reports(conn, retention_seconds, max_bytes)
             return int(result.rowcount)
 
 

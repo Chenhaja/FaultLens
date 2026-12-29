@@ -816,6 +816,7 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
             "active_investigation_id": canonical,
         }
         assert investigation_view(pool, legacy)["report"] == {"conclusion": "Legacy"}
+        assert investigation_view(pool, canonical)["report"] == "Formal report"
         assert [row["id"] for row in investigation_view(pool, legacy)["evidence"]] == [evidence]
         assert cleanup_evidence(pool, retention_seconds=3600, max_bytes=0) == 1
         assert cleanup_reports(pool, retention_seconds=3600, max_bytes=0) == 1
@@ -825,7 +826,8 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
             (evidence, False, "capacity"),
         ]
         view = investigation_view(pool, canonical)
-        assert view["report"] == "Formal report"
+        assert view["report"] is None and view["report_unavailable_reason"] == "capacity"
+        assert view["report_id"] == history(pool, conversation)["turns"][0]["assistant_message_id"]
         assert [row["id"] for row in view["tool_calls"]] == calls
         assert [row["id"] for row in view["evidence"]] == [turn_evidence]
 

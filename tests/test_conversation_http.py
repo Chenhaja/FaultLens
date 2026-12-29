@@ -1323,6 +1323,100 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness) ->
     assert not app.reply_overflow
 
 
+@pytest.mark.parametrize("winner", ["cancel", "delivery"])
+def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winner: str) -> None:
+    """Cancellation and formal handoff cannot both claim the same Turn."""
+    model_started, release_model = threading.Event(), threading.Event()
+    question = "哪个集群出现错误？"
+
+    def reply(_: dict[str, Any]) -> dict[str, Any]:
+        model_started.set()
+        release_model.wait(10)
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{"id": "handoff-race", "type": "function", "function": {
+                "name": "ask_user", "arguments": json.dumps({
+                    "question": question, "missing_information_significance": "限定范围。",
+                }),
+            }}],
+        }}]}
+
+    app.replies = [reply]
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation, "请调查服务错误")
+    assert accepted.status_code == 202, accepted.text
+    turn_id = accepted.json()["id"]
+    cancel_url = f"/api/conversations/{conversation}/turns/{turn_id}/cancel"
+    try:
+        if winner == "cancel":
+            app.worker()
+            assert model_started.wait(10), app.log_text()
+            cancelled = app.client.post(cancel_url)
+            assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling"
+            release_model.set()
+            history = app.history(conversation, "cancelled")
+            assert history["active_investigation"] is None
+            assert history["turns"][0]["investigation_id"] is None
+            assert history["turns"][0]["assistant_message_id"] is None
+            assert [item["role"] for item in history["messages"]] == ["user"]
+        else:
+            dsn = app.env["FAULTLENS_DATABASE_DSN"]
+            with psycopg.connect(dsn, autocommit=True) as gate:
+                key = uuid4().int >> 65
+                gate.execute("SELECT pg_advisory_lock(%s)", (key,))
+                gate.execute(f"""
+                    CREATE FUNCTION pause_handoff_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NEW; END $$
+                """)
+                gate.execute("""
+                    CREATE TRIGGER pause_handoff_delivery AFTER INSERT ON investigation_turns
+                    FOR EACH ROW WHEN (NEW.result_type = 'handoff') EXECUTE FUNCTION pause_handoff_delivery()
+                """)
+                app.worker()
+                assert model_started.wait(10), app.log_text()
+                release_model.set()
+                deadline = time.monotonic() + 10
+                while True:
+                    paused, = gate.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid)) "
+                        "AND wait_event='advisory' AND query LIKE 'INSERT INTO investigation_turns%%'",
+                        (gate.info.backend_pid,),
+                    ).fetchone()
+                    if paused == 1:
+                        break
+                    assert time.monotonic() < deadline, app.log_text()
+                    threading.Event().wait(0.02)
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    cancelling = executor.submit(app.client.post, cancel_url)
+                    try:
+                        deadline = time.monotonic() + 5
+                        while True:
+                            blocked, = gate.execute(
+                                "SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0 "
+                                "AND query LIKE 'SELECT id FROM conversations WHERE id=%%FOR UPDATE'",
+                                (),
+                            ).fetchone()
+                            if blocked:
+                                break
+                            assert time.monotonic() < deadline and not cancelling.done(), app.log_text()
+                            threading.Event().wait(0.02)
+                    finally:
+                        gate.execute("SELECT pg_advisory_unlock(%s)", (key,))
+                    cancelled = cancelling.result(timeout=10)
+            assert cancelled.status_code == 202 and cancelled.json()["status"] == "handed_off"
+            history = app.history(conversation, "handed_off")
+            investigation = history["active_investigation"]
+            assert investigation["status"] == "running" and investigation["waiting_question"] is None
+            assert history["turns"][0]["investigation_id"] == investigation["id"]
+            assert [item["content"] for item in history["messages"]] == ["请调查服务错误", question]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
+            assert conn.execute("SELECT count(*) FROM investigations").fetchone() == (int(winner == "delivery"),)
+        assert len(app.calls) == 1 and not app.reply_overflow
+    finally:
+        release_model.set()
+
+
 @pytest.mark.parametrize("name,arguments,error", [
     ("create_investigation", {"question": "哪项服务？", "scope": "用户陈述"}, "unsupported_tool_call"),
     ("http_health_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),

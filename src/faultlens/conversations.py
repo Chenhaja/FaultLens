@@ -11,7 +11,9 @@ from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
 from faultlens.investigation_view import canonical_turn_results
-from faultlens.persistence.postgres.reference_reports import CANONICAL_REPORT_JOIN, selectable_reports
+from faultlens.persistence.postgres.reference_reports import (
+    CANONICAL_REPORT_JOIN, lock_report_reference_submission, selectable_reports,
+)
 from faultlens.realtime import cursor, scope_snapshot
 
 
@@ -35,11 +37,16 @@ def read_context_message(pool: ConnectionPool[Any], conversation_id: UUID, messa
         raise ValueError("invalid message offset")
     with pool.connection() as conn:
         row = conn.execute(
-            "SELECT role,content FROM messages WHERE id=%s AND conversation_id=%s",
+            "SELECT m.role,CASE WHEN retired.report_id IS NULL THEN m.content END AS content,retired.reason "
+            "FROM messages m LEFT JOIN canonical_report_retirements retired "
+            "ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id "
+            "WHERE m.id=%s AND m.conversation_id=%s",
             (message_id, conversation_id),
         ).fetchone()
     if row is None:
         return {"message_id": str(message_id), "status": "unavailable"}
+    if row["reason"] is not None:
+        return {"message_id": str(message_id), "status": "unavailable", "report_unavailable_reason": row["reason"]}
     content = row["content"]
     end = min(len(content), offset + 1024)
     return {"message_id": str(message_id), "source": row["role"], "content": content[offset:end],
@@ -68,7 +75,15 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     with pool.connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         scope = scope_snapshot(conn, conversation_id)
-        messages = conn.execute("SELECT id,role,content,seq,investigation_id FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
+        messages = conn.execute("""
+            SELECT m.id,m.role,m.seq,m.investigation_id,CASE retired.reason
+                       WHEN 'expired' THEN '历史报告超过保留期限，正文不可回查。'
+                       WHEN 'capacity' THEN '历史报告超过保留容量，正文不可回查。'
+                       ELSE m.content END AS content
+            FROM messages m LEFT JOIN canonical_report_retirements retired
+              ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
+            WHERE m.conversation_id=%s ORDER BY m.seq
+        """, (conversation_id,)).fetchall()
         turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,t.rationale,t.observation,t.next_step,t.user_visible,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
         supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,s.status,s.inclusion_model_round,s.status_reason FROM investigation_supplements s WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
         for supplement in supplements:
@@ -78,7 +93,7 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             SELECT r.message_id,r.investigation_id,i.status,
                    COALESCE(rep.id,retired.id,canonical.report_id) AS report_id,
                    COALESCE(rep.content,to_jsonb(canonical.report)) AS report,
-                   retired.reason AS report_unavailable_reason,
+                   COALESCE(retired.reason,canonical.unavailable_reason) AS report_unavailable_reason,
                    CASE WHEN canonical.report_id IS NULL THEN (
                        SELECT jsonb_agg(evidence ORDER BY evidence->>'id') FROM (
                            SELECT jsonb_build_object('id',e.id,'available',true,'unavailable_reason',NULL) AS evidence
@@ -109,6 +124,9 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
                 # canonical copy and expose the association for continuations.
                 turn["investigation_id"] = result["investigation_id"]
                 turn["result_type"] = result["result_type"]
+                if result["retired_report_id"] is not None:
+                    turn["report_id"] = result["retired_report_id"]
+                    turn["report_unavailable_reason"] = result["report_unavailable_reason"]
         active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE id=(SELECT active_investigation_id FROM conversations WHERE id=%s)", (conversation_id,)).fetchone()
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "active_investigation": active_investigation, "cursor": cursor(scope)}
 
@@ -314,11 +332,15 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                     conn.execute("UPDATE investigations SET model_context=%s,waiting_question=NULL,job_id=%s,status='queued' WHERE id=%s", (Jsonb(context), resume_job, investigation["id"]))
                 return {"status": "pending_supplement", "user_message_id": message_id, "investigation_id": investigation["id"]}
             _check_gate(conn, conversation_id)
+            refs = list(dict.fromkeys(reference_ids or []))
+            if refs:
+                # Before message/Turn writes take this conversation's change
+                # scope lock, synchronize with canonical retirement fan-out.
+                lock_report_reference_submission(conn)
+                if {report["id"] for report in selectable_reports(conn, refs)} != set(refs):
+                    raise HTTPException(422, "仅可引用已有正式报告的已完成调查")
             conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user',%s,%s)", (message_id, conversation_id, content, row["next_seq"]))
             conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
-            refs = list(dict.fromkeys(reference_ids or []))
-            if refs and {report["id"] for report in selectable_reports(conn, refs)} != set(refs):
-                raise HTTPException(422, "仅可引用已有正式报告的已完成调查")
             for referenced_id in refs:
                 conn.execute("INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) VALUES (%s,%s,%s)", (message_id, conversation_id, referenced_id))
             job_id = task.configure(connection=conn).defer(turn_id=str(turn_id))
