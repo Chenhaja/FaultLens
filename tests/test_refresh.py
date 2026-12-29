@@ -20,6 +20,7 @@ import psycopg
 from psycopg.rows import dict_row
 import pytest
 
+from faultlens.topology import query_observations
 from test_conversation_http import Harness, ROOT
 from test_topology import trace_payload
 
@@ -535,9 +536,11 @@ def start_gated_worker_refresh(app: Harness) -> tuple[str, threading.Event]:
     return response.json()["id"], release_reply
 
 
-def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(refresh_app: Any) -> None:
+@pytest.mark.parametrize("callee", ["database", "checkout"], ids=["inter-service", "same-service"])
+def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(refresh_app: Any, callee: str) -> None:
     app, telemetry = refresh_app
     telemetry.failed.add("loki")
+    telemetry.callee = callee
     app.replies = [tool_reply([
         ("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
         ("series", "prometheus_discover", {"operation": "series", "match": ['{service_name="checkout"}'], "start": request_body()["start"], "end": request_body()["end"]}),
@@ -583,8 +586,24 @@ def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(r
     assert "loki_http_error" in {source["error"] for source in runs[0]["result"]["sources"].values()}
     assert len(telemetry.calls) == 3  # No repeat collection for refresh.
     assert {call[0] for call in telemetry.calls} == {"/api/traces/trace-1", "/api/v1/series", "/loki/api/v1/query_range"}
-    observations = read_rows(app, "topology_observations")
-    assert len(observations) == 1
+    assert len(read_rows(app, "topology_observations")) == 1
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
+        observation, = query_observations(conn, connection_id=telemetry.url, scope=None)
+        assert query_observations(conn, connection_id=telemetry.url, scope="production") == []
+    tempo_snapshot, = (item for item in detail["evidence"] if item["source"] == "tempo")
+    assert tempo_snapshot["target"] == "trace:trace-1"
+    assert str(observation["investigation_id"]) == identifier
+    assert str(observation["evidence_id"]) == tempo_snapshot["id"]
+    assert observation["evidence_available"] is True
+    assert observation["connection_id"] == telemetry.url and observation["scope"] is None
+    assert observation["source"] == "tempo" and observation["trigger"] == "investigation"
+    assert observation["trace_id"] == "trace-1" and observation["absence"] == "unknown"
+    assert "sampled_trace_not_complete_topology" in observation["limitations"]
+    if callee == "checkout":
+        assert observation["edges"] == []
+    else:
+        assert observation["edges"] == [{"caller": "checkout", "callee": callee, "trace_id": "trace-1",
+                                         "caller_span_id": "root", "callee_span_id": "child"}]
     evidence = read_rows(app, "topology_refresh_evidence")
     assert {row["source"] for row in evidence} == {"tempo", "prometheus"}
     assert all(row["investigation_evidence_id"] for row in evidence)
