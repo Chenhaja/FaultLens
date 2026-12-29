@@ -370,7 +370,6 @@ def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
     upstream = PrometheusFixture()
     try:
         configure_conversation_metric(app, upstream)
-        app.env["FAULTLENS_CONVERSATION_CONCURRENCY"] = "1"
         first = conversation_metric_reply(query="up", call_id="saved")
         for query, identifier in (("process_start_time_seconds", "refresh"), ("scrape_duration_seconds", "unknown")):
             first["choices"][0]["message"]["tool_calls"].extend(
@@ -389,6 +388,17 @@ def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
 import os
 from faultlens import bootstrap, worker
 from faultlens.tool_pipeline import ToolWalEventKind
+from faultlens.tool_registry import ExecutionMode
+
+original_assembly = worker.assemble_claimed_turn
+def assemble_original(**kwargs):
+    turn = original_assembly(**kwargs)
+    # A semaphore slot is released before WAL End; serial mode makes the
+    # original child reach the crash hook before the next sibling can start.
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    return turn
+worker.assemble_claimed_turn = assemble_original
+
 original = bootstrap.record_tool_wal
 def crash_before_end(pool, event, *, attempt_id):
     if event.kind is ToolWalEventKind.END and event.identity.call_id == "saved":

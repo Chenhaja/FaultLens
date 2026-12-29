@@ -30,7 +30,7 @@ from faultlens.queue import create_queue
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
-from faultlens.tool_registry import build_default_registry
+from faultlens.tool_registry import ExecutionMode, build_default_registry
 from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
@@ -299,7 +299,9 @@ def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_promet
         return _tool_response(*(_request(call, args={"mode": "instant", "query": call})
                                 for call in ("saved", "refresh", "unknown")))
 
-    turn = _assembled(delivery_db, original, _local_tokenizer, initial, conversation_concurrency=1)
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    # Keep the test crash ahead of all sibling dispatch, not merely behind a semaphore.
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
     wal = turn.tool_wal
 
     async def interrupted_end(event):

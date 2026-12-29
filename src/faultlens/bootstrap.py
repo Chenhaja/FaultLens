@@ -175,7 +175,8 @@ def assemble_claimed_turn(
 
     recovery = PostgresTurnRecovery(
         pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
-        prometheus_connection_id=settings.prometheus_url if settings.allow_egress else None,
+        prometheus_connection_id=(settings.prometheus_url
+                                  if settings.prometheus_url is not None and settings.allow_egress else None),
     )
 
     async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
