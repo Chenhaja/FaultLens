@@ -341,7 +341,9 @@ def test_failed_report_compensation_appends_an_assistant_notice_without_deliveri
     assert failed["error_message"] == notice
 
 
-@pytest.mark.parametrize("outcome_type", ["handoff", "failed-then-new-turn", "failed-then-retry", "http-error"])
+@pytest.mark.parametrize("outcome_type", [
+    "handoff", "failed-then-new-turn", "failed-then-retry", "failed-then-thinking", "http-error",
+])
 def test_worker_compensates_when_output_cap_is_reached_before_visible_report_text(
     delivery_db, monkeypatch, outcome_type,
 ) -> None:
@@ -356,7 +358,7 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
     from test_conversation_http import runtime_items, stream_reply
 
     compensation_fails = outcome_type.startswith("failed-")
-    thinking = "disabled" if compensation_fails else "enabled"
+    thinking = "disabled" if outcome_type in {"failed-then-new-turn", "failed-then-retry"} else "enabled"
     origin = "http://testserver"
     tokenizer = load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41")))
     settings = Settings(
@@ -390,6 +392,13 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
             "role": "assistant", "content": content, **fields,
         }}]}
 
+    def read_message(message_id, call_id):
+        reasoning = {"reasoning_content": f"Read the original user statement ({call_id})."} if thinking == "enabled" else {}
+        return reply(None, finish="tool_calls", **reasoning, tool_calls=[{
+            "id": call_id, "type": "function", "function": {"name": "read_context_message",
+                "arguments": json.dumps({"message_id": message_id, "offset": 0})},
+        }])
+
     with TestClient(create_app(), base_url=origin, headers={"Origin": origin}) as client:
         client.auth = (settings.auth_user, settings.auth_password)
         created = client.post("/api/conversations")
@@ -399,12 +408,7 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
         assert queued.status_code == 202, queued.text
         turn = queued.json()
         replies = iter([
-            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
-                **({"reasoning_content": "Read the original user statement."} if thinking == "enabled" else {}),
-                "tool_calls": [{
-                "id": "read-original", "type": "function", "function": {"name": "read_context_message",
-                    "arguments": json.dumps({"message_id": turn["user_message_id"], "offset": 0})},
-            }]}}]},
+            read_message(turn["user_message_id"], "read-original"),
             reply(None, finish="length", reasoning_content=private_fragment),
             reply(malformed_reply, reasoning_content="Private compensation reasoning", refusal="Bad delta")
             if compensation_fails else reply(handoff),
@@ -458,7 +462,17 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
                 assert outcome["assistant_message_id"] == assistant["id"]
                 assert outcome["error_message"] == notice
 
-                replies = iter([reply("Check upstream request timing.")])
+                continuation = "Check upstream request timing."
+                if outcome_type == "failed-then-thinking":
+                    # Observe the same historical assistant with tools enabled
+                    # and again on this Turn's tool-disabled compensation.
+                    replies = iter([
+                        read_message(outcome["user_message_id"], "read-prior"),
+                        reply(None, finish="length", reasoning_content="Private follow-up reasoning"),
+                        reply(continuation),
+                    ])
+                else:
+                    replies = iter([reply(continuation)])
                 if outcome_type == "failed-then-retry":
                     assert outcome["can_retry"]
                     queued = client.post(f"{url}/turns/{turn['id']}/retry", json={"submission_id": str(uuid4())})
@@ -474,15 +488,28 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
                 assert queued.status_code == 202, queued.text
                 assert queued.json()["id"] != turn["id"]
                 visible = (await delivered(url, 2)).json()
-                assert len(requests) == 4
-                assert [row["status"] for row in visible["turns"]] == ["failed", "succeeded"]
+                assistant_history = {"role": "assistant", "content": assistant["content"]}
+                if outcome_type == "failed-then-thinking":
+                    assert len(requests) == 6
+                    followup_wire, after_read, no_tools_wire = requests[3:]
+                    assert followup_wire["tools"] == after_read["tools"] == requests[0]["tools"]
+                    assert no_tools_wire["tools"] == []
+                    assert no_tools_wire["messages"][-2:] == [assistant_history, {"role": "user", "content": follow_up}]
+                    assert all("reasoning_content" not in msg for msg in no_tools_wire["messages"])
+                    read_history, = runtime_items(no_tools_wire, "turn_tool_history")
+                    assert read_history["data"][-1]["tool_call_id"] == "read-prior"
+                    assert "Read the original user statement (read-prior)." not in json.dumps(no_tools_wire)
+                    assert [row["status"] for row in visible["turns"]] == ["failed", "handed_off"]
+                    assistant_history = {**assistant_history, "reasoning_content": ""}
+                else:
+                    assert len(requests) == 4
+                    followup_wire = requests[-1]
+                    assert [row["status"] for row in visible["turns"]] == ["failed", "succeeded"]
                 assert [(row["role"], row["content"]) for row in visible["messages"]] == expected_messages
-                assert requests[-1]["messages"][-3:-1] == [
-                    {"role": "user", "content": question}, {"role": "assistant", "content": assistant["content"]},
-                ]
-                if outcome_type == "failed-then-new-turn":
-                    assert requests[-1]["messages"][-1] == {"role": "user", "content": follow_up}
-                outbound = json.dumps(requests[-1]) + json.dumps(visible)
+                assert followup_wire["messages"][-3:-1] == [{"role": "user", "content": question}, assistant_history]
+                if outcome_type != "failed-then-retry":
+                    assert followup_wire["messages"][-1] == {"role": "user", "content": follow_up}
+                outbound = json.dumps(requests[3:]) + json.dumps(visible)
                 for private in (private_fragment, malformed_reply, "Private compensation reasoning", "read-original", "unsupported_delta"):
                     assert private not in outbound
 
@@ -494,7 +521,7 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
                 queued = client.post(f"{other_url}/messages", json={"content": "Unrelated question", "submission_id": str(uuid4())})
                 assert queued.status_code == 202, queued.text
                 await delivered(other_url, 1)
-                assert len(requests) == 5
+                assert len(requests) == (7 if outcome_type == "failed-then-thinking" else 5)
                 assert notice not in json.dumps(requests[-1], ensure_ascii=False)
             elif outcome_type == "http-error":
                 assert (outcome["status"], outcome["error_code"], outcome["assistant_message_id"]) == (
