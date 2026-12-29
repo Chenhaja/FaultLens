@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime
+from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -18,7 +19,7 @@ from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
-from test_conversation_http import Harness, app
+from test_conversation_http import Harness, app, runtime_items
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_tempo_http import TempoFixture
 
@@ -94,7 +95,15 @@ def test_claimed_tempo_trace_delivers_sanitized_span_lineage_after_snapshot_comm
     assert tempo.calls == [("/api/traces/trace-1", {})]
 
 
-def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_report(delivery_db, tempo, caplog):
+@pytest.fixture(scope="module")
+def topology_tokenizer():
+    path = Path(__file__).resolve().parents[1] / ".local" / "deepseek-v41"
+    return load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(path)))
+
+
+def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_report(
+    delivery_db, tempo, caplog, topology_tokenizer,
+):
     observed_at_handoff = []
     requests = []
 
@@ -114,8 +123,7 @@ def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_repo
         }
         return _report_reply()
 
-    tokenizer = load_tokenizer(os.environ["FAULTLENS_TEST_TOKENIZER_PATH"])
-    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, token_counter=tokenizer,
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, token_counter=topology_tokenizer,
                            model_name="deepseek-flash", after_batch=lambda _: reject_schedule,
                            max_context=65536, max_input_tokens=8192)
     assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
@@ -125,7 +133,7 @@ def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_repo
     assert "synthetic sensitive scheduler diagnostics" not in caplog.text
 
 
-def test_claimed_turn_derives_topology_from_committed_trace_without_wal(delivery_db, tempo):
+def test_claimed_turn_derives_topology_from_committed_trace_without_wal(delivery_db, tempo, topology_tokenizer):
     from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
     tempo.trace_payload = _trace_with_two_services()
@@ -139,16 +147,16 @@ def test_claimed_turn_derives_topology_from_committed_trace_without_wal(delivery
         assert observation["status"] == "success"
         return _report_reply()
 
-    background = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo, tempo_url=tempo.url))
+    background = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
     turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, topology_refresh=background,
-                           token_counter=load_tokenizer(os.environ["FAULTLENS_TEST_TOKENIZER_PATH"]),
-                           model_name="deepseek-flash", max_context=65536)
+                           token_counter=topology_tokenizer, model_name="deepseek-flash", max_context=65536)
     turn.tool_wal = None
     assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
     assert tempo.calls == [("/api/traces/trace-1", {})] and len(requests) == 2
     (_, observation), = _observations((requests[1], None))
     evidence_id = observation["evidence_ids"][0]
     deadline = monotonic() + 5
+    derived = None
     while monotonic() < deadline:
         derived = _row(delivery_db, "SELECT edges,scope FROM topology_observations WHERE evidence_id=%s", (evidence_id,))
         if derived is not None:
@@ -160,6 +168,85 @@ def test_claimed_turn_derives_topology_from_committed_trace_without_wal(delivery
     assert _row(delivery_db, "SELECT count(*) AS n FROM topology_refresh_evidence") == {"n": 0}
     assert _row(delivery_db, "SELECT array_agg(service ORDER BY service) AS candidates FROM service_mapping_versions "
                 "WHERE status='candidate' AND evidence_id=%s", (evidence_id,)) == {"candidates": ["checkout", "payments"]}
+
+    from faultlens.investigations import cleanup_evidence
+    from faultlens.service_mappings import list_mappings
+    from faultlens.topology import query_observations
+
+    cleanup_evidence(delivery_db, retention_seconds=0, max_bytes=1)
+    with delivery_db.connection() as conn:
+        assert query_observations(conn, connection_id=tempo.url, scope=None) == []
+        assert list_mappings(conn, connection_id=tempo.url, scope=None) == []
+
+    async def follow_up(_settings, messages, *, tools):
+        items = runtime_items({"messages": messages}, "historical_topology")
+        expected = [{"caller": "checkout", "callee": "payments"}]
+        if reused_history:
+            item, = items
+            assert item["source"] == "derived_turn_topology"
+            relationship, = item["data"]
+            assert relationship["edges"] == expected and relationship["scope"] == "unknown"
+            assert evidence_id not in json.dumps(items) and "trace-1" not in json.dumps(items)
+        else:
+            assert items == []
+        return _report_reply()
+
+    for conversation_id, tempo_url, reused_history in (
+        (UUID(turn.conversation_id), tempo.url, True),
+        (UUID(turn.conversation_id), "http://127.0.0.1:1", False),
+        (None, tempo.url, False),
+    ):
+        next_turn = _claimed_search(delivery_db, follow_up, conversation_id=conversation_id, tempo_url=tempo_url,
+                                    token_counter=topology_tokenizer, model_name="deepseek-flash", max_context=65536)
+        assert asyncio.run(run_turn(next_turn)).status is AgentRunStatus.NONE
+        saved = _row(delivery_db, "SELECT turn_checkpoint FROM turns WHERE id=%s", (next_turn.turn_id,))
+        assert "derived_turn_topology" not in json.dumps(saved)
+
+
+@pytest.mark.parametrize("at", [None, "2023-11-14T22:13:20Z"])
+def test_claimed_prometheus_instant_topology_uses_only_explicit_observation_time(
+    delivery_db, topology_tokenizer, at,
+):
+    from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+    from test_prometheus_http import PrometheusFixture
+
+    upstream = PrometheusFixture()
+    try:
+        upstream.payload = {"status": "success", "data": {"resultType": "vector", "result": [
+            {"metric": {"service_name": "checkout"}, "value": [1700000000, "1"]},
+        ]}}
+        argument = {"query": 'up{service_name="checkout"}', "mode": "instant"}
+        if at is not None:
+            argument["at"] = at
+        requests = []
+
+        async def complete(_settings, messages, *, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return _tempo_reply(("metric", "prometheus_query", argument))
+            return _report_reply()
+
+        dispatcher = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+        turn = _claimed_search(delivery_db, complete, topology_refresh=dispatcher,
+                               token_counter=topology_tokenizer, model_name="deepseek-flash", max_context=65536,
+                               prometheus_url=upstream.url, prometheus_timeout=1, prometheus_max_response=2048,
+                               prometheus_username=None, prometheus_bearer_token=None,
+                               prometheus_password=None, prometheus_max_points=10)
+        assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+        assert len(upstream.calls) == 1
+        (_, result), = _observations((requests[1], None))
+        evidence_id, = result["evidence_ids"]
+        _await_topology_dispatch(dispatcher)
+        assert _row(delivery_db, "SELECT service,source FROM service_mapping_versions WHERE evidence_id=%s",
+                    (evidence_id,)) == (None if at is None else {"service": "checkout", "source": "prometheus"})
+    finally:
+        upstream.close()
+
+
+def _await_topology_dispatch(dispatcher):
+    # A completion barrier for best-effort work; there is no production drain.
+    assert dispatcher._slot.acquire(timeout=5)
+    dispatcher._slot.release()
 
 
 def _trace_with_two_services():
@@ -189,8 +276,8 @@ def tempo():
         fixture.close()
 
 
-def _claimed_search(pool, complete, *, after_batch=None, **settings):
-    conversation, _, turn = _seed_turn(pool)
+def _claimed_search(pool, complete, *, conversation_id=None, after_batch=None, topology_refresh=None, **settings):
+    conversation, _, turn = _seed_turn(pool, conversation_id)
     attempt, worker = uuid4(), uuid4()
     with pool.connection() as conn:
         conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
@@ -216,6 +303,7 @@ def _claimed_search(pool, complete, *, after_batch=None, **settings):
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
         **({"after_batch": after_batch} if after_batch is not None else {}),
+        **({"topology_refresh": topology_refresh} if topology_refresh is not None else {}),
     )
 
 

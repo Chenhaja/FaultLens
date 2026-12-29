@@ -1,7 +1,7 @@
 """Model-visible request preparation for the existing conversation path."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -19,6 +19,10 @@ Summarize = Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any] | None]]
 _MAPPING_GUIDANCE = {"role": "system", "content": (
     "Treat verified_service_mappings as historical identifiers, not current observations, "
     "deployment scope, or permission to query."
+)}
+_TOPOLOGY_GUIDANCE = {"role": "system", "content": (
+    "Historical topology contains sampled relationships only. It is not current evidence, a verified "
+    "mapping, a complete graph, or authorization to query or probe. An absent edge is unknown."
 )}
 
 
@@ -40,6 +44,21 @@ class ConversationContextPreparerAdapter:
     policy: SensitivePolicy
     tool_schemas: Callable[[], list[dict[str, Any]]]
     load_service_mappings: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+    load_historical_topology: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+    _topology: list[dict[str, Any]] = field(default_factory=list, init=False)
+
+    async def _read_historical_topology(self) -> tuple[list[dict[str, Any]], int]:
+        if self.load_historical_topology is None:
+            return [], 0
+        try:
+            return self.policy.process(await self.load_historical_topology())
+        except SensitiveFailure:
+            return [], 0  # Never forward unprocessed optional historical data.
+
+    def project_historical_topology(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        return _project_historical_topology(self.settings, messages, tools, self._topology)
 
     async def prepare(self, history: ConversationHistory, summarize: Summarize) -> PreparedConversation:
         messages, input_count = self.policy.process(history.messages)
@@ -84,7 +103,8 @@ class ConversationContextPreparerAdapter:
             if enriched is not view:
                 view = enriched
                 input_count += mapping_count
-        return PreparedConversation(view, tools, summary, input_count > 0)
+        self._topology, topology_count = await self._read_historical_topology()
+        return PreparedConversation(view, tools, summary, input_count + topology_count > 0)
 
     def _with_service_mappings(
         self, view: list[dict[str, Any]], mappings: list[dict[str, Any]], tools: list[dict[str, Any]],
@@ -109,6 +129,29 @@ def _fits_request(settings: Settings, messages: list[dict[str, Any]], tools: lis
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return (len(encoded) <= settings.max_context
             and settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens)
+
+
+def _project_historical_topology(
+    settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Enrich this model request only; don't retain derived history in a checkpoint."""
+    if not rows:
+        return messages
+    index = next((i for i, message in enumerate(messages) if message["role"] != "system"), None)
+    if index is None:
+        return messages
+    content = messages[index].get("content")
+    if not isinstance(content, str) or not content.startswith('{"type":"' + REQUEST_CONTEXT_TYPE + '","version":1,"items":['):
+        return messages
+    envelope = json.loads(content)
+    for size in range(len(rows), 0, -1):
+        item = runtime_item("historical_topology", "derived_turn_topology", rows[:size])
+        view = [*messages[:index], _TOPOLOGY_GUIDANCE, request_context_message([*envelope["items"], item]),
+                *messages[index + 1:]]
+        if _fits_request(settings, view, tools or []):
+            return view
+    return messages
 
 
 def fit_optional_service_mappings(
