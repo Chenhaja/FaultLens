@@ -1785,6 +1785,57 @@ def test_conversation_turn_caps_tools_and_compensates_once(app: Harness) -> None
     assert "截断正文" not in json.dumps(checkpoint, ensure_ascii=False)
 
 
+@pytest.mark.parametrize(("name", "arguments", "failure"), [
+    ("read_context_message", {"message_id": "archived-original", "offset": 8}, None),
+    ("read_context_message", {"message_id": "archived-original", "offset": -1}, "invalid_context_read_arguments"),
+    ("ask_user", {"question": " ", "missing_information_significance": "Limits scope"}, "invalid_ask_user_arguments"),
+])
+def test_legacy_control_delivers_scoped_original_or_preserves_domain_failure(app: Harness, name, arguments, failure) -> None:
+    def reply(call_id, tool, args):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}},
+        ]}}]}
+
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768")
+    app.replies = [reply("control", name, arguments)]
+    if failure is None:
+        app.replies.append(reply("review", "ask_user", {
+            "question": "Which region?", "missing_information_significance": "Limits scope",
+        }))
+    app.start()
+    accepted = app.client.post("/api/investigations", json={"question": "Review scope", "submission_id": str(uuid4())})
+    assert accepted.status_code == 202, accepted.text
+    investigation = accepted.json()["id"]
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(
+            "INSERT INTO investigation_context_originals(investigation_id,id,message) VALUES (%s,%s,%s)",
+            (investigation, "archived-original", psycopg.types.json.Jsonb({"role": "user", "content": "Earlier verified text"})),
+        )
+    app.worker()
+    if failure is not None:
+        detail = app.independent_detail(investigation)
+        assert (detail["status"], detail["failure_code"]) == ("failed", failure)
+        progress, = detail["responsiveness"]
+        assert (progress["call_id"], progress["state"]) == ("control", "unknown")
+        assert len(app.calls) == 1
+    else:
+        deadline = time.monotonic() + 15
+        while True:
+            detail = app.client.get(f"/api/investigations/{investigation}").json()
+            if detail["status"] in {"waiting_user", "failed"} or time.monotonic() >= deadline:
+                break
+            threading.Event().wait(0.05)
+        assert detail["status"] == "waiting_user", detail
+        assert len(app.calls) == 2
+        result = app.calls[-1]["body"]["messages"][-1]
+        assert result["role"] == "tool" and result["tool_call_id"] == "control"
+        assert json.loads(result["content"]) == {"message_id": "archived-original", "source": "user",
+                                                 "content": "verified text", "offset": 8, "next_offset": None,
+                                                 "complete": True, "kind": "original_message"}
+    assert not app.reply_overflow
+
+
 def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> None:
     """The still-supported independent POST exposes its durable legacy question and resume."""
     ask = {"id": "ask-user", "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({"question": "哪个集群出现错误？", "missing_information_significance": "集群范围决定查询目标，不提供会导致证据无法关联。"})}}

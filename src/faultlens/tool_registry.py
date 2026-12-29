@@ -196,6 +196,7 @@ CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))  # Legacy de
 CONVERSATION_TOOLSET = ToolSet("conversation", frozenset({
     "ask_user", "read_context_message", "prometheus_query",
     "tempo_discover", "tempo_search", "tempo_read_trace",
+    "loki_query_logs", "loki_query_stats",
 }))
 INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "prometheus_discover", "prometheus_query", "prometheus_read_evidence",

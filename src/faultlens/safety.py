@@ -36,6 +36,8 @@ class SensitivePolicy:
         # data or a model response. Username can legitimately be a label.
         source_secrets = (getattr(settings, "prometheus_password", None),
                           getattr(settings, "prometheus_bearer_token", None),
+                          getattr(settings, "loki_password", None),
+                          getattr(settings, "loki_bearer_token", None),
                           getattr(settings, "tempo_password", None),
                           getattr(settings, "tempo_bearer_token", None))
         self.secrets = sorted({value for value in (settings.auth_password, settings.model_key, database_password,
