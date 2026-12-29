@@ -34,10 +34,12 @@ class SensitivePolicy:
         database_password = str(conninfo_to_dict(settings.dsn).get("password", ""))
         # Source credentials must not survive an upstream echo in observation
         # data or a model response. Username can legitimately be a label.
-        prometheus_secrets = (getattr(settings, "prometheus_password", None),
-                              getattr(settings, "prometheus_bearer_token", None))
+        source_secrets = (getattr(settings, "prometheus_password", None),
+                          getattr(settings, "prometheus_bearer_token", None),
+                          getattr(settings, "tempo_password", None),
+                          getattr(settings, "tempo_bearer_token", None))
         self.secrets = sorted({value for value in (settings.auth_password, settings.model_key, database_password,
-                                                   *prometheus_secrets, *settings.sensitive_secrets) if value},
+                                                   *source_secrets, *settings.sensitive_secrets) if value},
                               key=len, reverse=True)
         self.fields = {value.casefold() for value in settings.sensitive_fields}
         self.patterns = [re.compile(pattern) for pattern in settings.sensitive_patterns]

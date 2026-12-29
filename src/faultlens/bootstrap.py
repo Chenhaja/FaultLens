@@ -25,7 +25,9 @@ from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
-from faultlens.tools.prometheus import PrometheusObservation, PrometheusToolConfig, query_prometheus
+from faultlens.tools.observation import ObservationAccess
+from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.tempo import TempoSearchConfig, search_tempo
 
 
 def assemble_claimed_turn(
@@ -39,8 +41,12 @@ def assemble_claimed_turn(
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
-    prometheus = PrometheusToolConfig.configured(settings)
-    observation_tools = {"prometheus_query": partial(query_prometheus, process=policy.process)} if prometheus is not None else {}
+    observation_bindings = {
+        "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
+        "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+    }
+    observation_tools = {name: partial(executor, process=policy.process)
+                         for name, (config, executor) in observation_bindings.items() if config is not None}
     capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
@@ -48,8 +54,9 @@ def assemble_claimed_turn(
                                               worker_run_id, selected_investigation_id)
 
         def context_for(call: ToolCall) -> AgentToolContext:
-            if call.name == "prometheus_query" and prometheus is not None:
-                return prometheus.context(PrometheusObservation(observation.admit, observation.save_prometheus))
+            config, _ = observation_bindings.get(call.name, (None, None))
+            if config is not None:
+                return config.context(ObservationAccess(observation.admit, observation.save))
             return AgentToolContext({}, {}, {})
 
         return context_for

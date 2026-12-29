@@ -5,32 +5,12 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from faultlens.config import Settings
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.tool_pipeline import AgentToolContext, NormalizedToolResult, ToolCall, ToolWalIdentity, normalize_tool_result
-
-
-class ObservationDenied(Exception):
-    """The current Turn or selected Investigation no longer admits observation."""
-
-
-@dataclass(frozen=True, slots=True)
-class PrometheusSnapshot:
-    id: UUID
-    connection_id: str
-    request: PrometheusQuery
-    result: dict[str, Any]
-    sensitive_processed: bool
-
-
-@dataclass(frozen=True, slots=True)
-class PrometheusObservation:
-    """Only the dispatch fence and durable snapshot sink for this tool."""
-
-    admit: Callable[[], None]
-    save: Callable[[ToolWalIdentity, PrometheusSnapshot], None]
+from faultlens.tools.observation import ObservationAccess, ObservationDenied, ObservationSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +35,7 @@ class PrometheusToolConfig:
             "allow_insecure_monitoring_http": settings.allow_insecure_monitoring_http,
         })
 
-    def context(self, observation: PrometheusObservation) -> AgentToolContext:
+    def context(self, observation: ObservationAccess) -> AgentToolContext:
         return AgentToolContext(
             {"prometheus": dict(self.connection)}, dict(self.options), {"observe_prometheus": observation},
         )
@@ -77,7 +57,7 @@ def _query(
         return _failure("observation_not_allowed")
     connection = context.connections.get("prometheus")
     observation = context.capabilities.get("observe_prometheus")
-    if not isinstance(connection, Mapping) or not isinstance(observation, PrometheusObservation):
+    if not isinstance(connection, Mapping) or not isinstance(observation, ObservationAccess):
         return _failure("observation_not_allowed")
     if context.integration_config.get("allow_egress") is not True:
         return _failure("egress_denied")
@@ -111,8 +91,12 @@ def _query(
         "completeness": "partial" if warnings else "empty" if empty else "complete", "requeried": True,
     }
     try:
-        observation.save(identity, PrometheusSnapshot(evidence_id, connection_id, request, result,
-                                                       safe.redaction_count > 0))
+        observation.save(identity, ObservationSnapshot(
+            evidence_id, "prometheus", "query", connection_id, request.query, request.start, request.end,
+            result, safe.redaction_count > 0,
+            observed_at=request.start if request.mode == "instant" else None,
+            step_seconds=request.step.total_seconds() if request.step is not None else None,
+        ))
     except ObservationDenied:
         return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",
                                      "evidence_ids": [], "requeried": True}, safe.redaction_count)

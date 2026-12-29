@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
@@ -27,6 +28,24 @@ class TempoFixture:
             def do_GET(self) -> None:
                 parsed = urlsplit(self.path)
                 owner.calls.append((parsed.path, parse_qs(parsed.query)))
+                if parsed.path == "/api/search" and owner.search_reply is not None:
+                    reply = owner.search_reply()
+                    if reply is None:
+                        self.close_connection = True  # Simulate the upstream disconnecting before headers.
+                        return
+                    status, payload = reply
+                else:
+                    status, payload = 200, self.default_reply(parsed)
+                    if payload is None:
+                        return
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def default_reply(self, parsed) -> dict[str, Any] | None:
                 if parsed.path.endswith("/api/search/tags"):
                     payload: Any = {"tagNames": ["service.name"], "scope": "resource"}
                 elif "/api/search/tag/" in parsed.path:
@@ -41,18 +60,14 @@ class TempoFixture:
                     payload = owner.trace_payload or {"batches": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]}, "scopeSpans": [{"spans": [{"traceId": "trace-1", "spanId": "span-root", "name": "GET /cart", "parentSpanId": "", "startTimeUnixNano": "1700000000000000000", "endTimeUnixNano": "1700000000012000000"}, {"traceId": "trace-1", "spanId": "span-child", "name": "GET db", "parentSpanId": "span-root", "startTimeUnixNano": "1700000000001000000", "endTimeUnixNano": "1700000000005000000"}]}]}]}
                 else:
                     self.send_error(404)
-                    return
-                data = json.dumps(payload).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                    return None
+                return payload
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
         self.calls: list[tuple[str, dict[str, list[str]]]] = []
+        self.search_reply: Callable[[], tuple[int, dict[str, Any]] | None] | None = None
         self.trace_payload: dict[str, Any] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
