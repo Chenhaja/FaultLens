@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -19,7 +20,7 @@ from procrastinate.schema import SchemaManager
 
 from faultlens import migrate
 from faultlens.context.request import ConversationContextPreparerAdapter
-from faultlens.conversations import create_conversation, history, submit
+from faultlens.conversations import create_conversation, eligible_references, history, submit
 from faultlens.db import create_pool
 from faultlens.harness import ClaimedTurnInput, TurnInput, run_turn
 from faultlens.investigation_view import canonical_investigation_detail, investigation_view
@@ -498,6 +499,156 @@ def test_public_canonical_detail_only_projects_references_from_linked_turns(deli
     assert [(turn["id"], turn.get("result_type"), turn["investigation_id"]) for turn in history_turns] == [
         (origin, "handoff", investigation), (ordinary, None, None), (continuation, "report", investigation),
     ]
+
+
+def test_reference_selector_offers_formal_continuation_not_handoff(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(delivery_db, source, origin, [],
+                                 AgentRunResult(AgentRunStatus.HANDOFF, report="Need more context"))
+    assert eligible_references(delivery_db) == {"investigations": []}
+
+    _, _, continuation = _seed_turn(delivery_db, source)
+    text = "## Incident report\nThe upstream timed out."
+    deliver_turn(delivery_db, source, continuation, [{"role": "tool", "content": "private raw payload"}],
+                 AgentRunResult(AgentRunStatus.REPORT, report=text), selected_investigation_id=investigation)
+
+    report_id = history(delivery_db, source)["turns"][-1]["assistant_message_id"]
+    assert eligible_references(delivery_db) == {"investigations": [
+        {"id": investigation, "status": "completed", "report_id": report_id, "report": text},
+    ]}
+
+
+def test_submit_can_explicitly_reference_another_conversations_formal_report(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(delivery_db, source, origin, [], AgentRunResult(AgentRunStatus.REPORT, report="Formal report"))
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+
+    result = submit(delivery_db, task, receiver, "Explain the earlier conclusion", uuid4(), "reference",
+                    reference_ids=[investigation, investigation])
+
+    assert result["status"] == "queued"
+    receiving_history = history(delivery_db, receiver)
+    assert receiving_history["active_investigation"] is None
+    assert receiving_history["turns"][0]["investigation_id"] is None
+    assert [ref["investigation_id"] for ref in receiving_history["messages"][0]["references"]] == [str(investigation)]
+
+
+def test_conversation_history_reads_only_formal_report_text_for_canonical_reference(delivery_db) -> None:
+    source, _, turn = _seed_turn(delivery_db)
+    _seed_turn_records(delivery_db, source, turn)
+    text = "## Formal report\nThe upstream timed out."
+    investigation = deliver_turn(delivery_db, source, turn, [
+        {"role": "assistant", "content": text, "reasoning_content": "provider reasoning"},
+        {"role": "tool", "content": "private tool result"},
+    ], AgentRunResult(AgentRunStatus.REPORT, report=text))
+    report_id = history(delivery_db, source)["turns"][0]["assistant_message_id"]
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[investigation])
+
+    assert history(delivery_db, receiver)["messages"][0]["references"] == [{
+        "investigation_id": str(investigation), "status": "completed", "report_id": str(report_id),
+        "report": text, "report_unavailable_reason": None, "evidence": [],
+    }]
+
+
+def test_context_source_reads_reference_for_its_explicit_turn_only(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    _seed_turn_records(delivery_db, source, origin)
+    text = "A report, not a new observation."
+    investigation = deliver_turn(delivery_db, source, origin, [
+        {"role": "assistant", "content": text, "reasoning_content": "provider reasoning"},
+        {"role": "tool", "content": "private tool result"},
+    ], AgentRunResult(AgentRunStatus.REPORT, report=text))
+    report_id = history(delivery_db, source)["turns"][0]["assistant_message_id"]
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    selected = submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[investigation])
+    deliver_turn(delivery_db, receiver, selected["id"], [], AgentRunResult(AgentRunStatus.NONE, report="An explanation"))
+    unrelated = submit(delivery_db, task, receiver, "New question", uuid4(), "unrelated")
+
+    def load(conversation_id, turn_id):
+        store = PostgresConversationRepository(delivery_db, conversation_id, turn_id, uuid4(), uuid4())
+        return asyncio.run(store.load())
+
+    context_source = load(receiver, selected["id"])
+    assert context_source.referenced_reports == [{
+        "message_id": str(selected["user_message_id"]), "investigation_id": str(investigation),
+        "status": "completed", "report_id": str(report_id), "report": text,
+    }]
+    assert context_source.running_investigation is None
+    assert load(receiver, unrelated["id"]).referenced_reports == []
+    assert load(source, selected["id"]).referenced_reports == []
+
+
+def test_legacy_reference_contract_survives_report_and_evidence_retirement(delivery_db) -> None:
+    legacy, report_id, call_id, evidence_id = (uuid4() for _ in range(4))
+    report = {"conclusion": "Legacy conclusion", "evidence": [str(evidence_id)]}
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_conclusive','[]')",
+                     (legacy, legacy))
+        conn.execute("INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)",
+                     (report_id, legacy, Jsonb(report)))
+        conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                     "VALUES (%s,%s,'legacy-call','query','{}','succeeded','{}')", (call_id, legacy))
+        conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,completeness,value) "
+                     "VALUES (%s,%s,%s,'prometheus','service','complete','{}')", (evidence_id, legacy, call_id))
+    assert eligible_references(delivery_db) == {"investigations": [
+        {"id": legacy, "status": "completed_conclusive", "report_id": report_id, "report": report},
+    ]}
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    accepted = submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[legacy])
+    store = PostgresConversationRepository(delivery_db, receiver, accepted["id"], uuid4(), uuid4())
+    core = {"investigation_id": str(legacy), "status": "completed_conclusive", "report_id": str(report_id)}
+    assert asyncio.run(store.load()).referenced_reports == [
+        {**core, "message_id": str(accepted["user_message_id"]), "report": report},
+    ]
+    assert history(delivery_db, receiver)["messages"][0]["references"] == [{
+        **core, "report": report, "report_unavailable_reason": None,
+        "evidence": [{"id": str(evidence_id), "available": True, "unavailable_reason": None}],
+    }]
+
+    assert cleanup_reports(delivery_db, retention_seconds=3600, max_bytes=0) == 1
+    assert cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0) == 1
+    assert eligible_references(delivery_db) == {"investigations": []}
+    assert asyncio.run(store.load()).referenced_reports == []
+    assert history(delivery_db, receiver)["messages"][0]["references"] == [{
+        **core, "report": None, "report_unavailable_reason": "capacity",
+        "evidence": [{"id": str(evidence_id), "available": False, "unavailable_reason": "capacity"}],
+    }]
+    fresh_receiver = create_conversation(delivery_db)["id"]
+    with pytest.raises(HTTPException) as exc:
+        submit(delivery_db, task, fresh_receiver, "Explain the retired report", uuid4(), "retired", reference_ids=[legacy])
+    assert exc.value.status_code == 422
+    assert history(delivery_db, fresh_receiver)["messages"] == []
+
+
+def test_selector_and_submit_reject_handoff_failed_and_foreign_assistant_messages(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    handoff = deliver_turn(delivery_db, source, origin, [], AgentRunResult(AgentRunStatus.HANDOFF, report="Next steps"))
+    _, _, failed_turn = _seed_turn(delivery_db, source)
+    deliver_turn(delivery_db, source, failed_turn, [], AgentRunResult(AgentRunStatus.FAILED, error_code="incomplete"),
+                 selected_investigation_id=handoff)
+    foreign, _, other_turn = _seed_turn(delivery_db)
+    deliver_turn(delivery_db, foreign, other_turn, [], AgentRunResult(AgentRunStatus.NONE, report="Unrelated private answer"))
+    foreign_message_id = history(delivery_db, foreign)["turns"][0]["assistant_message_id"]
+    source2, _, origin2 = _seed_turn(delivery_db)
+    invalid_report = deliver_turn(delivery_db, source2, origin2, [], AgentRunResult(AgentRunStatus.REPORT, report="Formal text"))
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE turns SET assistant_message_id=%s WHERE id=%s", (foreign_message_id, origin2))
+        # Even a completed aggregate does not turn a handoff or failed Turn into a report.
+        conn.execute("UPDATE investigations SET status='completed' WHERE id=%s", (handoff,))
+
+    assert eligible_references(delivery_db) == {"investigations": []}
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    for investigation in (handoff, invalid_report):
+        with pytest.raises(HTTPException) as exc:
+            submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[investigation])
+        assert exc.value.status_code == 422
+    assert history(delivery_db, receiver)["messages"] == []
 
 
 def test_view_collects_only_linked_turn_tools_and_evidence(delivery_db) -> None:

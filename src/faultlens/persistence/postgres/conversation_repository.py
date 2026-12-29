@@ -11,6 +11,7 @@ from psycopg_pool import ConnectionPool
 
 from faultlens.investigation_title import investigation_display_name
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory, RunningInvestigationContext
+from faultlens.persistence.postgres.reference_reports import CANONICAL_REPORT_JOIN
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
 
@@ -43,13 +44,17 @@ class PostgresConversationRepository:
             ).fetchone()
             if summary is None:
                 raise RuntimeError("处理所属会话缺失")
-            referenced = conn.execute(
-                "SELECT m.id AS message_id,i.id AS investigation_id,i.status,r.id AS report_id,r.content AS report "
-                "FROM turns t JOIN message_investigation_references x ON x.message_id=t.user_message_id "
-                "JOIN messages m ON m.id=x.message_id JOIN investigations i ON i.id=x.investigation_id "
-                "JOIN investigation_reports r ON r.investigation_id=i.id WHERE t.id=%s ORDER BY x.investigation_id",
-                (self.turn_id,),
-            ).fetchall()
+            referenced = conn.execute(f"""
+                SELECT x.message_id,i.id AS investigation_id,i.status,COALESCE(r.id,canonical.report_id) AS report_id,
+                       COALESCE(r.content,to_jsonb(canonical.report)) AS report
+                FROM turns t JOIN message_investigation_references x
+                  ON x.message_id=t.user_message_id AND x.conversation_id=t.conversation_id
+                JOIN investigations i ON i.id=x.investigation_id
+                LEFT JOIN investigation_reports r ON r.investigation_id=i.id
+                {CANONICAL_REPORT_JOIN}
+                WHERE t.id=%s AND t.conversation_id=%s AND (r.id IS NOT NULL OR canonical.report_id IS NOT NULL)
+                ORDER BY x.investigation_id
+            """, (self.turn_id, self.conversation_id)).fetchall()
         return ConversationHistory(
             [{"id": str(row["id"]), "role": row["role"], "content": row["content"]} for row in rows],
             summary["context_summary"],

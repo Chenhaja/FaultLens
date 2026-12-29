@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { subscribe, SubscriptionError } from './realtime';
 
 interface ConversationSummary { id: string; created_at: string }
-interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport | null; report_unavailable_reason: 'expired' | 'capacity' | null; evidence: { id: string; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }[] }[] }
+interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport | string | null; report_unavailable_reason: 'expired' | 'capacity' | null; evidence: { id: string; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }[] }[] }
 interface Turn {
   id: string;
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'handed_off';
@@ -50,7 +50,12 @@ interface TcpTlsLimits {
 interface TcpTlsAuthorization { id: string; host: string; port: number; tls: boolean; created_at: string; revoked_at: string | null; status: string | null; result: Record<string, unknown> | null; checked_at: string | null }
 interface HttpHealthSpec { purpose: string; method: 'GET' | 'HEAD'; scheme: 'http' | 'https'; host: string; port: number; path: string; parameters: [string, string][]; execution_view: 'worker'; credential_ref: string | null; fingerprint: string }
 interface HttpHealthAuthorization { id: string; spec: HttpHealthSpec; fingerprint: string; created_at: string; revoked_at: string | null }
-interface ReferenceCandidate { id: string; status: string; report_id: string; report: InvestigationReport }
+interface ReferenceCandidate { id: string; status: string; report_id: string; report: InvestigationReport | string }
+
+function referenceLabel(report: ReferenceCandidate['report']): string {
+  if (typeof report !== 'string') return report.conclusion;
+  return report.trimStart().split('\n', 1)[0].replace(/^#{1,6}\s+/, '').trim().slice(0, 120);
+}
 interface PrometheusCapabilities { configured: boolean; tools: string[]; limits: { timeout_seconds: number; max_response_bytes: number; max_range_seconds: number; max_points: number } | null }
 interface LokiCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_entries: number; max_points: number } | null }
 interface TempoCapabilities { configured: boolean; tools: string[]; bounds: { timeout_seconds: number; max_response_bytes: number; max_traces: number } | null }
@@ -171,6 +176,7 @@ export default function App() {
   const active = (conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false)
     || (conversation?.supplements.some(receipt => receipt.status === 'pending_supplement') ?? false);
   const currentTurn = [...(conversation?.turns ?? [])].reverse().find(turn => ['queued', 'running', 'cancelling'].includes(turn.status));
+  const latestFormalReport = (conversation?.turns ?? []).filter(turn => turn.result_type === 'report').at(-1)?.assistant_message_id;
 
   useEffect(() => {
     let stopped = false;
@@ -178,7 +184,7 @@ export default function App() {
       .then(result => { if (!stopped) setReferenceCandidates(result.investigations); })
       .catch(() => { if (!stopped) setReferenceCandidates([]); });
     return () => { stopped = true; };
-  }, [reload]);
+  }, [reload, latestFormalReport]);
 
   useEffect(() => {
     if (!selected || !linkedInvestigationId || linkedInvestigationId === investigationId) {
@@ -840,7 +846,7 @@ export default function App() {
           <span className="speaker">{message.role === 'user' ? '你' : 'FaultLens'}</span>
           <div className="message-content" data-testid={message.role === 'assistant' ? 'assistant-message' : undefined}>{message.content}</div>
           {conversation.supplements.find(supplement => supplement.user_message_id === message.id) && (() => { const receipt = conversation.supplements.find(supplement => supplement.user_message_id === message.id)!; return <p className="status" role="status">{receipt.status === 'pending_supplement' ? '调查补充：已接收，待纳入' : receipt.status === 'included' ? '调查补充：已纳入分析输入；这不表示信息已证实或被认同，也不自动成为现场证据' : `调查补充：未纳入，原因：${receipt.status_reason === 'missing_agent_report' ? '模型未返回完整响应' : receipt.status_reason === 'legacy_no_durable_inclusion_receipt' ? '历史数据缺少可靠纳入记录' : receipt.status_reason ?? '调查未能继续处理'}`}</p>; })()}
-          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><details><summary>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</summary>{reference.report ? <><h3>{reference.report.conclusion}</h3><p>范围：{reference.report.coverage}</p><p>确定程度：{reference.report.certainty}</p><p>依据引用：{reference.report.evidence.map(id => { const evidence = reference.evidence.find(item => item.id === id); return evidence && !evidence.available ? `证据 ${id} 已清理，无法回查（${evidence.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）` : id; }).join('、') || '无'}</p><p>其他解释：{reference.report.alternatives.join('；')}</p><p>信息缺口：{reference.report.gaps.join('；')}</p><p>建议：{reference.report.recommendations.join('；')}</p><p>风险：{reference.report.risks.join('；')}</p><p>恢复状态：{reference.report.recovery_status}</p>{reference.report.recovery_judgment && <p>恢复验证：{reference.report.recovery_judgment.status === 'met' ? '满足' : reference.report.recovery_judgment.status === 'not_met' ? '未满足' : '证据不足'} · 判据来源：{reference.report.recovery_judgment.criterion_source} · 范围：{reference.report.recovery_judgment.scope}</p>}</> : <p role="status">历史报告已按保留策略清理，无法回查（{reference.report_unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）。</p>}</details></li>)}</ul></section>}
+          {message.references && message.references.length > 0 && <section aria-label="引用的历史调查报告"><strong>引用的历史报告（只读快照；未读取底层证据）</strong><ul>{message.references.map(reference => <li key={reference.investigation_id}><details><summary>调查 {reference.investigation_id.slice(0, 8)} · {reference.status} · 报告 {reference.report_id.slice(0, 8)}</summary>{typeof reference.report === 'string' ? <p className="message-content">{reference.report}</p> : reference.report ? <><h3>{reference.report.conclusion}</h3><p>范围：{reference.report.coverage}</p><p>确定程度：{reference.report.certainty}</p><p>依据引用：{reference.report.evidence.map(id => { const evidence = reference.evidence.find(item => item.id === id); return evidence && !evidence.available ? `证据 ${id} 已清理，无法回查（${evidence.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）` : id; }).join('、') || '无'}</p><p>其他解释：{reference.report.alternatives.join('；')}</p><p>信息缺口：{reference.report.gaps.join('；')}</p><p>建议：{reference.report.recommendations.join('；')}</p><p>风险：{reference.report.risks.join('；')}</p><p>恢复状态：{reference.report.recovery_status}</p>{reference.report.recovery_judgment && <p>恢复验证：{reference.report.recovery_judgment.status === 'met' ? '满足' : reference.report.recovery_judgment.status === 'not_met' ? '未满足' : '证据不足'} · 判据来源：{reference.report.recovery_judgment.criterion_source} · 范围：{reference.report.recovery_judgment.scope}</p>}</> : <p role="status">历史报告已按保留策略清理，无法回查（{reference.report_unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）。</p>}</details></li>)}</ul></section>}
           {conversation.turns.filter(turn => turn.user_message_id === message.id).map(turn => <div key={turn.id}>
             <small>处理尝试 {turn.attempt_number}</small>
             {turn.status === 'running' && <button type="button" disabled={busy} onClick={() => void act('cancel_turn', turn)}>取消本轮</button>}
@@ -877,7 +883,7 @@ export default function App() {
       {!investigationId && !directInvestigation && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
         {referenceCandidates.length > 0 && <label htmlFor="investigation-references">引用已完成调查报告（可多选，不会重跑或读取底层材料）</label>}
-        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={referenceIds} disabled={busy || active || loading} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {candidate.report.conclusion}</option>)}</select>}
+        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={referenceIds} disabled={busy || active || loading} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
         <textarea id="message" ref={input} value={draft} disabled={!selected || busy} rows={3}
           placeholder={selected ? '描述你的问题，请勿输入密钥或凭证' : '请先新建或选择会话'}
           onChange={event => { if (selected) setDrafts(current => ({ ...current, [selected]: event.target.value })); }} />
