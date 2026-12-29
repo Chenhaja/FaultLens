@@ -311,10 +311,11 @@ def deliver_turn(
                 conn.execute(
                     "UPDATE turns SET investigation_id=%s,status=%s,"
                     "response=%s,assistant_message_id=%s,error_code=NULL,error_message=NULL,"
-                    "turn_checkpoint=%s,model_turn=%s WHERE id=%s AND conversation_id=%s",
+                    "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
+                    "WHERE id=%s AND conversation_id=%s",
                     (investigation_id if is_origin else None,
                      "handed_off" if is_origin else "succeeded", Jsonb(result_payload),
-                     assistant_id, Jsonb(messages), result.model_turn, turn_id, conversation_id),
+                     assistant_id, Jsonb(messages), result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
                 conn.execute(
                     "INSERT INTO investigation_turns("

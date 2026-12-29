@@ -187,12 +187,14 @@ def test_handoff_materializes_running_investigation_and_question_receipt(deliver
     investigation_id = deliver_turn(
         delivery_db, conversation_id, turn_id, [],
         AgentRunResult(AgentRunStatus.HANDOFF, report="which region?", question_receipt=receipt, model_turn=1),
+        sensitive_processed=True,
     )
 
     assert investigation_id is not None
     assert _row(delivery_db, "SELECT status FROM investigations WHERE id=%s", (investigation_id,))["status"] == "running"
-    turn = _row(delivery_db, "SELECT status,response,investigation_id FROM turns WHERE id=%s", (turn_id,))
+    turn = _row(delivery_db, "SELECT status,response,investigation_id,sensitive_processed FROM turns WHERE id=%s", (turn_id,))
     assert turn["status"] == "handed_off"
+    assert turn["sensitive_processed"] is True
     assert turn["investigation_id"] == investigation_id
     assert turn["response"]["question_receipt"] == receipt
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == investigation_id
