@@ -47,7 +47,9 @@ class TurnMappingAccess:
 async def submit_turn_mapping(call: ToolCall) -> dict[str, Any]:
     """Use only the configured connection identity; mapping never queries it."""
     context, identity = call.context, call.identity
-    access = context.capabilities.get(SUBMIT_SERVICE_MAPPING) if context is not None else None
+    if context is None:
+        raise ValueError("mapping call has no claimed executor")
+    access = context.capabilities.get(SUBMIT_SERVICE_MAPPING)
     if (not isinstance(access, TurnMappingAccess) or identity is None or identity.call_id != call.call_id
             or call.name != SUBMIT_SERVICE_MAPPING):
         raise ValueError("mapping call has no claimed executor")
