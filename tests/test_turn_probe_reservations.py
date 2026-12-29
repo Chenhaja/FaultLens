@@ -16,7 +16,11 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from faultlens import migrate
 from faultlens.conversations import cancel_turn
 from faultlens.db import create_pool
-from faultlens.persistence.postgres.probe_approvals import create_tcp_tls, revoke_approval
+from faultlens.http_health_spec import HttpHealthSpec
+from faultlens.persistence.postgres.http_health_reservations import (
+    HttpHealthCall, HttpHealthReservationDenied, PostgresHttpHealthReservations,
+)
+from faultlens.persistence.postgres.probe_approvals import create_http_health, create_tcp_tls, revoke_approval
 from faultlens.persistence.postgres.probe_reservations import (
     PostgresTcpTlsReservations, TcpTlsCall, TcpTlsReservationDenied,
 )
@@ -237,3 +241,227 @@ def test_quotas_follow_conversation_and_target_across_turns_and_reapproval(probe
         current.reserve(_approved_call(current, host="third.example.test", call_id="third", index=2))
     independent = _claim_turn(probe_db, worker=current.worker_run_id)
     _finish(independent, _approved_call(independent))
+
+
+def _claim_http_turn(pool, conversation=None, worker=None):
+    owner = _claim_turn(pool, conversation, worker)
+    return PostgresHttpHealthReservations(pool, owner.conversation_id, owner.turn_id,
+                                          owner.attempt_id, owner.worker_run_id)
+
+
+def _approved_http_call(owner, *, path="/ready", model_turn=1, call_id="health", index=0):
+    spec = HttpHealthSpec.create(
+        purpose="Check readiness", safety_confirmed=True, method="GET", scheme="https",
+        host="health.example.test", port=443, path=path, parameters=(("region", "test"),),
+        execution_view="worker", credential_ref=None,
+    )
+    approval = create_http_health(owner.pool, owner.conversation_id, spec)
+    return HttpHealthCall(model_turn, call_id, index, approval["id"], approval["fingerprint"])
+
+
+def test_http_health_persists_a_terminal_summary_without_reissuing_the_call(probe_db):
+    owner = _claim_http_turn(probe_db)
+    call = _approved_http_call(owner)
+    assert owner.reconcile(call).state == "missing"
+    receipt = owner.reserve(call)
+    reserved = owner.reconcile(call)
+    assert (reserved.state, reserved.result) == ("reserved", None)
+    assert not hasattr(reserved, "receipt")
+    owner.begin(call, receipt)
+    assert owner.reconcile(call).state == "in_progress"
+    with pytest.raises(HttpHealthReservationDenied, match="^reservation_not_usable$"):
+        owner.begin(call, receipt)
+    safe_summary = {"status": "succeeded", "status_code": 204, "headers": {"content-type": "text/plain"},
+                    "body_bytes": 0, "body_complete": True, "network_view": "worker"}
+    owner.complete(call, receipt, safe_summary)
+    assert revoke_approval(probe_db, owner.conversation_id, "http-health", call.authorization_id)
+    completed = owner.reconcile(call)
+    assert (completed.state, completed.result) == ("completed", safe_summary)
+    with pytest.raises(HttpHealthReservationDenied, match="^call_already_reserved$"):
+        owner.reserve(call)
+    with pytest.raises(HttpHealthReservationDenied, match="^reservation_not_usable$"):
+        owner.complete(call, receipt, {"status": "failed"})
+
+
+def test_http_health_recovery_is_read_only_even_when_the_ledger_is_missing(probe_db):
+    owner = _claim_http_turn(probe_db)
+    call = _approved_http_call(owner)
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    replacement = replace(owner, attempt_id=uuid4(), worker_run_id=uuid4())
+    with probe_db.connection() as conn:
+        conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=1,reconciled_at=now() WHERE id=%s",
+                     (owner.worker_run_id,))
+        conn.execute("INSERT INTO worker_runs (id) VALUES (%s)", (replacement.worker_run_id,))
+        conn.execute("UPDATE turns SET attempt_id=%s,worker_run_id=%s,recovery_count=1,recovered_run_id=%s WHERE id=%s",
+                     (replacement.attempt_id, replacement.worker_run_id, owner.worker_run_id, owner.turn_id))
+
+    with pytest.raises(HttpHealthReservationDenied, match="^worker_owner_lost$"):
+        owner.complete(call, receipt, {"status": "succeeded"})
+    with pytest.raises(HttpHealthReservationDenied, match="^worker_owner_lost$"):
+        owner.reconcile(call)
+    with pytest.raises(HttpHealthReservationDenied, match="^reservation_not_usable$"):
+        replacement.begin(call, receipt)
+    interrupted = replacement.reconcile(call)
+    assert (interrupted.state, interrupted.result) == ("unknown", None)
+    with pytest.raises(HttpHealthReservationDenied, match="^call_already_reserved$"):
+        replacement.reserve(call)
+    missing = replace(call, call_id="missing", call_index=1)
+    assert replacement.reconcile(missing).state == "missing"
+    with pytest.raises(HttpHealthReservationDenied, match="^recovered_call_not_admissible$"):
+        replacement.reserve(missing)
+
+
+@pytest.mark.parametrize("completed_before_cancel", [False, True])
+def test_http_health_cancelled_turn_never_reconciles_a_deliverable_result(probe_db, completed_before_cancel):
+    owner = _claim_http_turn(probe_db)
+    call = _approved_http_call(owner)
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    result = {"status": "succeeded", "status_code": 204}
+    if completed_before_cancel:
+        owner.complete(call, receipt, result)
+    assert cancel_turn(probe_db, owner.conversation_id, owner.turn_id)["status"] == "cancelling"
+    with pytest.raises(HttpHealthReservationDenied, match="^worker_owner_lost$"):
+        replace(owner, attempt_id=uuid4()).complete(call, receipt, result)
+    if not completed_before_cancel:
+        owner.complete(call, receipt, result)  # A live late completion is audit-only.
+    cancelled = owner.reconcile(call)
+    assert (cancelled.state, cancelled.result) == ("cancelled", None)
+    with pytest.raises(HttpHealthReservationDenied, match="^turn_not_active$"):
+        owner.begin(call, receipt)
+    with pytest.raises(HttpHealthReservationDenied, match="^turn_not_active$"):
+        owner.reserve(replace(call, model_turn=2))
+
+
+def _age_http_attempts(pool, *, seconds=2):
+    # Advance ledger clock inputs, not process time; assertions use the public seam.
+    with pool.connection() as conn:
+        conn.execute("UPDATE conversation_http_health_reservations "
+                     "SET reserved_at=reserved_at-make_interval(secs=>%s),"
+                     "expires_at=expires_at-make_interval(secs=>%s),"
+                     "started_at=started_at-make_interval(secs=>%s)", (seconds, seconds, seconds))
+
+
+def test_http_health_charges_stopped_calls_across_reapproval_and_turns(probe_db):
+    first = _claim_http_turn(probe_db)
+    original = _approved_http_call(first)
+    receipt = first.reserve(original)
+    assert revoke_approval(probe_db, first.conversation_id, "http-health", original.authorization_id)
+    with pytest.raises(HttpHealthReservationDenied, match="^authorization_revoked$"):
+        first.begin(original, receipt)
+    assert first.reconcile(original).state == "stopped"
+    assert cancel_turn(probe_db, first.conversation_id, first.turn_id)["status"] == "cancelling"
+    with probe_db.connection() as conn:
+        conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s", (first.turn_id,))
+    current = _claim_http_turn(probe_db, first.conversation_id, worker=first.worker_run_id)
+    reapproved = _approved_http_call(current)
+    other = _approved_http_call(current, path="/live")
+    with pytest.raises(HttpHealthReservationDenied, match="^frequency_limit_exhausted$"):
+        current.reserve(reapproved)
+    with pytest.raises(HttpHealthReservationDenied, match="^conversation_frequency_limit_exhausted$"):
+        current.reserve(other)
+
+    for model_turn in (1, 2):
+        _age_http_attempts(probe_db)
+        _finish(current, replace(reapproved, model_turn=model_turn))
+    _age_http_attempts(probe_db)
+    with pytest.raises(HttpHealthReservationDenied, match="^attempt_limit_exhausted$"):
+        current.reserve(replace(reapproved, model_turn=3))
+    for model_turn in (3, 4, 5):
+        _finish(current, replace(other, model_turn=model_turn))
+        _age_http_attempts(probe_db)
+    with pytest.raises(HttpHealthReservationDenied, match="^conversation_attempt_limit_exhausted$"):
+        current.reserve(_approved_http_call(current, path="/startup", model_turn=6))
+
+    independent = _claim_http_turn(probe_db, worker=current.worker_run_id)
+    _finish(independent, _approved_http_call(independent))
+
+
+def test_http_health_rejects_a_raw_exchange_without_poisoning_the_terminal_summary(probe_db):
+    owner = _claim_http_turn(probe_db)
+    call = _approved_http_call(owner)
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    processed = {"status": "succeeded", "status_code": 200, "headers": {"content-type": "[REDACTED]"}}
+    for raw in (
+        {"status": "running"}, processed | {"body": "raw response"},
+        processed | {"headers": {"set-cookie": "not approved for retention"}},
+        processed | {"status_code": {"body": "not a summary field"}},
+    ):
+        with pytest.raises(HttpHealthReservationDenied, match="^invalid_probe_result$"):
+            owner.complete(call, receipt, raw)
+    assert owner.reconcile(call).state == "in_progress"
+    owner.complete(call, receipt, processed)
+    assert owner.reconcile(call).result == processed
+
+
+def test_http_health_fences_the_exact_grant_and_both_logical_call_keys(probe_db):
+    owner = _claim_http_turn(probe_db)
+    other = _claim_http_turn(probe_db, worker=owner.worker_run_id)
+    call = _approved_http_call(owner)
+    for wrong_owner in (
+        replace(owner, conversation_id=other.conversation_id), replace(owner, turn_id=other.turn_id),
+        replace(owner, attempt_id=uuid4()), replace(owner, worker_run_id=uuid4()),
+    ):
+        with pytest.raises(HttpHealthReservationDenied, match="^worker_owner_lost$"):
+            wrong_owner.reserve(call)
+    for wrong_call in (
+        replace(call, authorization_id=_approved_http_call(other).authorization_id),
+        replace(call, fingerprint=_approved_http_call(owner, path="/other").fingerprint),
+        replace(call, authorization_id=uuid4()),
+    ):
+        with pytest.raises(HttpHealthReservationDenied, match="^authorization_required$"):
+            owner.reserve(wrong_call)
+
+    receipt = owner.reserve(call)
+    for conflict in (
+        replace(call, call_id="other"), replace(call, call_index=1),
+        replace(call, fingerprint="0" * 64),
+        replace(call, authorization_id=_approved_http_call(owner).authorization_id),
+    ):
+        for access in (owner.reserve, owner.reconcile):
+            with pytest.raises(HttpHealthReservationDenied, match="^call_identity_conflict$"):
+                access(conflict)
+    with pytest.raises(HttpHealthReservationDenied, match="^reservation_not_usable$"):
+        owner.begin(call, uuid4())
+    owner.begin(call, receipt)
+
+
+def test_http_health_competing_targets_share_one_slot_and_expiry_cannot_restart_a_call(probe_db):
+    owner = _claim_http_turn(probe_db)
+    calls = (_approved_http_call(owner), _approved_http_call(owner, path="/other", call_id="other", index=1))
+    barrier = Barrier(2, timeout=5)
+
+    def reserve(call):
+        barrier.wait()
+        try:
+            return owner.reserve(call)
+        except HttpHealthReservationDenied as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        receipts = list(executor.map(reserve, calls))
+    assert receipts.count("concurrency_limit_exhausted") == 1
+    loser = receipts.index("concurrency_limit_exhausted")
+    winner = 1 - loser
+    _age_http_attempts(probe_db, seconds=10)
+    with pytest.raises(HttpHealthReservationDenied, match="^reservation_expired$"):
+        owner.begin(calls[winner], receipts[winner])
+    assert owner.reconcile(calls[winner]).state == "stopped"
+    with pytest.raises(HttpHealthReservationDenied, match="^call_already_reserved$"):
+        owner.reserve(calls[winner])
+    _finish(owner, calls[loser])
+
+
+def test_http_health_delayed_begin_does_not_collapse_pacing(probe_db):
+    owner = _claim_http_turn(probe_db)
+    call = _approved_http_call(owner)
+    receipt = owner.reserve(call)
+    _age_http_attempts(probe_db)  # Simulate work between reserve and begin; the receipt remains usable.
+    owner.begin(call, receipt)
+    owner.complete(call, receipt, {"status": "failed", "error_code": "stub_failure"})
+    with pytest.raises(HttpHealthReservationDenied, match="^frequency_limit_exhausted$"):
+        owner.reserve(replace(call, model_turn=2))
+    with pytest.raises(HttpHealthReservationDenied, match="^conversation_frequency_limit_exhausted$"):
+        owner.reserve(_approved_http_call(owner, path="/other", model_turn=2))
