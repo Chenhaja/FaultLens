@@ -74,7 +74,7 @@ class ModelFailure(Exception):
             elif key == "parse_reason" and value in {
                 "sse_framing", "sse_json", "chunk_envelope", "finish_reason",
                 "message_structure", "tool_structure", "tool_arguments",
-                "unsupported_delta", "unsafe_text", "truncated_prose",
+                "unsupported_delta", "unsafe_text", "truncated_prose", "empty_prose",
             }:
                 self.diagnostics[key] = value
 
@@ -111,11 +111,13 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
     calls = message.get("tool_calls")
     if message.get("role") != "assistant":
         raise _invalid_response("message_structure")
+    empty_prose = False
     if choice.get("finish_reason") == "stop":
         if calls:
             raise _invalid_response("tool_structure")
-        if not isinstance(content, str) or not content.strip():
+        if content is not None and not isinstance(content, str):
             raise _invalid_response("message_structure")
+        empty_prose = content is None or not content.strip()
     elif choice.get("finish_reason") == "tool_calls":
         if content is not None and not isinstance(content, str):
             raise _invalid_response("message_structure")
@@ -155,6 +157,8 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
         json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError):
         raise _invalid_response("unsafe_text") from None
+    if empty_prose:
+        raise _invalid_response("empty_prose")
     return result
 
 

@@ -435,8 +435,14 @@ def test_final_report_with_forbidden_streamed_tool_call_never_executes_or_compen
     )
 
 
-@pytest.mark.parametrize("finish", ["length", "max_tokens"])
-def test_early_truncated_report_after_tool_work_gets_one_tools_disabled_handoff(react_model_stub, finish: str) -> None:
+@pytest.mark.parametrize(("finish", "content"), [
+    pytest.param("length", "The preliminary evidence suggests", id="length"),
+    pytest.param("max_tokens", "The preliminary evidence suggests", id="max_tokens"),
+    pytest.param("stop", "", id="empty-stop"),
+])
+def test_early_undeliverable_report_after_tool_work_gets_one_tools_disabled_handoff(
+    react_model_stub, finish: str, content: str,
+) -> None:
     import json
     from faultlens.prompt import request_context_message
     from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
@@ -450,7 +456,7 @@ def test_early_truncated_report_after_tool_work_gets_one_tools_disabled_handoff(
             }],
         }}]}),
         stream_reply({"choices": [{"finish_reason": finish, "message": {
-            "role": "assistant", "content": "The preliminary evidence suggests",
+            "role": "assistant", "content": content,
         }}]}),
         stream_reply({"choices": [{"finish_reason": "stop", "message": {
             "role": "assistant", "content": "The API returned 503. Check upstream health next.",

@@ -109,8 +109,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
 
     The final normal model turn is always a tools=[] request.  A non-empty
     assistant正文 after tool work is the report. An undeliverable final report,
-    including early truncated prose after tool work, can get one tools=[]
-    handoff request; a forbidden tool call cannot.
+    including early empty or truncated prose after tool work, can get one
+    tools=[] handoff request; a forbidden tool call cannot.
     """
     tools = runtime.tools
     model_turn = runtime.model_turn_start
@@ -129,9 +129,11 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
                 report_expected = final_round or (request_tools == [] and has_investigation_material)
-                truncated_report = (has_investigation_material and exc.code == "invalid_model_response"
-                                    and exc.diagnostics.get("parse_reason") == "truncated_prose")
-                if (report_expected and exc.code in _UNDELIVERABLE_REPORT_ERRORS) or truncated_report:
+                undeliverable_prose = (
+                    has_investigation_material and exc.code == "invalid_model_response"
+                    and exc.diagnostics.get("parse_reason") in {"empty_prose", "truncated_prose"}
+                )
+                if (report_expected and exc.code in _UNDELIVERABLE_REPORT_ERRORS) or undeliverable_prose:
                     return await _handoff(runtime, model_turn)
                 raise
             message, finish = _assistant_response(response)
