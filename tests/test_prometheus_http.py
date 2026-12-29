@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
@@ -166,7 +166,13 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         evidence_id, = payload["evidence_ids"]
         detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
         assert detail.status_code == 200 and detail.json()["report"] == report
-        assert detail.json()["evidence"] == [] and detail.json()["tool_calls"] == []
+        assert detail.json()["evidence"] == []
+        calls = detail.json()["tool_calls"]
+        assert len(calls) == (0 if wal_failure else 2)
+        for index, (call, status) in enumerate(zip(calls, ("failed", "completed"))):
+            assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
+                            "call_index": index, "status": status, "result": {}}
+        assert evidence_id not in detail.text and "metric-one" not in detail.text
         assert all(secret not in detail.text + json.dumps(history) + app.log_text()
                    for secret in (private_label, source_token, "fixture field value"))
         # The public read model deliberately does not expose raw artifacts. Use
@@ -196,6 +202,80 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert upstream.calls == ["/api/v1/query?query=up"] and len(app.calls) == 2
     finally:
         upstream.close()
+
+
+def test_investigation_detail_orders_only_linked_tool_metadata(app: Harness) -> None:
+    from types import SimpleNamespace
+
+    from faultlens.db import create_pool
+    from faultlens.persistence.postgres.conversation_repository import deliver_turn
+    from faultlens.react_loop import AgentRunResult, AgentRunStatus
+
+    app.start()
+    conversation, foreign_conversation = UUID(app.create()), UUID(app.create())
+    marker = "PRIVATE-8765"
+    checkpoint = [{"role": "tool", "content": "SYNTHETIC-CHECKPOINT"}]
+
+    def enqueue(owner: UUID, question: str) -> UUID:
+        accepted = app.send(str(owner), question)
+        assert accepted.status_code == 202, accepted.text
+        return UUID(accepted.json()["id"])
+
+    settings = SimpleNamespace(dsn=app.env["FAULTLENS_DATABASE_DSN"])
+    with create_pool(settings) as pool:
+        origin = enqueue(conversation, "Inspect the metric")
+        investigation = deliver_turn(pool, conversation, origin, checkpoint,
+                                     AgentRunResult(AgentRunStatus.HANDOFF, report="Which region?", model_turn=2))
+        ordinary = enqueue(conversation, "Unrelated question")
+        assert deliver_turn(pool, conversation, ordinary, [],
+                            AgentRunResult(AgentRunStatus.NONE, report="Ordinary answer")) is None
+        continuation = enqueue(conversation, "EU region")
+        assert deliver_turn(pool, conversation, continuation, [],
+                            AgentRunResult(AgentRunStatus.FAILED, error_code="fixture_failure"),
+                            selected_investigation_id=investigation) == investigation
+        foreign = enqueue(foreign_conversation, "Foreign question")
+        foreign_investigation = deliver_turn(pool, foreign_conversation, foreign, [],
+                                             AgentRunResult(AgentRunStatus.REPORT, report="Unrelated report"))
+        assert investigation is not None and foreign_investigation is not None
+
+        expected = [
+            (origin, 1, 0, "z-first", "prometheus_query", "completed"),
+            (origin, 1, 1, "a-second", "prometheus_query", "failed"),
+            (origin, 2, 0, "z-first", "tempo_search", "unknown"),
+            (continuation, 1, 0, "z-first", "loki_query_logs", "failed"),
+        ]
+        excluded = [
+            (ordinary, 1, 0, "unlinked", "prometheus_query", "completed"),
+            (foreign, 1, 0, "outside", "prometheus_query", "completed"),
+            (origin, 1, 2, "unsupported", f"https://example.invalid/{marker}", "failed"),
+        ]
+        ids = [uuid4() for _ in expected + excluded]
+        with pool.connection() as conn:
+            for id_, (turn, model_turn, index, call_id, name, status) in reversed(list(zip(ids, expected + excluded))):
+                owner = foreign_conversation if turn == foreign else conversation
+                conn.execute("""
+                    INSERT INTO investigation_tool_calls
+                        (id,conversation_id,turn_id,model_turn,call_index,call_id,tool_name,arguments,status,result,
+                         completed_at,assistant_content,rationale,observation,next_step)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,'{"query":"SYNTHETIC-ARGUMENT"}',%s,
+                            '{"data":"SYNTHETIC-RESULT","returned_after_cancel":true}',now(),%s,%s,%s,%s)
+                """, (id_, owner, turn, model_turn, index, call_id, name, status,
+                      "SYNTHETIC-ASSISTANT", "SYNTHETIC-REASONING", "SYNTHETIC-OBSERVATION", "SYNTHETIC-NEXT-STEP"))
+
+    endpoint = f"/api/investigations/{investigation}"
+    assert app.client.get(endpoint, auth=None).status_code == 401
+    response = app.client.get(endpoint)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["tool_calls"] == [
+        {"id": str(id_), "tool_name": name, "model_turn": model_turn, "call_index": index,
+         "status": status, "result": {}}
+        for id_, (_, model_turn, index, _, name, status) in zip(ids, expected)
+    ]
+    assert detail["evidence"] == []
+    assert not any(private in response.text for private in ("SYNTHETIC-", marker, "z-first", "example.invalid"))
+    assert app.client.get(endpoint).json() == detail
+    assert app.calls == []
 
 
 @pytest.mark.parametrize("deny", ["connection", "egress"])

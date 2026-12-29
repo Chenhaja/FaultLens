@@ -1613,7 +1613,10 @@ def test_conversation_turn_reads_scoped_original_and_delivers_report(app: Harnes
         "assistant_message_id": turn["assistant_message_id"], "assistant_content": report,
         "error_code": None, "error_message": None,
     }]
-    assert body["tool_calls"] == [] and body["evidence"] == []
+    assert body["evidence"] == []
+    call, = body["tool_calls"]
+    assert call == {"id": str(UUID(call["id"])), "tool_name": "read_context_message", "model_turn": 1,
+                    "call_index": 0, "status": "completed", "result": {}}
     assert "scoped-original" not in detail.text and "reasoning_content" not in detail.text
     assert app.client.get(f"/api/investigations/{uuid4()}").status_code == 404
     assert len(app.calls) == 3 and not app.reply_overflow
