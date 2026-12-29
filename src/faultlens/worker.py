@@ -25,9 +25,6 @@ from faultlens.react_loop import AgentRunStatus
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
-from faultlens.prometheus import PrometheusFailure
-from faultlens.loki import LokiFailure
-from faultlens.tempo import TempoFailure
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import (
     missing_report_event, render_production_request,
@@ -42,6 +39,7 @@ from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
 from faultlens.supervisor import register_worker
+from faultlens.tools import legacy_passive
 from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls
 
 logger = logging.getLogger("faultlens.worker")
@@ -68,29 +66,6 @@ def _tool_call_from_item(item: dict[str, Any], registry: ToolRegistry) -> ToolCa
         mode = ExecutionMode.SERIAL
     return ToolCall(call_id, name, arguments, mode=mode)
 
-
-async def _execute_investigation_tool(
-    call: ToolCall, registry: ToolRegistry, toolset: ToolSet, pool: Any,
-    investigation_id: UUID, settings: Settings, policy: SensitivePolicy,
-    *, model_round: int, observations_allowed: bool,
-) -> Any:
-    """Invoke the validated owning-domain executor for a live investigation call."""
-    observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
-    declaration = validate_tool_call(registry, toolset, call.name, call.arguments)
-    if call.name not in observation_names:
-        return call.arguments
-    try:
-        return await asyncio.to_thread(
-            declaration.executor, pool, investigation_id, call.call_id,
-            call.name, call.arguments, settings, policy,
-            model_round=model_round, observations_allowed=observations_allowed,
-        )
-    except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
-        code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else (
-            "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
-            else "invalid_observation_arguments"
-        )
-        return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
 
 async def _admit_tool_call(
     pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
@@ -132,15 +107,14 @@ async def _admit_tool_call(
         call, registry, toolset, invoke,
         record=record, defer_settlement=True, propagate_executor_errors=True,
     )
-    observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
-    if call.state is CallState.RUNNING and call.name in observation_names:
-        result = call.result if isinstance(call.result, dict) else {"status": "failed", "error_code": "tool_execution_failed"}
-        state = "failed" if result.get("status") in {"failed", "denied", "rejected"} else "completed"
+    settlement = legacy_passive.lifecycle_completion(call)
+    if settlement is not None:
+        state, result = settlement
         investigations.set_tool_lifecycle(
             pool, investigation_id, model_round, call_id, state, result,
             job_id=job_id, worker_run_id=worker_run_id,
         )
-    if call.state is CallState.FAILED or call.name in observation_names:
+    if call.state is CallState.FAILED or legacy_passive.handles(call.name):
         investigations.record_user_progress(
             pool, investigation_id, model_round, call_id, call.name, call.result,
             job_id=job_id, worker_run_id=worker_run_id,
@@ -620,7 +594,6 @@ async def run() -> None:
                 # authoritative. Configuration selects names; it must not redeclare tools.
                 registry = tool_registry
                 active_set = toolset_for_schemas(legacy_flow, toolset)
-                observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
                 agent_message = response["choices"][0]["message"]
                 legacy_executors = legacy_controls.bind(registry, model_round, agent_message, frozenset(
                     item["id"] for item in messages if "id" in item
@@ -634,10 +607,13 @@ async def run() -> None:
                     if bound is not None:
                         result = await asyncio.to_thread(bound, pool, identifier, job_id, worker_run_id, model_round, call)
                         return LegacyControlOutcome(result)
-                    return await _execute_investigation_tool(
-                        call, registry, active_set, pool, identifier, settings, policy,
-                        model_round=model_round, observations_allowed=observations_allowed,
-                    )
+                    if legacy_passive.handles(call.name):
+                        return await legacy_passive.execute(
+                            call, registry, active_set, pool, identifier, settings, policy,
+                            model_round=model_round, observations_allowed=observations_allowed,
+                        )
+                    validate_tool_call(registry, active_set, call.name, call.arguments)
+                    return call.arguments
                 validation_errors: list[dict[str, Any]] = []
                 try:
                     active_set.validate(registry)
@@ -654,10 +630,10 @@ async def run() -> None:
                 if validation_errors and any(
                     item["function"]["name"] != "submit_report" for item in validation_errors
                 ) and (
-                    len(calls) == 1 or any(item["function"]["name"] not in observation_names for item in calls)
+                    len(calls) == 1 or any(not legacy_passive.handles(item["function"]["name"]) for item in calls)
                 ):
                     raise ModelFailure("unsupported_investigation_tool")
-                if len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
+                if len(calls) != 1 and (not calls or any(not legacy_passive.handles(item["function"]["name"]) for item in calls)):
                     raise ModelFailure("unsupported_investigation_tool")
                 agent_message.setdefault("content", None)
                 if pending_tool_call is None:
@@ -819,7 +795,7 @@ async def run() -> None:
                     pending_tool_call = None
                     model_round += 1
                     continue
-                if name in observation_names:
+                if legacy_passive.handles(name):
                     batch_results: list[dict[str, Any]] = list(invalid_tool_messages)
                     refresh_acquisitions: list[tuple[Source, str]] = []
                     for batch_call in executable_calls:
@@ -828,9 +804,7 @@ async def run() -> None:
                         if investigations.is_cancelled(pool, identifier):
                             return
                         admitted = admitted_calls[batch_call["id"]]
-                        tool_result = admitted.result if isinstance(admitted.result, dict) else {
-                            "status": "failed", "error_code": "tool_execution_failed", "evidence_ids": [], "requeried": False,
-                        }
+                        tool_result = legacy_passive.result_for_model(admitted.result)
                         if tool_result.get("status") == "failed":
                             tool_result = await asyncio.to_thread(
                                 investigations.record_tool_failure, pool, identifier,
@@ -841,10 +815,9 @@ async def run() -> None:
                             return
                         result_message = {"role": "tool", "tool_call_id": batch_call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}
                         batch_results.append(result_message)
-                        refresh_source: Source = "tempo" if batch_name in investigations.TEMPO_TOOL_NAMES else "loki" if batch_name in investigations.LOKI_TOOL_NAMES else "prometheus"
-                        # read_evidence only re-presents an already collected observation.
-                        if not batch_name.endswith("_read_evidence"):
-                            refresh_acquisitions.append((refresh_source, batch_call["id"]))
+                        acquisition = legacy_passive.refresh_acquisition(batch_name, batch_call["id"])
+                        if acquisition is not None:
+                            refresh_acquisitions.append(acquisition)
                     results_by_id = {item["tool_call_id"]: item for item in batch_results}
                     messages = [*messages, agent_message, *(results_by_id[item["id"]] for item in calls)]
                     new_supplements = unrepresented_supplements(messages)

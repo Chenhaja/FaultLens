@@ -567,7 +567,10 @@ def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(r
         assert app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json() == {"refreshes": []}
         prompt_tools = [item for item in app.calls[1]["body"]["messages"] if item["role"] == "tool"]
         assert [item["tool_call_id"] for item in prompt_tools] == ["trace", "series", "logs"]
-        assert [json.loads(item["content"])["status"] for item in prompt_tools] == ["success", "success", "failed"]
+        results = [json.loads(item["content"]) for item in prompt_tools]
+        assert [result["status"] for result in results] == ["success", "success", "failed"]
+        assert results[2] == {"status": "failed", "error_code": "loki_http_error",
+                              "evidence_ids": [], "requeried": False}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         history = app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json()["refreshes"]
