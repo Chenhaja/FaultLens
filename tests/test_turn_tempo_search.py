@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.harness import run_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
+from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
 from test_conversation_http import Harness, app
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
@@ -91,6 +93,37 @@ def test_claimed_tempo_trace_delivers_sanitized_span_lineage_after_snapshot_comm
     assert tempo.calls == [("/api/traces/trace-1", {})]
 
 
+def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_report(delivery_db, tempo, caplog):
+    observed_at_handoff = []
+    requests = []
+
+    def reject_schedule(identity, batch):
+        observed_at_handoff.append((identity.model_turn, tuple(call.call_id for call in batch.calls)))
+        raise RuntimeError("synthetic sensitive scheduler diagnostics")
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(list(messages))
+        if len(requests) == 1:
+            return _search_reply(("good", SEARCH), ("bad", {**SEARCH, "end": SEARCH["start"]}))
+        assert observed_at_handoff == [(1, ("good", "bad"))]
+        (good_id, good), (bad_id, bad) = _observations((messages, None))
+        assert (good_id, good["status"], bad_id, bad["status"]) == ("good", "success", "bad", "failed")
+        assert _row(delivery_db, "SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) == {
+            "id": good["evidence_ids"][0],
+        }
+        return _report_reply()
+
+    tokenizer = load_tokenizer(os.environ["FAULTLENS_TEST_TOKENIZER_PATH"])
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, token_counter=tokenizer,
+                           model_name="deepseek-flash", after_batch=lambda _: reject_schedule,
+                           max_context=65536, max_input_tokens=8192)
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    assert tempo.calls == [SEARCH_REQUEST]
+    failures = [record for record in caplog.records if getattr(record, "event", None) == "after_tool_batch_failed"]
+    assert len(failures) == 1 and failures[0].turn_id == turn.turn_id and failures[0].model_round == 1
+    assert "synthetic sensitive scheduler diagnostics" not in caplog.text
+
+
 def _report_reply():
     return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": REPORT}}]}
 
@@ -104,7 +137,7 @@ def tempo():
         fixture.close()
 
 
-def _claimed_search(pool, complete, **settings):
+def _claimed_search(pool, complete, *, after_batch=None, **settings):
     conversation, _, turn = _seed_turn(pool)
     attempt, worker = uuid4(), uuid4()
     with pool.connection() as conn:
@@ -130,6 +163,7 @@ def _claimed_search(pool, complete, **settings):
         pool=pool, settings=config, policy=SensitivePolicy(config), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        **({"after_batch": after_batch} if after_batch is not None else {}),
     )
 
 

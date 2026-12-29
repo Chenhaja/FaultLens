@@ -111,6 +111,32 @@ class PipelineResult:
     calls: tuple[ToolCall, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ToolBatchIdentity:
+    conversation_id: str
+    turn_id: str
+    model_turn: int
+
+
+AfterBatch = Callable[[ToolBatchIdentity, PipelineResult], None]
+
+
+def notify_after_batch(callback: AfterBatch | None, identity: ToolBatchIdentity, batch: PipelineResult) -> None:
+    """Notify a synchronous, nonblocking observer of accepted ordered results.
+
+    Observers must treat the supplied batch as read-only and enqueue only the
+    material they need. Scheduling failure cannot change tool delivery.
+    """
+    if callback is None or not batch.calls:
+        return
+    try:
+        callback(identity, batch)
+    except Exception:
+        logger.warning("After Batch callback failed", extra={
+            "event": "after_tool_batch_failed", "turn_id": identity.turn_id, "model_round": identity.model_turn,
+        })
+
+
 @dataclass(frozen=True)
 class LifecycleRecord:
     call_id: str

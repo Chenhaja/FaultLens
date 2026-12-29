@@ -22,7 +22,7 @@ from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.safety import SensitiveFailure, SensitivePolicy
-from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
+from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
@@ -38,6 +38,7 @@ def assemble_claimed_turn(
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
+    after_batch: Callable[[UUID | None], AfterBatch] | None = None,
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
@@ -113,4 +114,5 @@ def assemble_claimed_turn(
         worker_run_id=str(worker_run_id),
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
+        bind_after_batch=after_batch,
     )
