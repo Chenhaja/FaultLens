@@ -12,6 +12,74 @@ import pytest
 from faultlens.context import compact_messages, identify_context, prepare_context, protocol_messages
 
 
+@pytest.mark.parametrize("investigate", [False, True], ids=["direct-answer", "early-report"])
+def test_production_turn_request_guides_reports_without_requiring_one_for_direct_answers(investigate: bool) -> None:
+    from faultlens.context.request import ConversationContextPreparerAdapter
+    from faultlens.model import build_request_payload
+    from faultlens.persistence.contracts.conversation_repository import ConversationHistory
+    from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
+    from faultlens.safety import SensitivePolicy
+    from faultlens.tokens import load_tokenizer
+
+    tokenizer_path = os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH")
+    if not tokenizer_path:
+        pytest.skip("set FAULTLENS_TEST_TOKENIZER_PATH to run the configured tokenizer check")
+    settings = SimpleNamespace(
+        dsn="postgresql://localhost/test", auth_password="", model_key="", sensitive_fields=(),
+        sensitive_patterns=(), sensitive_secrets=(), model_name="deepseek-flash", thinking="disabled",
+        max_output_tokens=128, max_input_tokens=4096, token_reserve=32,
+        token_counter=load_tokenizer(tokenizer_path),
+    )
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    preparer = ConversationContextPreparerAdapter(settings, SensitivePolicy(settings), lambda: tools)
+    question = "Why is checkout slow?" if investigate else "What is latency?"
+    history = ConversationHistory([{"role": "user", "content": question}], None, [])
+    requests = []
+    tool_calls = []
+    answer = "Checkout latency rose; the cause is unknown." if investigate else "Latency is elapsed time."
+
+    async def summarize(_):
+        pytest.fail("The short conversation should not need summarization")
+
+    async def model(messages, request_tools):
+        payload = build_request_payload(settings, messages, request_tools)
+        requests.append(payload)
+        assert settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens
+        if investigate and len(requests) == 1:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "I'll check checkout latency.", "tool_calls": [{
+                    "id": "lookup-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+                }],
+            }}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": answer}}]}
+
+    async def execute(call):
+        tool_calls.append(call["name"])
+        return {"status": "success", "observation": "checkout latency rose"}
+
+    async def run():
+        prepared = await preparer.prepare(history, summarize)
+        return await react_loop(AgentRunInput(prepared.messages, model, tools=prepared.tools, execute_tool=execute))
+
+    result = asyncio.run(run())
+
+    assert tool_calls == (["lookup"] if investigate else [])
+    assert len(requests) == result.model_turn == (2 if investigate else 1)
+    assert result.status is (AgentRunStatus.REPORT if investigate else AgentRunStatus.NONE)
+    assert result.report == answer
+    assert all(payload["tools"] == tools and payload["max_tokens"] == 128 for payload in requests)
+    system_layers = [message["content"] for message in requests[-1]["messages"] if message["role"] == "system"]
+    assert len(system_layers) == 1  # No investigation mode or final-round override.
+    core = " ".join(system_layers[0].split())
+    assert "Answer a straightforward question directly." in core
+    if investigate:
+        assert requests[-1]["messages"][-1]["role"] == "tool"
+        for topic in ("scope and impact", "evidence and conclusions", "uncertainties and gaps", "risks", "next steps"):
+            assert topic in core
+        assert "after investigation tool work" in core.lower()
+        assert "formal report tool is available" in core
+
+
 def test_service_mappings_yield_budget_to_current_tool_results() -> None:
     from faultlens.context.request import fit_optional_service_mappings
     from faultlens.prompt import request_context_message, runtime_item
