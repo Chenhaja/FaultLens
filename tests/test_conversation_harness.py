@@ -137,6 +137,9 @@ def _run_claimed_tool_turn(turn, *replies):
 
 @pytest.mark.parametrize(("name", "arguments", "error"), [
     ("create_investigation", {}, "unsupported_tool_call"),
+    ("submit_service_mapping", {"service": "checkout", "source": "tempo", "query_identifier": "trace-1",
+                                "status": "verified", "evidence_id": "historical", "uncertainty": "retained only"},
+     "unsupported_tool_call"),
     ("http_health_check", {"authorization_id": "retained", "fingerprint": "old"}, "unsupported_tool_call"),
     ("tcp_tls_check", {"authorization_id": "retained"}, "unsupported_tool_call"),
     ("ask_user", {"question": "Which region?", "missing_information_significance": "Limits scope"},

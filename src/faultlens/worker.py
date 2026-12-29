@@ -31,7 +31,7 @@ from faultlens.prompt import (
     missing_report_event, render_production_request,
     request_context_message, runtime_item, split_investigation_context,
 )
-from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
+from faultlens.tool_pipeline import AgentToolContext, CallState, ToolCall, execute_batch, execute_call, user_progress
 from faultlens.tool_registry import (
     ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
@@ -425,6 +425,13 @@ async def run() -> None:
             # Configured advertisements can narrow, never expand, a flow's policy.
             legacy_flow = "legacy_investigation"
             toolset = list(toolset_for_schemas(legacy_flow, toolset).schemas(tool_registry))
+            domain_executors = {"submit_service_mapping": tool_registry.get("submit_service_mapping").executor}
+            mapping_connections = {source: url for source, url in (
+                ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
+            ) if url is not None}
+
+            def context_for_tool(call: ToolCall) -> AgentToolContext:
+                return AgentToolContext(mapping_connections if call.name in domain_executors else {}, {}, {})
 
             def report_repair_tools() -> list[dict[str, Any]]:
                 """Keep old material reads and the report, never new observations."""
@@ -592,6 +599,9 @@ async def run() -> None:
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
 
                 async def execute_pipeline_domain(call: ToolCall) -> Any:
+                    bound = domain_executors.get(call.name)
+                    if bound is not None:
+                        return await asyncio.to_thread(bound, pool, identifier, job_id, worker_run_id, model_round, call)
                     return await _execute_investigation_tool(
                         call, registry, active_set, pool, identifier, settings, policy,
                         model_round=model_round, observations_allowed=observations_allowed,
@@ -650,7 +660,7 @@ async def run() -> None:
                     pipeline_calls,
                     execute_pipeline_domain,
                     concurrency_limit=max(1, settings.conversation_concurrency),
-                    runner=admit_in_pipeline,
+                    runner=admit_in_pipeline, context_factory=context_for_tool,
                 )
                 if pipeline_errors:
                     # Batch isolation must not turn persistence or ownership failures
@@ -691,40 +701,8 @@ async def run() -> None:
                     call = executable_calls[0]
                     name = call["function"]["name"]
                     arguments = admitted_calls[call["id"]].arguments
-                if name == "submit_service_mapping":
-                    allowed = {"service", "source", "query_identifier", "status", "evidence_id", "uncertainty"}
-                    required = allowed - {"evidence_id"}
-                    if (set(arguments) - allowed or not required.issubset(arguments)
-                            or any(not isinstance(arguments.get(key), str) or not arguments[key].strip()
-                                   for key in required)):
-                        raise ModelFailure("invalid_service_mapping_arguments")
-                    source = arguments["source"]
-                    mapping_connection: str | None = {"tempo": settings.tempo_url, "prometheus": settings.prometheus_url,
-                                  "loki": settings.loki_url}.get(source)
-                    if not mapping_connection:
-                        raise ModelFailure("service_mapping_source_unavailable")
-                    mapping_evidence_id = None
-                    if arguments.get("evidence_id") is not None:
-                        try:
-                            mapping_evidence_id = UUID(arguments["evidence_id"])
-                        except (ValueError, TypeError) as exc:
-                            raise ModelFailure("invalid_service_mapping_arguments") from exc
-                    try:
-                        with pool.connection() as conn:
-                            mapping_id = validate_tool_call(registry, active_set, name, arguments).executor(
-                                conn, service=arguments["service"], connection_id=mapping_connection,
-                                scope=None, source=source, query_identifier=arguments["query_identifier"],
-                                status=arguments["status"], evidence_id=mapping_evidence_id,
-                                uncertainty=arguments["uncertainty"],
-                                expected_investigation_id=identifier,
-                            )
-                    except ValueError:
-                        mapping_result = {"status": "rejected", "reason": "evidence or mapping validation failed"}
-                    else:
-                        mapping_result = {"status": "saved", "mapping_id": str(mapping_id),
-                                       "mapping_status": arguments["status"], "scope": "unknown",
-                                       "scope_uncertainty": "unknown; not inferred"}
-                    messages = tool_result_transition(messages, agent_message, call["id"], mapping_result)
+                if name in domain_executors:
+                    messages = tool_result_transition(messages, agent_message, call["id"], admitted_calls[call["id"]].result)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
                     pending_tool_call = None
                     model_round += 1

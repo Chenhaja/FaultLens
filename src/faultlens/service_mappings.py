@@ -1,8 +1,15 @@
 """Append-only service mapping versions and bounded refresh outcomes."""
 from __future__ import annotations
 
-from uuid import UUID, uuid4
+import json
 from typing import Any
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+
+from faultlens.model import ModelFailure
+from faultlens.tool_pipeline import ToolCall, encode_tool_result
 
 SUBMIT_SERVICE_MAPPING_TOOL = {
     "type": "function",
@@ -46,17 +53,25 @@ def append_mapping(
         if evidence_id is None:
             raise ValueError("verified mapping requires saved evidence")
         row = conn.execute(
-            """SELECT e.investigation_id,e.source,e.target,e.query,e.completeness,e.value,
+            """SELECT e.investigation_id,e.source,e.target,e.query,e.completeness,e.connection_id,
                       c.tool_name,c.status AS call_status,c.arguments,c.result
                  FROM investigation_evidence e
                  JOIN investigation_tool_calls c ON c.id=e.tool_call_id
                     AND c.investigation_id=e.investigation_id
-                WHERE e.id=%s""", (evidence_id,),
+                WHERE e.id=%s FOR SHARE OF e,c""", (evidence_id,),
         ).fetchone()
         if row is None:
             raise ValueError("evidence is not persisted")
-        if (expected_investigation_id is not None and row["investigation_id"] != expected_investigation_id):
-            raise ValueError("evidence does not belong to the active investigation")
+        if expected_investigation_id is not None:
+            if row["investigation_id"] != expected_investigation_id:
+                raise ValueError("evidence does not belong to the active investigation")
+            # Production acquisitions store their actual connection and domain
+            # outcome. A database-level success alone also covers late results
+            # retained after cancellation, which were not usable by the Turn.
+            result = row["result"]
+            if (row["connection_id"] != connection_id or not isinstance(result, dict)
+                    or result.get("status") != "success" or result.get("returned_after_cancel")):
+                raise ValueError("evidence connection or acquisition outcome mismatch")
         source_value = row["source"]
         target = row["target"]
         tool_name = row["tool_name"]
@@ -66,7 +81,6 @@ def append_mapping(
         arguments = row["arguments"]
         if isinstance(arguments, str):
             try:
-                import json
                 arguments = json.loads(arguments)
             except (ValueError, TypeError):
                 arguments = None
@@ -104,6 +118,69 @@ def append_mapping(
     return identifier
 
 
+def save_admitted_mapping(
+    pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, worker_run_id: UUID,
+    model_round: int, call: ToolCall,
+) -> dict[str, Any]:
+    """Execute the retained Investigation-owned control call without any source I/O."""
+    # Reuse the legacy tool receipt contract, not a mapping history lookup: the
+    # exact same logical call may be resumed after the write and before its checkpoint.
+    from faultlens.investigations import _saved_tool_result
+
+    arguments = call.arguments
+    required = tuple(SUBMIT_SERVICE_MAPPING_TOOL["function"]["parameters"]["required"])
+    if any(not arguments[key].strip() for key in required):
+        raise ModelFailure("invalid_service_mapping_arguments")
+    with pool.connection() as conn:
+        owner = conn.execute(
+            "SELECT i.id FROM investigations i JOIN worker_runs w ON w.id=i.worker_run_id "
+            "WHERE i.id=%s AND i.job_id=%s AND i.worker_run_id=%s AND i.model_round=%s "
+            "AND i.status='running' AND i.pending_tool_call->'tool_calls'->0->>'id'=%s "
+            "AND w.exited_at IS NULL AND w.reconciled_at IS NULL FOR UPDATE OF i FOR SHARE OF w",
+            (investigation_id, job_id, worker_run_id, model_round, call.call_id),
+        ).fetchone()
+        if owner is None:
+            raise ValueError("mapping call no longer owns the investigation")
+        admitted = conn.execute(
+            "SELECT 1 FROM investigation_tool_lifecycle WHERE investigation_id=%s AND model_round=%s "
+            "AND call_id=%s AND tool_name=%s AND arguments=%s AND state='running'",
+            (investigation_id, model_round, call.call_id, call.name, Jsonb(arguments)),
+        ).fetchone()
+        if admitted is None or call.name != "submit_service_mapping":
+            raise ValueError("mapping call identity does not match the admitted call")
+        previous = _saved_tool_result(conn, investigation_id, model_round, call.call_id, call.name, arguments)
+        if previous is not None:
+            return previous
+        source = arguments["source"]
+        connection_id = call.context.connections.get(source) if call.context is not None else None
+        if not isinstance(connection_id, str) or not connection_id:
+            raise ModelFailure("service_mapping_source_unavailable")
+        try:
+            evidence_id = UUID(arguments["evidence_id"]) if "evidence_id" in arguments else None
+        except ValueError as exc:
+            raise ModelFailure("invalid_service_mapping_arguments") from exc
+        try:
+            mapping_id = append_mapping(
+                conn, service=arguments["service"], connection_id=connection_id, scope=None,
+                source=source, query_identifier=arguments["query_identifier"], status=arguments["status"],
+                evidence_id=evidence_id, uncertainty=arguments["uncertainty"],
+                expected_investigation_id=investigation_id,
+            )
+        except ValueError:
+            result = {"status": "rejected", "reason": "evidence or mapping validation failed"}
+        else:
+            result = {"status": "saved", "mapping_id": str(mapping_id), "mapping_status": arguments["status"],
+                      "scope": "unknown", "scope_uncertainty": "unknown; not inferred"}
+        encode_tool_result(result)
+        conn.execute(
+            "INSERT INTO investigation_tool_calls(id,investigation_id,model_round,call_id,tool_name,arguments,status,result) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (uuid4(), investigation_id, model_round, call.call_id, call.name, Jsonb(arguments),
+             "succeeded" if result["status"] == "saved" else "failed", Jsonb(result)),
+        )
+    return result
+
+
 def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
                   limit: int = 100) -> list[dict[str, Any]]:
     if not 1 <= limit <= 1000:
@@ -120,4 +197,4 @@ def tool_declarations():
     """Publish mapping submission without moving evidence/business validation."""
     from faultlens.tool_registry import AgentTool
 
-    return (AgentTool("submit_service_mapping", SUBMIT_SERVICE_MAPPING_TOOL, append_mapping, "service_mappings"),)
+    return (AgentTool("submit_service_mapping", SUBMIT_SERVICE_MAPPING_TOOL, save_admitted_mapping, "service_mappings"),)

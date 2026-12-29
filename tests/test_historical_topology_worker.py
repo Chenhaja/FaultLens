@@ -12,7 +12,7 @@ import pytest
 
 from faultlens.service_mappings import append_mapping
 from faultlens.topology import append_trace_observation
-from test_conversation_http import Harness, runtime_items
+from test_conversation_http import Harness, app, runtime_items
 from test_tempo_http import TempoFixture
 from test_topology import save_evidence, trace_payload
 
@@ -84,6 +84,83 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
     finally:
         fixture.close()
         app.close()
+
+
+def test_legacy_worker_delivers_the_mapping_receipts_for_current_evidence(app: Harness) -> None:
+    upstream = TempoFixture()
+    try:
+        app.env.update(
+            FAULTLENS_TEMPO_URL=upstream.url,
+            FAULTLENS_MAX_INPUT_TOKENS="16384",
+            FAULTLENS_MODEL_CONTEXT_TOKENS="16512",
+            FAULTLENS_MAX_CONTEXT_BYTES="32768",
+            FAULTLENS_MAX_RESPONSE_BYTES="32768",
+        )
+
+        def tool(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)},
+                }],
+            }}]}
+
+        def mapping(call_id: str, **overrides: Any) -> dict[str, Any]:
+            arguments = {"source": "tempo", "service": "checkout", "query_identifier": "trace-1",
+                         "status": "candidate", "uncertainty": "source supplied PRIVATE-749"}
+            return tool(call_id, "submit_service_mapping", arguments | overrides)
+
+        def results(body: dict[str, Any]) -> dict[str, Any]:
+            return {msg["tool_call_id"]: json.loads(msg["content"]) for msg in body["messages"] if msg["role"] == "tool"}
+
+        def verify(body: dict[str, Any]) -> dict[str, Any]:
+            evidence_id, = results(body)["trace"]["evidence_ids"]
+            return mapping("verified", status="verified", evidence_id=evidence_id)
+
+        def report(body: dict[str, Any]) -> dict[str, Any]:
+            return tool("report", "submit_report", {
+                "coverage": "One scoped trace", "certainty": "inconclusive", "conclusion": "Mapping evidence scoped",
+                "evidence": results(body)["trace"]["evidence_ids"], "alternatives": ["Other services"],
+                "gaps": ["Unknown scope"], "recommendations": ["Check current scope"],
+                "risks": ["Partial coverage"], "recovery_status": "unknown",
+            })
+
+        app.replies = [mapping("candidate"), tool("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
+                       verify, mapping("rejected", status="verified"), report]
+        app.start(worker=True)
+        response = app.client.post("/api/investigations", json={
+            "question": "Identify checkout in this trace", "submission_id": str(uuid4()), "reference_ids": [],
+        })
+        assert response.status_code == 202, response.text
+        investigation_id = response.json()["id"]
+        detail = app.independent_detail(investigation_id)
+        assert detail["status"] == "completed_inconclusive", detail
+        assert len(app.calls) == 5 and not app.reply_overflow
+        assert not any(call["tool_name"] == "submit_service_mapping" for call in detail["tool_calls"])
+        assert upstream.calls == [("/api/traces/trace-1", {})]
+        assert "submit_service_mapping" in {item["function"]["name"] for item in app.calls[0]["body"]["tools"]}
+        accepted = results(app.calls[-1]["body"])
+        assert accepted["candidate"]["mapping_status"] == "candidate"
+        assert accepted["verified"]["mapping_status"] == "verified"
+        assert accepted["candidate"]["scope"] == accepted["verified"]["scope"] == "unknown"
+        assert accepted["rejected"] == {"status": "rejected", "reason": "evidence or mapping validation failed"}
+        assert "PRIVATE-749" not in json.dumps(app.calls) + json.dumps(detail) + app.log_text()
+        # These records are private, not part of the legacy public progress contract.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT call_id,model_round,status,result FROM investigation_tool_calls "
+                "WHERE investigation_id=%s AND tool_name='submit_service_mapping' ORDER BY model_round", (investigation_id,),
+            ).fetchall() == [("candidate", 1, "succeeded", accepted["candidate"]),
+                             ("verified", 3, "succeeded", accepted["verified"]),
+                             ("rejected", 4, "failed", accepted["rejected"])]
+            assert conn.execute(
+                "SELECT id::text,status,scope,evidence_id::text,uncertainty FROM service_mapping_versions "
+                "WHERE connection_id=%s AND service='checkout' AND uncertainty LIKE 'source supplied %%' ORDER BY version",
+                (upstream.url,),
+            ).fetchall() == [(accepted["candidate"]["mapping_id"], "candidate", None, None, "source supplied [REDACTED]"),
+                             (accepted["verified"]["mapping_id"], "verified", None, accepted["trace"]["evidence_ids"][0],
+                              "source supplied [REDACTED]")]
+    finally:
+        upstream.close()
 
 
 @pytest.mark.parametrize("limit", [None, "bytes", "tokens"], ids=["included", "byte-limit", "token-limit"])

@@ -513,6 +513,107 @@ def test_legacy_investigation_cancel_waits_for_its_worker_and_does_not_cancel_an
     assert history(delivery_db, conversation)["turns"][-1]["status"] == "queued"
 
 
+def test_mapping_submit_reuses_only_the_original_committed_call_after_worker_recovery(delivery_db) -> None:
+    from faultlens.investigations import save_pending_tool_call, set_tool_lifecycle
+    from faultlens.service_mappings import list_mappings, save_admitted_mapping
+    from faultlens.tool_pipeline import AgentToolContext, ToolCall
+
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    legacy = create_independent(delivery_db, investigate, uuid4(), "legacy", "Which service is down?")["id"]
+    first_worker, replacement = uuid4(), uuid4()
+    tool, call_id = "submit_service_mapping", "map-service"
+    connections = {"tempo": "http://tempo.test"}
+    arguments = {"service": "checkout", "source": "tempo", "query_identifier": "trace-1",
+                 "status": "candidate", "uncertainty": "current owner only"}
+    context = AgentToolContext(connections, {}, {})
+    call = ToolCall(call_id, tool, arguments, context=context)
+    job = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (legacy,))["job_id"]
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (first_worker,))
+    assert claim(delivery_db, legacy, job, first_worker) is not None
+    save_pending_tool_call(delivery_db, legacy, job, {"role": "assistant", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": tool, "arguments": json.dumps(arguments)}},
+    ]}, 1, worker_run_id=first_worker)
+    set_tool_lifecycle(delivery_db, legacy, 1, call_id, "running", job_id=job, worker_run_id=first_worker)
+
+    def submit_mapping(worker: UUID, admitted: ToolCall = call):
+        return save_admitted_mapping(delivery_db, legacy, job, worker, 1, admitted)
+
+    original = submit_mapping(first_worker)
+    assert original == {"status": "saved", "mapping_id": original["mapping_id"],
+                        "mapping_status": "candidate", "scope": "unknown", "scope_uncertainty": "unknown; not inferred"}
+    with delivery_db.connection() as conn:
+        # The mapping is committed but the complete batch checkpoint has not advanced.
+        conn.execute("UPDATE worker_runs SET exited_at=now(),reconciled_at=now(),exit_code=1 WHERE id=%s", (first_worker,))
+        conn.execute("UPDATE investigations SET status='recovering' WHERE id=%s", (legacy,))
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (replacement,))
+    assert claim(delivery_db, legacy, job, replacement) is not None
+    set_tool_lifecycle(delivery_db, legacy, 1, call_id, "running", job_id=job, worker_run_id=replacement)
+    with pytest.raises(ValueError):
+        submit_mapping(first_worker)
+    with pytest.raises(ValueError):
+        submit_mapping(replacement, ToolCall(call_id, tool, dict(arguments, service="another-service")))
+    assert submit_mapping(replacement) == original
+    assert cancel(delivery_db, legacy)["status"] == "cancelling"
+    with pytest.raises(ValueError):
+        submit_mapping(replacement)
+    with delivery_db.connection() as conn:
+        mapping, = list_mappings(conn, connection_id=connections["tempo"], scope=None)
+    assert str(mapping["id"]) == original["mapping_id"] and mapping["version"] == 1
+
+
+@pytest.mark.parametrize("proof", ["owned", "foreign", "retired", "changed_connection", "cancelled_result", "unlinked"])
+def test_mapping_submit_uses_current_legacy_evidence_not_historical_proof(delivery_db, proof) -> None:
+    from faultlens.investigations import save_pending_tool_call, set_tool_lifecycle
+    from faultlens.service_mappings import append_mapping, list_mappings, save_admitted_mapping
+    from faultlens.tool_pipeline import AgentToolContext, ToolCall
+
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    investigation_id = create_independent(delivery_db, investigate, uuid4(), "legacy", "Identify checkout")["id"]
+    other_id = create_independent(delivery_db, investigate, uuid4(), "legacy", "Other service")["id"]
+    job_id = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (investigation_id,))["job_id"]
+    worker, acquisition_id, evidence_id = uuid4(), uuid4(), uuid4()
+    source = "tempo"
+    connections = {source: "http://tempo.test"}
+    connection_id = "http://old-tempo.test" if proof == "changed_connection" else connections[source]
+    evidence_owner = other_id if proof == "foreign" else investigation_id
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                     "VALUES (%s,%s,'trace','tempo_read_trace','{}','succeeded',%s)",
+                     (acquisition_id, evidence_owner, Jsonb({"status": "cancelled" if proof == "cancelled_result" else "success"})))
+        conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,connection_id,completeness,value) "
+                     "VALUES (%s,%s,%s,%s,'trace:trace-1',%s,'complete','{}')",
+                     (evidence_id, evidence_owner, acquisition_id, source, connection_id))
+        if proof == "retired":
+            append_mapping(conn, service="historical", connection_id=connection_id, scope=None,
+                           source=source, query_identifier="trace-1", status="verified", evidence_id=evidence_id,
+                           uncertainty="Once verified; still historical")
+    if proof == "retired":
+        assert cleanup_evidence(delivery_db, retention_seconds=0, max_bytes=0) == 1
+
+    name, call_id = "submit_service_mapping", "verify-mapping"
+    arguments = {"service": "checkout", "source": source, "query_identifier": "other" if proof == "unlinked" else "trace-1",
+                 "status": "verified", "uncertainty": "scope unknown", "evidence_id": str(evidence_id)}
+    assert claim(delivery_db, investigation_id, job_id, worker) is not None
+    save_pending_tool_call(delivery_db, investigation_id, job_id, {"role": "assistant", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}},
+    ]}, 2, worker_run_id=worker)
+    set_tool_lifecycle(delivery_db, investigation_id, 2, call_id, "running", job_id=job_id, worker_run_id=worker)
+    result = save_admitted_mapping(delivery_db, investigation_id, job_id, worker, 2,
+                                   ToolCall(call_id, name, arguments, context=AgentToolContext(connections, {}, {})))
+    with delivery_db.connection() as conn:
+        rows = list_mappings(conn, connection_id=connections[source], scope=None)
+    if proof == "owned":
+        assert result["status"] == "saved" and result["mapping_status"] == "verified"
+        mapping, = rows
+        assert mapping["evidence_id"] == evidence_id and mapping["evidence_investigation_id"] == investigation_id
+        assert mapping["scope"] is None
+    else:
+        assert result == {"status": "rejected", "reason": "evidence or mapping validation failed"}
+        assert [row["service"] for row in rows] == (["historical"] if proof == "retired" else [])
+
+
 def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_db) -> None:
     conversation_id, message_id, turn_id = _seed_turn(delivery_db)
     active_id = uuid4()
