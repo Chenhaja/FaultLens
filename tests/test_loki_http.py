@@ -22,6 +22,7 @@ class LokiFixture:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 owner.calls.append(self.path)
+                owner.authorization_headers.append(self.headers.get("Authorization"))
                 if self.path.startswith("/loki/api/v1/query_range"):
                     payload: Any = {"status": "success", "data": {"resultType": "streams", "result": [{"stream": {"app": "api"}, "values": [["1700000000000000000", "timeout"]]}]}, "warnings": []}
                 elif self.path.startswith("/loki/api/v1/index/stats"):
@@ -48,6 +49,7 @@ class LokiFixture:
                 return
 
         self.calls: list[str] = []
+        self.authorization_headers: list[str | None] = []
         self.payload: dict[str, Any] | None = None
         self.reply: Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]] | None] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

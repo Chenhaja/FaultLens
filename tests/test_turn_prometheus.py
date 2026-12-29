@@ -18,7 +18,7 @@ from procrastinate import App
 from procrastinate.jobs import Status
 from psycopg.types.json import Jsonb
 
-from faultlens import bootstrap, supervisor, worker
+from faultlens import bootstrap, loki as loki_adapter, supervisor, worker
 from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
@@ -944,6 +944,7 @@ def test_claimed_prometheus_discovery_feeds_scoped_read_and_verified_mapping(del
 @pytest.mark.parametrize(("source_status", "error_code", "attempts"), [
     pytest.param(401, "loki_unauthorized", 1, id="domain-failure"),
     pytest.param(None, "loki_http_error", 2, id="retry-exhausted"),
+    pytest.param(200, "invalid_response", 1, id="decoder-recursion"),
 ])
 def test_worker_keeps_cross_source_read_only_sibling_after_failure(
     delivery_db, monkeypatch, evidence_tokenizer, prometheus, loki, source_status, error_code, attempts,
@@ -970,7 +971,14 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
     monkeypatch.setattr(App, "run_worker_async", drain_queue)
     private_value = "synthetic-private-series-value"
     prometheus.payload = {"status": "success", "data": [{"job": "api", "private_field": private_value}]}
-    loki.reply = lambda _path, _payload: None if source_status is None else (source_status, {})
+    if source_status == 200:
+        # Simulate only the Loki decoder failing on its ordinary fixture response.
+        def fail_decode(_body):
+            raise RecursionError("synthetic Loki decoder failure")
+
+        monkeypatch.setattr(loki_adapter, "json", SimpleNamespace(loads=fail_decode))
+    else:
+        loki.reply = lambda _path, _payload: None if source_status is None else (source_status, {})
     report = "Loki labels were unavailable. Prometheus returned a series for the API; the cause remains unverified."
     replies = iter([
         _batch(("z-labels", "loki_discover", {"operation": "labels"}), ("a-series", "prometheus_discover", SERIES)),
