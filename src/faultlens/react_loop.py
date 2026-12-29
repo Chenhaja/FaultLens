@@ -38,7 +38,7 @@ _HANDOFF_REQUEST = (
     "The final investigation report could not be delivered. Tools are unavailable. Write a brief handoff "
     "summarizing the available evidence, remaining uncertainties, and the next useful steps."
 )
-_HANDOFF_FAILURE = "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
+_HANDOFF_FAILURE = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
 _UNDELIVERABLE_REPORT_ERRORS = {"invalid_model_response", "response_limit"}
 
 
@@ -66,6 +66,8 @@ class AgentRunResult:
     model_turn: int = 0
     failure_message: str | None = None
     preserve_checkpoint: bool = False
+    # Trusted fixed prose only when no-tools report compensation was undeliverable.
+    failure_assistant_content: str | None = None
 
     @property
     def delivery_metadata(self) -> dict[str, Any]:
@@ -286,9 +288,11 @@ def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
 
 async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     """Make the single permitted no-tools compensation request."""
-    def failed(code: str) -> AgentRunResult:
+    def failed(code: str, *, undeliverable: bool = True) -> AgentRunResult:
+        notice = _HANDOFF_FAILURE if undeliverable else None
         return AgentRunResult(
-            AgentRunStatus.FAILED, error_code=code, model_turn=model_turn, failure_message=_HANDOFF_FAILURE,
+            AgentRunStatus.FAILED, error_code=code, model_turn=model_turn,
+            failure_message=notice, failure_assistant_content=notice,
         )
 
     try:
@@ -296,7 +300,9 @@ async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     except ModelFailure as exc:
         if exc.code == "context_cancelled":
             raise
-        return failed(exc.code)
+        return failed(exc.code, undeliverable=(
+            exc.code in _UNDELIVERABLE_REPORT_ERRORS or exc.code == "tools_returned_when_disabled"
+        ))
     message, finish = _assistant_response(response)
     if _returns_tools(message, finish):
         return failed("tools_returned_when_disabled")
