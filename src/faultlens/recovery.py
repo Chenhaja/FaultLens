@@ -148,7 +148,7 @@ def _frontier_calls(frontier: RecoveryFrontier) -> tuple[int, list[RecoveryCall]
     raw_calls = messages[index].get("tool_calls")
     if not isinstance(raw_calls, list) or not raw_calls:
         raise RecoveryRefused
-    calls = []
+    calls: list[RecoveryCall] = []
     ids: set[str] = set()
     for raw in raw_calls:
         function = raw.get("function") if isinstance(raw, dict) else None

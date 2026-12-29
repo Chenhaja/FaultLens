@@ -363,6 +363,83 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         release_second.set()
 
 
+def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(app: Harness) -> None:
+    """Crash after a committed observation but before WAL End, then use the real replacement path."""
+    from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
+
+    upstream = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, upstream)
+        app.env["FAULTLENS_CONVERSATION_CONCURRENCY"] = "1"
+        first = conversation_metric_reply(query="up", call_id="saved")
+        for query, identifier in (("process_start_time_seconds", "refresh"), ("scrape_duration_seconds", "unknown")):
+            first["choices"][0]["message"]["tool_calls"].extend(
+                conversation_metric_reply(query=query, call_id=identifier)["choices"][0]["message"]["tool_calls"],
+            )
+        report = "已续接原轮次的指标观察。"
+        app.replies = [first, {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": report,
+        }}]}]
+        app.start()
+        conversation = app.create()
+        response = app.send(conversation, "请读取 Prometheus 指标")
+        assert response.status_code == 202
+        accepted = response.json()
+        crash = '''
+import os
+from faultlens import bootstrap, worker
+from faultlens.tool_pipeline import ToolWalEventKind
+original = bootstrap.record_tool_wal
+def crash_before_end(pool, event, *, attempt_id):
+    if event.kind is ToolWalEventKind.END and event.identity.call_id == "saved":
+        os._exit(74)
+    return original(pool, event, attempt_id=attempt_id)
+bootstrap.record_tool_wal = crash_before_end
+worker.main()
+'''
+        assert supervised(app, crash).wait(timeout=25) == 74, app.log_text()
+        queued = app.history(conversation)
+        assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(accepted["id"], "queued")]
+        assert len(queued["messages"]) == len(app.calls) == 1
+        assert upstream.calls == ["/api/v1/query?query=up"]
+        job, = queue_jobs(app)
+        assert job["status"] == "todo"
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            persisted = conn.execute(
+                "SELECT e.id::text,w.status FROM turn_evidence e JOIN investigation_tool_calls w "
+                "USING (conversation_id,turn_id,model_turn,call_id) WHERE e.turn_id=%s", (accepted["id"],),
+            ).fetchone()
+            assert persisted is not None and persisted[1] == "running"
+            saved_id = persisted[0]
+            dead, = conn.execute("SELECT id FROM worker_runs WHERE exited_at IS NOT NULL AND reconciled_at IS NOT NULL").fetchall()
+        replacement = supervised(app, ONCE + "\nworker.main()\n")
+        assert replacement.wait(timeout=25) == 0, app.log_text()
+        delivered = app.history(conversation, "handed_off")
+        turn, = delivered["turns"]
+        assert turn["id"] == accepted["id"] and turn["result_type"] == "report"
+        assert [message["content"] for message in delivered["messages"]] == ["请读取 Prometheus 指标", report]
+        assert queue_jobs(app) == [{**job, "status": "succeeded"}]
+        assert len(app.calls) == 2 and not app.reply_overflow
+        assert upstream.calls == ["/api/v1/query?query=up", "/api/v1/query?query=process_start_time_seconds"]
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
+        assert [identifier for identifier, _ in results] == ["saved", "refresh", "unknown"]
+        saved, refreshed, unknown = [result for _, result in results]
+        assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
+        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+        assert len(refreshed["evidence_ids"]) == 1 and refreshed["evidence_ids"] != [saved_id]
+        assert unknown == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            owner = conn.execute(
+                "SELECT worker_run_id,recovered_run_id,recovery_count,model_turn,recovery_frontier,job_id FROM turns WHERE id=%s",
+                (accepted["id"],),
+            ).fetchone()
+        assert owner is not None and owner[0] != dead[0]
+        assert owner[1:] == (dead[0], 1, 2, None, job["id"])
+    finally:
+        upstream.close()
+
+
 def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:
     """模型在途进程退出后保留原消息、失败原因并解锁，不重新生成。
 

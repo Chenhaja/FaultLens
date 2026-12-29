@@ -57,6 +57,7 @@ def assemble_claimed_turn(
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
+    recovery_count: int = 0,
     recovering: bool = False,
     after_batch: Callable[[UUID | None], AfterBatch] | None = None,
     topology_refresh: BackgroundTopologyRefresh | None = None,
@@ -198,6 +199,12 @@ def assemble_claimed_turn(
             return False
         return True
 
+    def check_recovery_model_admission(snapshot: RecoverySnapshot) -> None:
+        conn = gate.admission_connection
+        if conn is None:
+            raise RecoveryRefused
+        recovery.check_model_admission(conn, snapshot)
+
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
@@ -213,6 +220,7 @@ def assemble_claimed_turn(
         bind_tool_context=bind_tool_context,
         tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
         worker_run_id=str(worker_run_id),
+        recovery_count=recovery_count,
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
         non_investigative_tools=mapping_tools,
@@ -220,5 +228,6 @@ def assemble_claimed_turn(
         recovery_source=recovery if recovering else None,
         replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
         check_recovered_material=check_recovered_material if recovering else None,
+        check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
     )
