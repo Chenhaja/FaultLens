@@ -14,10 +14,12 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from faultlens import investigations, tcp_tls, http_health, service_mappings, topology
+from faultlens import investigations, tcp_tls, http_health
 from faultlens.refresh import LegacyObservationBatch, Source
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
+from faultlens.context.legacy_investigation import prepare_historical_topology
+from faultlens.persistence.postgres.legacy_investigation_history import load_legacy_investigation_history
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.harness import run_turn
@@ -120,31 +122,6 @@ async def _admit_tool_call(
             job_id=job_id, worker_run_id=worker_run_id,
         )
     return call
-
-
-def _historical_topology_context(
-    *, connection_id: str | None, observations: list[dict[str, Any]],
-    mappings: list[dict[str, Any]], configured_connections: set[str],
-) -> dict[str, Any]:
-    """Project historical observations and verified mappings with their provenance."""
-    connection_configured = connection_id in configured_connections
-    relevant = [row for row in observations if connection_configured
-                and row.get("connection_id") == connection_id]
-    verified = [row for row in mappings if connection_configured
-                and row.get("connection_id") == connection_id
-                and row.get("status") == "verified" and row.get("scope") is None
-                and row.get("evidence_id")]
-    data = {
-        "observations": [{key: row.get(key) for key in (
-            "id", "connection_id", "scope", "source", "trace_id", "observed_start", "observed_end",
-            "completeness", "trigger", "reason", "evidence_id", "evidence_available", "limitations", "absence", "edges",
-        )} for row in relevant[:100]],
-        "verified_mappings": [{key: row.get(key) for key in (
-            "service", "source", "connection_id", "scope", "query_identifier", "status", "evidence_id", "recorded_at", "uncertainty",
-        )} for row in verified[:100]],
-    }
-    return runtime_item("historical_topology", "topology_observations_and_service_mappings",
-                        json.loads(json.dumps(data, ensure_ascii=False, default=str)))
 
 
 def _authorization_snapshot(
@@ -368,29 +345,11 @@ async def run() -> None:
                 input_count += data_count
             toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL]
             toolset.append(investigations.SUBMIT_REPORT_TOOL)
-            historical_mappings: list[dict[str, Any]] = []
-            historical_observations: list[dict[str, Any]] = []
-            configured_connections = {value for value in (settings.tempo_url, settings.prometheus_url, settings.loki_url) if value}
-            for mapping_source, configured in (("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url)):
-                if configured:
-                    with pool.connection() as conn:
-                        historical_mappings.extend(row for row in service_mappings.list_mappings(
-                            conn, connection_id=configured, scope=None, limit=100,
-                        ) if row["source"] == mapping_source)
-            if settings.tempo_url:
-                with pool.connection() as conn:
-                    historical_observations = topology.query_observations(
-                        conn, connection_id=settings.tempo_url, scope=None, limit=100,
-                    )
-            topology_data: list[dict[str, Any]] = []
-            if historical_mappings or historical_observations:
-                snapshot = _historical_topology_context(
-                    connection_id=settings.tempo_url, observations=historical_observations,
-                    mappings=historical_mappings, configured_connections=configured_connections,
-                )
-                snapshot["data"], topology_count = policy.process(snapshot["data"])
-                topology_data.append(snapshot)
-                input_count += topology_count
+            historical_observations, historical_mappings = load_legacy_investigation_history(pool, settings)
+            topology_data, topology_count = prepare_historical_topology(
+                settings, policy, observations=historical_observations, mappings=historical_mappings,
+            )
+            input_count += topology_count
             messages = [{"runtime_data": item} for item in saved_data] + identify_context(safe_context)
             anchor_message_id = str(source_id) if source_id is not None else None
             if anchor_message_id is None:

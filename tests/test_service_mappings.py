@@ -2,12 +2,11 @@ from typing import Any
 
 import pytest
 
+from faultlens.context.legacy_investigation import project_historical_topology
 from test_topology import database, save_evidence, trace_payload
 
 
 def test_historical_investigation_context_is_provenance_rich_and_leakage_free() -> None:
-    from faultlens.worker import _historical_topology_context
-
     history = [{
         "id": "old-observation", "connection_id": "tempo-prod", "scope": None,
         "source": "tempo", "trace_id": "trace-old", "observed_start": "2024-01-01",
@@ -29,10 +28,11 @@ def test_historical_investigation_context_is_provenance_rich_and_leakage_free() 
         "scope": None, "query_identifier": "job=payments", "status": "verified",
         "evidence_id": "evidence-prometheus", "recorded_at": "2024-01-02", "uncertainty": "asserted",
     }]
-    context = _historical_topology_context(
+    context = project_historical_topology(
         connection_id="tempo-prod", observations=history, mappings=mappings,
         configured_connections={"tempo-prod", "prometheus-prod"},
     )
+    assert context is not None
     assert context["kind"] == "historical_topology"
     observation = context["data"]["observations"][0]
     assert observation["trace_id"] == "trace-old" and observation["evidence_id"] == "evidence-old"
@@ -42,9 +42,7 @@ def test_historical_investigation_context_is_provenance_rich_and_leakage_free() 
 
 
 def test_topology_context_never_suggests_unconfigured_neighbors() -> None:
-    from faultlens.worker import _historical_topology_context
-
-    context = _historical_topology_context(
+    context = project_historical_topology(
         connection_id="unconfigured",
         observations=[{
             "connection_id": "unconfigured",
@@ -56,6 +54,7 @@ def test_topology_context_never_suggests_unconfigured_neighbors() -> None:
         }],
         configured_connections={"prometheus-prod"},
     )
+    assert context is not None
     assert context["data"] == {"observations": [], "verified_mappings": []}
 
 
