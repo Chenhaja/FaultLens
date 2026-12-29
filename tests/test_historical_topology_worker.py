@@ -163,6 +163,41 @@ def test_legacy_worker_delivers_the_mapping_receipts_for_current_evidence(app: H
         upstream.close()
 
 
+def test_legacy_worker_records_mapping_executor_failure_without_borrowing_a_connection(app: Harness) -> None:
+    upstream = TempoFixture()
+    try:
+        app.env.update(FAULTLENS_TEMPO_URL=upstream.url, FAULTLENS_MAX_INPUT_TOKENS="16384",
+                       FAULTLENS_MODEL_CONTEXT_TOKENS="16512", FAULTLENS_MAX_CONTEXT_BYTES="32768")
+        app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": "mapping", "type": "function", "function": {
+                    "name": "submit_service_mapping", "arguments": json.dumps({
+                        "source": "loki", "service": "checkout", "query_identifier": "checkout",
+                        "status": "candidate", "uncertainty": "No current logs",
+                    }),
+                },
+            }],
+        }}]}]
+        app.start(worker=True)
+        response = app.client.post("/api/investigations", json={
+            "question": "Identify the checkout log source", "submission_id": str(uuid4()),
+        })
+        assert response.status_code == 202, response.text
+        investigation_id = response.json()["id"]
+        detail = app.independent_detail(investigation_id)
+        assert (detail["status"], detail["failure_code"]) == ("failed", "service_mapping_source_unavailable")
+        assert len(app.calls) == 1 and not app.reply_overflow
+        assert upstream.calls == []
+        # Unlike the self-settling controls, executor failure is recorded by admission.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT state,result FROM investigation_tool_lifecycle "
+                "WHERE investigation_id=%s AND model_round=1 AND call_id='mapping'", (investigation_id,),
+            ).fetchone() == ("failed", {"status": "failed", "error_code": "tool_execution_failed"})
+    finally:
+        upstream.close()
+
+
 @pytest.mark.parametrize("limit", [None, "bytes", "tokens"], ids=["included", "byte-limit", "token-limit"])
 def test_conversation_turn_uses_verified_service_mappings_as_context_only(tmp_path: Any, limit: str | None) -> None:
     app = Harness(tmp_path)

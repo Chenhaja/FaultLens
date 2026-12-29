@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -9,8 +10,10 @@ from uuid import UUID
 from psycopg_pool import ConnectionPool
 
 from faultlens import investigations
+from faultlens.config import Settings
 from faultlens.model import ModelFailure
-from faultlens.tool_pipeline import Executor, ToolCall
+from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING
+from faultlens.tool_pipeline import AgentToolContext, Executor, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 
 
@@ -69,6 +72,28 @@ class LegacyInvestigationControls:
             )
 
         return {"read_context_message": read_original, "ask_user": ask_user}
+
+    def bind_admitted(
+        self, registry: ToolRegistry, settings: Settings,
+    ) -> tuple[ToolContextFactory, Callable[[int, ToolCall], Awaitable[LegacyControlOutcome | None]]]:
+        """Bind mapping separately from controls that defer executor-failure settlement."""
+        executor = registry.get(SUBMIT_SERVICE_MAPPING).executor
+        connections = {source: url for source, url in (
+            ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
+        ) if url is not None}
+
+        def context_for(call: ToolCall) -> AgentToolContext:
+            return AgentToolContext(connections if call.name == SUBMIT_SERVICE_MAPPING else {}, {}, {})
+
+        async def execute(model_round: int, call: ToolCall) -> LegacyControlOutcome | None:
+            if call.name != SUBMIT_SERVICE_MAPPING:
+                return None
+            result = await asyncio.to_thread(
+                executor, self.pool, self.investigation_id, self.job_id, self.worker_run_id, model_round, call,
+            )
+            return LegacyControlOutcome(result)
+
+        return context_for, execute
 
     def _unrepresented_supplements(self, represented: frozenset[str]) -> list[dict[str, Any]]:
         return [item for item in investigations.pending_supplement_messages(self.pool, self.investigation_id)

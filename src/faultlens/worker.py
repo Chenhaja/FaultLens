@@ -30,7 +30,7 @@ from faultlens.prompt import (
     missing_report_event, render_production_request,
     request_context_message, runtime_item, split_investigation_context,
 )
-from faultlens.tool_pipeline import AgentToolContext, CallState, ToolCall, execute_batch, execute_call, user_progress
+from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
 from faultlens.tool_registry import (
     ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
     validate_tool_call, toolset_for_schemas,
@@ -422,14 +422,8 @@ async def run() -> None:
             # Configured advertisements can narrow, never expand, a flow's policy.
             legacy_flow = "legacy_investigation"
             toolset = list(toolset_for_schemas(legacy_flow, toolset).schemas(tool_registry))
-            domain_executors = {"submit_service_mapping": tool_registry.get("submit_service_mapping").executor}
             legacy_controls = LegacyInvestigationControls(pool, identifier, job_id, worker_run_id)
-            mapping_connections = {source: url for source, url in (
-                ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
-            ) if url is not None}
-
-            def context_for_tool(call: ToolCall) -> AgentToolContext:
-                return AgentToolContext(mapping_connections if call.name in domain_executors else {}, {}, {})
+            context_for_tool, execute_admitted_control = legacy_controls.bind_admitted(tool_registry, settings)
 
             def report_repair_tools() -> list[dict[str, Any]]:
                 """Keep old material reads and the report, never new observations."""
@@ -603,10 +597,9 @@ async def run() -> None:
                     legacy_executor = legacy_executors.get(call.name)
                     if legacy_executor is not None:
                         return await legacy_executor(call)
-                    bound = domain_executors.get(call.name)
-                    if bound is not None:
-                        result = await asyncio.to_thread(bound, pool, identifier, job_id, worker_run_id, model_round, call)
-                        return LegacyControlOutcome(result)
+                    outcome = await execute_admitted_control(model_round, call)
+                    if outcome is not None:
+                        return outcome
                     if legacy_passive.handles(call.name):
                         return await legacy_passive.execute(
                             call, registry, active_set, pool, identifier, settings, policy,
