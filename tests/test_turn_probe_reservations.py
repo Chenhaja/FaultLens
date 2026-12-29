@@ -237,4 +237,3 @@ def test_quotas_follow_conversation_and_target_across_turns_and_reapproval(probe
         current.reserve(_approved_call(current, host="third.example.test", call_id="third", index=2))
     independent = _claim_turn(probe_db, worker=current.worker_run_id)
     _finish(independent, _approved_call(independent))
-
