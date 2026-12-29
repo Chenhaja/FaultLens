@@ -1,7 +1,8 @@
-"""Execute the frozen six-case evaluator through the deployed FaultLens API and Worker."""
+"""Queue the frozen evaluator cases locally and read their outcomes through the authenticated API."""
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -14,7 +15,11 @@ from uuid import uuid4
 
 import httpx
 
+from faultlens.config import Settings
 from faultlens.rcaeval_paths import eval_data_root, tracked_split_path
+
+
+_CASE_QUESTION = "请仅基于当前提供的匿名案例遥测进行调查；按证据提交报告。"
 
 
 _REQUIRED_ENV = (
@@ -108,7 +113,7 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
                   env: dict[str, str], condition: str = "cold",
                   topology_artifact: Path | None = None,
                   timeout: float = 930.0) -> list[CaseExecutionResult]:
-    """Submit and execute anonymous cases sequentially using native Worker children."""
+    """Run anonymous cases against an isolated deployment sharing the supplied DB and policy."""
     if condition not in {"cold", "warm"} or (condition == "warm") != (topology_artifact is not None):
         raise ValueError("invalid evaluator topology condition")
     if topology_artifact is not None:
@@ -118,20 +123,53 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
         if artifact["provenance"].get("split_sha256") != hashlib.sha256(split_path.read_bytes()).hexdigest():
             raise ValueError("topology artifact does not match evaluator freeze")
     url = _safe_url(api_url)
+    if not cases:
+        return []
+
+    from faultlens import investigations
+    from faultlens.db import create_pool
+    from faultlens.queue import create_queue
+    from faultlens.safety import SensitiveFailure, SensitivePolicy
+
+    settings = Settings.load(env)
+    if not settings.allow_egress:
+        raise ValueError("evaluator deployment does not permit model egress")
+    if len(_CASE_QUESTION.encode("utf-8")) > settings.max_input:
+        raise ValueError("evaluator question exceeds the deployed input byte limit")
+    try:
+        safe_question, _ = SensitivePolicy(settings).process(_CASE_QUESTION)
+    except SensitiveFailure:
+        raise ValueError("evaluator question cannot be safely processed") from None
+    fingerprint = hashlib.sha256((_CASE_QUESTION + "\0").encode("utf-8")).hexdigest()
     auth = (env["FAULTLENS_API_USERNAME"], env["FAULTLENS_API_PASSWORD"])
     results: list[CaseExecutionResult] = []
-    with httpx.Client(base_url=url, auth=auth, headers={"Origin": url.split("/", 3)[0] + "//" + url.split("/", 3)[2]}, timeout=20.0) as client:
+    origin = url.split("/", 3)[0] + "//" + url.split("/", 3)[2]
+    with ExitStack() as stack:
+        client = stack.enter_context(httpx.Client(base_url=url, auth=auth, headers={"Origin": origin}, timeout=20.0))
+        # Keep the existing Basic/Origin gate before local writes. The status
+        # API must be deployed on the same schema and with the same policy.
+        preflight = client.get("/api/investigations/references")
+        preflight.raise_for_status()
+        queue, _, task = create_queue(settings)
+        stack.callback(queue.close)
+        pool = stack.enter_context(create_pool(settings))
         for case_id, case_dir in cases:
-            _assert_exclusive_case(env["FAULTLENS_DATABASE_DSN"], None)
-            submitted = client.post("/api/investigations", json={
-                "submission_id": str(uuid4()),
-                "question": "请仅基于当前提供的匿名案例遥测进行调查；按证据提交报告。",
-            })
-            submitted.raise_for_status()
-            investigation_id = submitted.json().get("id")
-            if not isinstance(investigation_id, str):
-                raise RuntimeError("submission response omitted investigation identity")
-            _assert_exclusive_case(env["FAULTLENS_DATABASE_DSN"], investigation_id)
+            _assert_exclusive_case(settings.dsn, None)
+            submitted = investigations.create_independent(pool, task, uuid4(), fingerprint, safe_question)
+            investigation_id = str(submitted["id"])
+            try:
+                response = client.get(f"/api/investigations/{investigation_id}")
+                response.raise_for_status()
+                visible = response.json()
+            except (httpx.HTTPError, ValueError):
+                visible = None
+            if not isinstance(visible, dict) or visible.get("id") != investigation_id or visible.get("status") != "queued":
+                # A committed job may be present in a mismatched DSN; report
+                # its identity without launching a child or retrying creation.
+                raise RuntimeError(
+                    "status API cannot verify queued evaluator investigation " + investigation_id
+                )
+            _assert_exclusive_case(settings.dsn, investigation_id)
             worker_env = dict(env)
             worker_env.update({
                 "FAULTLENS_RCAEVAL_INVESTIGATION": investigation_id,
