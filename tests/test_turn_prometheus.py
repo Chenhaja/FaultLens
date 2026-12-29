@@ -18,7 +18,7 @@ from procrastinate import App
 from procrastinate.jobs import Status
 from psycopg.types.json import Jsonb
 
-from faultlens import bootstrap, loki as loki_adapter, supervisor, worker
+from faultlens import bootstrap, loki as loki_adapter, prometheus as prometheus_adapter, supervisor, tempo as tempo_adapter, worker
 from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
@@ -38,6 +38,7 @@ from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, 
 from test_prometheus_http import PrometheusFixture, configure_conversation_metric
 from test_turn_loki_queries import loki
 from test_turn_recovery import _Interrupted, _assembled, _claimed_turn, _replace_owner
+from test_turn_tempo_search import tempo
 
 
 REPORT = {"choices": [{"finish_reason": "stop", "message": {
@@ -941,13 +942,15 @@ def test_claimed_prometheus_discovery_feeds_scoped_read_and_verified_mapping(del
     }
 
 
-@pytest.mark.parametrize(("source_status", "error_code", "attempts"), [
-    pytest.param(401, "loki_unauthorized", 1, id="domain-failure"),
-    pytest.param(None, "loki_http_error", 2, id="retry-exhausted"),
-    pytest.param(200, "invalid_response", 1, id="decoder-recursion"),
+@pytest.mark.parametrize(("failed_source", "source_status", "error_code", "attempts"), [
+    pytest.param("loki", 401, "loki_unauthorized", 1, id="domain-failure"),
+    pytest.param("loki", None, "loki_http_error", 2, id="retry-exhausted"),
+    pytest.param("loki", 200, "invalid_response", 1, id="decoder-recursion"),
+    pytest.param("prometheus", 200, "invalid_response", 1, id="prometheus-decoder-recursion"),
+    pytest.param("tempo", 200, "invalid_response", 1, id="tempo-decoder-recursion"),
 ])
 def test_worker_keeps_cross_source_read_only_sibling_after_failure(
-    delivery_db, monkeypatch, evidence_tokenizer, prometheus, loki, source_status, error_code, attempts,
+    delivery_db, monkeypatch, evidence_tokenizer, prometheus, loki, tempo, failed_source, source_status, error_code, attempts,
 ):
     origin = "http://testserver"
     settings = Settings(
@@ -960,6 +963,7 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
         evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
         report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
         loki_url=loki.url, loki_timeout=5, prometheus_url=prometheus.url, prometheus_timeout=2,
+        tempo_url=tempo.url, tempo_timeout=2,
     )
     monkeypatch.setattr(Settings, "load", lambda: settings)
     monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
@@ -972,16 +976,27 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
     private_value = "synthetic-private-series-value"
     prometheus.payload = {"status": "success", "data": [{"job": "api", "private_field": private_value}]}
     if source_status == 200:
-        # Simulate only the Loki decoder failing on its ordinary fixture response.
+        # Inject at just the selected adapter's decoder, leaving the loopback fixture response ordinary JSON.
         def fail_decode(_body):
-            raise RecursionError("synthetic Loki decoder failure")
+            raise RecursionError(f"synthetic {failed_source} decoder failure")
 
-        monkeypatch.setattr(loki_adapter, "json", SimpleNamespace(loads=fail_decode))
+        adapter = {"loki": loki_adapter, "prometheus": prometheus_adapter, "tempo": tempo_adapter}[failed_source]
+        monkeypatch.setattr(adapter, "json", SimpleNamespace(loads=fail_decode))
     else:
         loki.reply = lambda _path, _payload: None if source_status is None else (source_status, {})
-    report = "Loki labels were unavailable. Prometheus returned a series for the API; the cause remains unverified."
+
+    calls = {
+        "loki": ("loki_discover", {"operation": "labels"}),
+        "prometheus": ("prometheus_discover", SERIES),
+        "tempo": ("tempo_discover", {"operation": "tags"}),
+    }
+    sibling_source = "loki" if failed_source == "prometheus" else "prometheus"
+    failed_tool, sibling_tool = calls[failed_source][0], calls[sibling_source][0]
+    sibling_target = "labels" if sibling_source == "loki" else "series"
+    sibling_data = ["app", "level"] if sibling_source == "loki" else [{"job": "api", "private_field": "[REDACTED]"}]
+    report = f"{failed_source} was unavailable. {sibling_source} returned an observation; the cause remains unverified."
     replies = iter([
-        _batch(("z-labels", "loki_discover", {"operation": "labels"}), ("a-series", "prometheus_discover", SERIES)),
+        _batch(("z-failed", *calls[failed_source]), ("a-sibling", *calls[sibling_source])),
         {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
     ])
     requests = []
@@ -1003,25 +1018,20 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
         assert created.status_code == 201, created.text
         url = f"/api/conversations/{created.json()['id']}"
         queued = client.post(f"{url}/messages", json={
-            "content": "Compare Loki labels with Prometheus API series", "submission_id": str(uuid4()),
+            "content": f"Compare {failed_source} with {sibling_source}", "submission_id": str(uuid4()),
         })
         assert queued.status_code == 202 and queued.json()["status"] == "queued", queued.text
         with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
             runner.run(asyncio.wait_for(worker.run(), timeout=20))
 
         assert len(requests) == 2
-        assert {schema["function"]["name"] for schema in requests[0]["tools"]} >= {
-            "loki_discover", "prometheus_discover",
-        }
+        assert {schema["function"]["name"] for schema in requests[0]["tools"]} >= {failed_tool, sibling_tool}
         (failed_id, failed), (sibling_id, sibling) = _tool_results(requests[1]["messages"])
-        assert (failed_id, sibling_id) == ("z-labels", "a-series")
+        assert (failed_id, sibling_id) == ("z-failed", "a-sibling")
         assert failed == {"status": "failed", "error_code": error_code, "evidence_ids": [], "requeried": False}
-        safe_series = [{"job": "api", "private_field": "[REDACTED]"}]
-        assert sibling["status"] == "success" and sibling["data"]["data"] == safe_series
+        assert sibling["status"] == "success" and sibling["data"]["data"] == sibling_data
         assert private_value not in json.dumps(requests[1])
         evidence_id, = sibling["evidence_ids"]
-        assert loki.calls == ["/loki/api/v1/labels"] * attempts
-        assert prometheus.calls == ["/api/v1/series?match%5B%5D=%7Bjob%3D%22api%22%7D"]
 
         history = client.get(url)
         assert history.status_code == 200
@@ -1032,18 +1042,23 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
         detail = client.get(root)
         assert detail.status_code == 200 and detail.json()["status"] == "completed" and detail.json()["report"] == report
         assert [(call["tool_name"], call["status"]) for call in detail.json()["tool_calls"]] == [
-            ("loki_discover", "failed"), ("prometheus_discover", "completed"),
+            (failed_tool, "failed"), (sibling_tool, "completed"),
         ]
         index = client.get(f"{root}/evidence")
         assert index.status_code == 200 and index.json()["evidence"] == detail.json()["evidence"]
         card, = index.json()["evidence"]
-        assert (card["id"], card["source"], card["target"]) == (evidence_id, "prometheus", "series")
-        assert card["available"] and card["sensitive_processed"] and card["query"] is None and "value" not in card
+        assert (card["id"], card["source"], card["target"]) == (evidence_id, sibling_source, sibling_target)
+        assert card["available"] and card["query"] is None and "value" not in card
+        assert card["sensitive_processed"] is (sibling_source == "prometheus")
         snapshot = client.get(f"{root}/evidence/{evidence_id}")
-        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"] == safe_series
+        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"] == sibling_data
         for response in (history, detail, index, snapshot):
-            assert all(value not in response.text for value in (private_value, prometheus.url, loki.url))
-        assert (len(loki.calls), len(prometheus.calls), len(requests)) == (attempts, 1, 2)
+            assert all(value not in response.text for value in (private_value, prometheus.url, loki.url, tempo.url))
+        loki_attempts = attempts if failed_source == "loki" else int(sibling_source == "loki")
+        assert loki.calls == ["/loki/api/v1/labels"] * loki_attempts
+        assert prometheus.calls == ["/api/v1/series?match%5B%5D=%7Bjob%3D%22api%22%7D"]
+        assert tempo.calls == ([("/api/search/tags", {})] if failed_source == "tempo" else [])
+        assert len(requests) == 2
 
 
 @pytest.mark.parametrize("source_status", [None, 403, 503], ids=["disconnect", "forbidden", "unavailable"])

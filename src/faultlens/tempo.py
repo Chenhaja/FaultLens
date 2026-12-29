@@ -131,7 +131,7 @@ class TempoAdapter:
             )) from exc
         try:
             payload = json.loads(body)
-        except (ValueError, UnicodeError) as exc:
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise TempoFailure("invalid_response") from exc
         if not isinstance(payload, dict):
             raise TempoFailure("invalid_response")
