@@ -38,9 +38,12 @@ class PrometheusToolConfig:
             "allow_insecure_monitoring_http": settings.allow_insecure_monitoring_http,
         })
 
-    def context(self, observation: ObservationAccess) -> AgentToolContext:
+    def context(self, observation: ObservationAccess, *, retry_transport: bool = True) -> AgentToolContext:
+        options = dict(self.options)
+        if not retry_transport:
+            options["retry_transport"] = False
         return AgentToolContext(
-            {"prometheus": dict(self.connection)}, dict(self.options), {"observe_prometheus": observation},
+            {"prometheus": dict(self.connection)}, options, {"observe_prometheus": observation},
         )
 
 
@@ -87,11 +90,13 @@ def _query(
     try:
         request = PrometheusQuery.parse(arguments)
         connection_id = connection["url"]
+        options = dict(context.integration_config)
+        retry_transport = options.pop("retry_transport", True)
         adapter = PrometheusAdapter(
             connection_id, username=connection.get("username"), password=connection.get("password"),
-            bearer_token=connection.get("bearer_token"), **context.integration_config, admit=observation.admit,
+            bearer_token=connection.get("bearer_token"), **options, admit=observation.admit,
         )
-        raw = read_with_transport_retry(lambda: request.execute(adapter))
+        raw = read_with_transport_retry(lambda: request.execute(adapter)) if retry_transport else request.execute(adapter)
     except (PrometheusFailure, ObservationDenied) as exc:
         return _failure(exc.code if isinstance(exc, PrometheusFailure) else "observation_not_allowed")
     except (ValueError, OverflowError):

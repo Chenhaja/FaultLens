@@ -247,10 +247,11 @@ def assemble_claimed_turn(
         # No legacy/global fallback and no generic dispatch of the saved tool.
         # The current tool pipeline validates the request and applies the
         # configured observation admission, limits and durable evidence save.
-        if call.name != "prometheus_query":
+        if call.name != "prometheus_query" or prometheus is None or observation is None:
             raise RecoveryRefused
+        context = prometheus.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
         return await execute_tool({"id": call.call_id, "name": "prometheus_query", "arguments": call.arguments,
-                                   "identity": call.identity, "context": call.context})
+                                   "identity": call.identity, "context": context})
 
     async def replay_loki_stats(call: ToolCall) -> tuple[Any, int]:
         if call.name != "loki_query_stats" or not loki_stats_admitted or loki is None or observation is None:
