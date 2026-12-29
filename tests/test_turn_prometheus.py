@@ -67,11 +67,12 @@ def _batch(*calls):
     ]}}]}
 
 
-def _claimed(pool, complete, *, topology_refresh=None, **options):
-    conversation, _, turn = _seed_turn(pool)
-    attempt, worker = uuid4(), uuid4()
+def _claimed(pool, complete, *, conversation_id=None, worker_run_id=None, topology_refresh=None, **options):
+    conversation, _, turn = _seed_turn(pool, conversation_id)
+    attempt, worker = uuid4(), worker_run_id or uuid4()
     with pool.connection() as conn:
-        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        if worker_run_id is None:
+            conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
         conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s",
                      (attempt, worker, turn))
 
@@ -281,16 +282,33 @@ def test_authenticated_investigation_evidence_only_reads_retained_linked_snapsho
          "values": [[1700000000, "42"]]},
     ]}, "warnings": ["read-secret"]}
     selector = 'up{job="selector-marker"}'
-    turn, result, requests = _run_batch(
-        delivery_db, _batch(("observe", "prometheus_query", {**QUERY, "query": selector})),
-        prometheus_url=prometheus.url, token_counter=evidence_tokenizer, model_name="deepseek-flash",
+    options = dict(prometheus_url=prometheus.url, token_counter=evidence_tokenizer, model_name="deepseek-flash")
+    origin_requests = []
+
+    async def open_investigation(_settings, messages, *, tools):
+        origin_requests.append(messages)
+        if len(origin_requests) == 1:
+            return _batch(("observe", "prometheus_query", {**QUERY, "query": selector}))
+        assert len(origin_requests) == 2
+        return _batch(("clarify", "ask_user", {
+            "question": "Which region?", "missing_information_significance": "Determines scope",
+        }))
+
+    turn = _claimed(delivery_db, open_investigation, **options)
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.HANDOFF
+    observed = dict(_tool_results(origin_requests[1]))["observe"]
+    evidence_id, = observed["evidence_ids"]
+    conversation = UUID(turn.conversation_id)
+    investigation_id = history(delivery_db, conversation)["active_investigation"]["id"]
+    prometheus.payload = {"status": "success", "data": ["job"]}
+    _, result, followup_requests = _run_batch(
+        delivery_db, _batch(("discover", "prometheus_discover", LABELS)), conversation_id=conversation,
+        worker_run_id=UUID(turn.worker_run_id), **options,
     )
     assert result.status is AgentRunStatus.REPORT
-    observed = dict(_tool_results(requests[1][0]))["observe"]
-    evidence_id, = observed["evidence_ids"]
-    delivered, = history(delivery_db, UUID(turn.conversation_id))["turns"]
-    investigation_id = delivered["investigation_id"]
-    conversation = UUID(turn.conversation_id)
+    delivered = history(delivery_db, conversation)["turns"]
+    assert len(delivered) == 2 and delivered[-1]["investigation_id"] == investigation_id
+    followup_id, = dict(_tool_results(followup_requests[1][0]))["discover"]["evidence_ids"]
     _, unlinked_message, unlinked = _seed_turn(delivery_db, conversation)
     deliver_turn(delivery_db, conversation, unlinked, [], AgentRunResult(AgentRunStatus.NONE, report="Ordinary answer"))
     foreign_conversation, _, foreign = _seed_turn(delivery_db)
@@ -338,8 +356,12 @@ def test_authenticated_investigation_evidence_only_reads_retained_linked_snapsho
         index = client.get(f"{root}/evidence")
         assert index.status_code == 200
         assert response.json()["evidence"] == index.json()["evidence"]
-        card, = index.json()["evidence"]
-        assert card["id"] == evidence_id and card["source"] == "prometheus" and card["target"] == "query"
+        cards = {card["id"]: card for card in index.json()["evidence"]}
+        assert set(cards) == {evidence_id, followup_id}
+        card = cards[evidence_id]
+        assert card["source"] == "prometheus" and card["target"] == "query"
+        followup = client.get(f"{root}/evidence/{followup_id}")
+        assert followup.status_code == 200 and followup.json()["value"]["data"] == ["job"]
         assert card["available"] is True and card["unavailable_reason"] is None
         assert card["query"] is None and card["warnings"] == ["[REDACTED]"] and "value" not in card
 
@@ -374,12 +396,14 @@ def test_authenticated_investigation_evidence_only_reads_retained_linked_snapsho
                          "ON CONFLICT (id) DO UPDATE SET reason=excluded.reason", (evidence_id,))
         retired = client.get(endpoint)
         assert retired.status_code == 410 and retired.json() == {"detail": "证据已清理：超过配置保留容量"}
-        tombstone, = client.get(root).json()["evidence"]
-        assert tombstone["id"] == evidence_id and tombstone["source"] is None and tombstone["warnings"] == []
+        after = {card["id"]: card for card in client.get(root).json()["evidence"]}
+        tombstone = after[evidence_id]
+        assert after[followup_id] == cards[followup_id]
+        assert tombstone["source"] is None and tombstone["warnings"] == []
         assert tombstone["available"] is False and tombstone["unavailable_reason"] == "capacity"
         assert client.get(f"/api/investigations/{foreign_investigation}/evidence/{evidence_id}").status_code == 404
         assert body["value"]["data"]["result"][0]["values"][0][1] not in retired.text
-    assert len(prometheus.calls) == 1 and len(requests) == 2
+    assert len(prometheus.calls) == len(origin_requests) == len(followup_requests) == 2
 
 
 def test_claimed_snapshot_write_failure_is_live_only_and_preserves_sibling_report(
