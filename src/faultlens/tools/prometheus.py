@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from faultlens.config import Settings
-from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
+from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery, read_with_transport_retry
 from faultlens.tool_pipeline import AgentToolContext, NormalizedToolResult, ToolCall, ToolWalIdentity, normalize_tool_result
 from faultlens.tools.observation import ObservationAccess, ObservationDenied, ObservationSnapshot
 
@@ -69,7 +69,7 @@ def _query(
             connection_id, username=connection.get("username"), password=connection.get("password"),
             bearer_token=connection.get("bearer_token"), **context.integration_config, admit=observation.admit,
         )
-        raw = request.execute(adapter)
+        raw = read_with_transport_retry(lambda: request.execute(adapter))
     except (PrometheusFailure, ObservationDenied) as exc:
         return _failure(exc.code if isinstance(exc, PrometheusFailure) else "observation_not_allowed")
     except (ValueError, OverflowError):
