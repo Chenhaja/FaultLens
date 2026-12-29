@@ -457,8 +457,23 @@ psycopg.Connection.execute = execute
 if sys.argv[1] == "started":
     audit = Path(sys.argv[2])
     original_complete = worker.complete_conversation
+    original_assemble = worker.assemble_claimed_turn
     original_run = worker.run
     first_call = True
+    next_model_task = None
+
+    def audited_assemble(**kwargs):
+        turn = original_assemble(**kwargs)
+        model = turn.model
+
+        def model_request(messages, tools):
+            global next_model_task
+            # Track the coroutine submitted to the gate, not the nested client.
+            next_model_task = model(messages, tools)
+            return next_model_task
+
+        turn.model = model_request
+        return turn
 
     async def audited_complete(settings, messages, *, tools=None):
         """仅给首次真实模型客户端加取消退出屏障，不替代模型产物。
@@ -497,7 +512,9 @@ if sys.argv[1] == "started":
         Returns:
             对应的异步任务。
         """
-        if getattr(coro, "cr_code", None) is audited_complete.__code__:
+        global next_model_task
+        if coro is next_model_task:
+            next_model_task = None
             return asyncio.eager_task_factory(loop, coro, context=context)
         return asyncio.Task(coro, loop=loop, context=context)
 
@@ -507,6 +524,7 @@ if sys.argv[1] == "started":
         await original_run()
 
     worker.complete_conversation = audited_complete
+    worker.assemble_claimed_turn = audited_assemble
     worker.run = audited_run
 worker.main()
 ''', "started" if started else "pending", str(app.tmp)])
