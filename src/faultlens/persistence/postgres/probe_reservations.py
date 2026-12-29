@@ -63,7 +63,7 @@ class TcpTlsCall:
 
 @dataclass(frozen=True, slots=True)
 class TcpTlsReconciliation:
-    state: Literal["missing", "reserved", "in_progress", "stopped", "unknown", "completed"]
+    state: Literal["missing", "reserved", "in_progress", "stopped", "unknown", "completed", "cancelled"]
     result: dict[str, Any] | None = None
 
 
@@ -76,7 +76,9 @@ class PostgresTcpTlsReservations:
     worker_run_id: UUID
 
     @contextmanager
-    def _transaction(self, *, allow_cancelling: bool = False) -> Iterator[Connection[dict[str, Any]]]:
+    def _transaction(
+        self, *, allow_cancelling: bool = False,
+    ) -> Iterator[tuple[Connection[dict[str, Any]], str]]:
         with self.pool.connection() as conn, conn.transaction():
             # Same lock order as Turn cancellation/delivery. Serializes all
             # reservations for the conversation across workers and grants.
@@ -88,7 +90,7 @@ class PostgresTcpTlsReservations:
                 raise TcpTlsReservationDenied("worker_owner_lost")
             if status != "running" and not (allow_cancelling and status == "cancelling"):
                 raise TcpTlsReservationDenied("turn_not_active")
-            yield conn
+            yield conn, status
 
     def _existing(self, conn: Connection[dict[str, Any]], call: TcpTlsCall) -> dict[str, Any] | None:
         # Check both stable identities: the logical id and its batch position.
@@ -139,7 +141,7 @@ class PostgresTcpTlsReservations:
     def reserve(self, call: TcpTlsCall) -> UUID:
         """Charge one attempt; the returned receipt is not a send authorization."""
         host = call.canonical_host()
-        with self._transaction() as conn:
+        with self._transaction() as (conn, _):
             if self._existing(conn, call) is not None:
                 raise TcpTlsReservationDenied("call_already_reserved")
             # Missing history is ambiguous for a recovered Turn, especially
@@ -153,10 +155,12 @@ class PostgresTcpTlsReservations:
             stamp = conn.execute("SELECT clock_timestamp() AS ts").fetchone()
             assert stamp is not None
             now = stamp["ts"]
+            # Never-started receipts still count, but a delayed begin resets pacing.
             ledger = conn.execute(
                 "SELECT count(*) FILTER (WHERE state IN ('reserved','started')) AS active, count(*) AS total, "
                 "count(*) FILTER (WHERE host=%s AND port=%s) AS target_total, "
-                "max(reserved_at) FILTER (WHERE host=%s AND port=%s) AS target_latest, max(reserved_at) AS latest "
+                "max(coalesce(started_at,reserved_at)) FILTER (WHERE host=%s AND port=%s) AS target_latest, "
+                "max(coalesce(started_at,reserved_at)) AS latest "
                 "FROM conversation_tcp_tls_reservations WHERE conversation_id=%s",
                 (host, call.port, host, call.port, self.conversation_id),
             ).fetchone()
@@ -198,7 +202,7 @@ class PostgresTcpTlsReservations:
         spans a network request; integration needs its own final send gate.
         """
         host = call.canonical_host()
-        with self._transaction() as conn:
+        with self._transaction() as (conn, _):
             row = self._own_receipt(conn, call, receipt)
             if row["state"] != "reserved":
                 raise TcpTlsReservationDenied("reservation_not_usable")
@@ -214,10 +218,13 @@ class PostgresTcpTlsReservations:
         call.canonical_host()
         if not isinstance(result, dict) or result.get("status") not in ("succeeded", "failed", "denied"):
             raise TcpTlsReservationDenied("invalid_probe_result")
-        with self._transaction(allow_cancelling=True) as conn:
+        with self._transaction(allow_cancelling=True) as (conn, status):
             row = self._own_receipt(conn, call, receipt)
             if row["state"] != "started":
                 raise TcpTlsReservationDenied("reservation_not_usable")
+            if status == "cancelling":
+                # Keep the late completion for audit, not result delivery.
+                result = {**result, "returned_after_cancel": True, "used_for_analysis": False}
             conn.execute("UPDATE conversation_tcp_tls_reservations SET state='completed',result=%s WHERE id=%s",
                          (Jsonb(result), receipt))
 
@@ -228,12 +235,14 @@ class PostgresTcpTlsReservations:
         recovery caller must not fall through to fresh reservation on missing.
         """
         call.canonical_host()
-        with self._transaction(allow_cancelling=True) as conn:
+        with self._transaction(allow_cancelling=True) as (conn, status):
             self._reap_stopped(conn)
             row = self._existing(conn, call)
             if row is None:
                 return TcpTlsReconciliation("missing")
             if row["state"] == "completed":
+                if status == "cancelling":
+                    return TcpTlsReconciliation("cancelled")
                 return TcpTlsReconciliation("completed", row["result"])
             if row["state"] == "stopped":
                 return TcpTlsReconciliation("stopped")

@@ -150,6 +150,30 @@ def test_stopped_reservations_are_never_usable_or_reissued(probe_db, stop):
         owner.reserve(call)
 
 
+@pytest.mark.parametrize("completed_before_cancel", [False, True])
+def test_tcp_tls_cancelling_turn_never_reconciles_a_deliverable_result(probe_db, completed_before_cancel):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    receipt = owner.reserve(call)
+    owner.begin(call, receipt)
+    result = {"status": "succeeded", "outcome": "handshake_verified", "network_view": "worker"}
+    if completed_before_cancel:
+        owner.complete(call, receipt, result)
+    assert cancel_turn(probe_db, owner.conversation_id, owner.turn_id)["status"] == "cancelling"
+    with pytest.raises(TcpTlsReservationDenied, match="^worker_owner_lost$"):
+        replace(owner, attempt_id=uuid4()).complete(call, receipt, result)
+    if not completed_before_cancel:
+        owner.complete(call, receipt, result)  # A live late completion is audit-only.
+    with pytest.raises(TcpTlsReservationDenied, match="^reservation_not_usable$"):
+        owner.complete(call, receipt, result)
+    cancelled = owner.reconcile(call)
+    assert (cancelled.state, cancelled.result) == ("cancelled", None)
+    with pytest.raises(TcpTlsReservationDenied, match="^turn_not_active$"):
+        owner.begin(call, receipt)
+    with pytest.raises(TcpTlsReservationDenied, match="^turn_not_active$"):
+        owner.reserve(replace(call, model_turn=2))
+
+
 def test_interrupted_begin_is_unknown_and_same_turn_replacement_cannot_resend(probe_db):
     owner = _claim_turn(probe_db)
     call = _approved_call(owner)
@@ -198,10 +222,32 @@ def test_parallel_reservations_for_distinct_approved_targets_share_one_slot(prob
 
 
 def _age_attempts(pool, *, seconds=2):
+    # Advance ledger clock inputs, not process time; assertions use the public seam.
     with pool.connection() as conn:
         conn.execute("UPDATE conversation_tcp_tls_reservations "
                      "SET reserved_at=reserved_at-make_interval(secs=>%s),"
-                     "expires_at=expires_at-make_interval(secs=>%s)", (seconds, seconds))
+                     "expires_at=expires_at-make_interval(secs=>%s),"
+                     "started_at=started_at-make_interval(secs=>%s)", (seconds, seconds, seconds))
+
+
+@pytest.mark.parametrize("same_target", [True, False])
+def test_tcp_tls_delayed_begin_does_not_collapse_pacing(probe_db, same_target):
+    owner = _claim_turn(probe_db)
+    call = _approved_call(owner)
+    if same_target:
+        next_call = replace(call, model_turn=2)
+        denial = "frequency_limit_exhausted"
+    else:
+        next_call = _approved_call(owner, host="other.example.test", call_id="other", index=1)
+        denial = "conversation_frequency_limit_exhausted"
+    receipt = owner.reserve(call)
+    _age_attempts(probe_db)  # The reservation is still usable, but its pacing interval has elapsed.
+    owner.begin(call, receipt)
+    owner.complete(call, receipt, {"status": "failed", "error_code": "stub_failure"})
+    with pytest.raises(TcpTlsReservationDenied, match=f"^{denial}$"):
+        owner.reserve(next_call)
+    _age_attempts(probe_db)
+    _finish(owner, next_call)
 
 
 def _finish(owner, call):
