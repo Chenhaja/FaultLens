@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -122,6 +123,57 @@ def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_repo
     failures = [record for record in caplog.records if getattr(record, "event", None) == "after_tool_batch_failed"]
     assert len(failures) == 1 and failures[0].turn_id == turn.turn_id and failures[0].model_round == 1
     assert "synthetic sensitive scheduler diagnostics" not in caplog.text
+
+
+def test_claimed_turn_derives_topology_from_committed_trace_without_wal(delivery_db, tempo):
+    from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+
+    tempo.trace_payload = _trace_with_two_services()
+    requests = []
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(list(messages))
+        if len(requests) == 1:
+            return _tempo_reply(("sample", "tempo_read_trace", {"trace_id": "trace-1"}))
+        (_, observation), = _observations((messages, None))
+        assert observation["status"] == "success"
+        return _report_reply()
+
+    background = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo, tempo_url=tempo.url))
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, topology_refresh=background,
+                           token_counter=load_tokenizer(os.environ["FAULTLENS_TEST_TOKENIZER_PATH"]),
+                           model_name="deepseek-flash", max_context=65536)
+    turn.tool_wal = None
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    assert tempo.calls == [("/api/traces/trace-1", {})] and len(requests) == 2
+    (_, observation), = _observations((requests[1], None))
+    evidence_id = observation["evidence_ids"][0]
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        derived = _row(delivery_db, "SELECT edges,scope FROM topology_observations WHERE evidence_id=%s", (evidence_id,))
+        if derived is not None:
+            break
+        sleep(0.025)
+    assert derived is not None
+    assert derived["scope"] is None
+    assert [(edge["caller"], edge["callee"]) for edge in derived["edges"]] == [("checkout", "payments")]
+    assert _row(delivery_db, "SELECT count(*) AS n FROM topology_refresh_evidence") == {"n": 0}
+    assert _row(delivery_db, "SELECT array_agg(service ORDER BY service) AS candidates FROM service_mapping_versions "
+                "WHERE status='candidate' AND evidence_id=%s", (evidence_id,)) == {"candidates": ["checkout", "payments"]}
+
+
+def _trace_with_two_services():
+    def resource(service, start, stop, **lineage):
+        return {
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+            "scopeSpans": [{"spans": [{"traceId": "trace-1", "startTimeUnixNano": str(start),
+                                       "endTimeUnixNano": str(stop), **lineage}]}],
+        }
+
+    return {"batches": [
+        resource("checkout", 1700000000000000000, 1700000003000000000, spanId="root"),
+        resource("payments", 1700000001000000000, 1700000002000000000, spanId="child", parentSpanId="root"),
+    ]}
 
 
 def _report_reply():
