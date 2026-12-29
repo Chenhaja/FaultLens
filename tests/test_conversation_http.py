@@ -1280,6 +1280,20 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness) ->
     assert turn["assistant_message_id"] == history["messages"][1]["id"]
     investigation = turn["investigation_id"]
     assert history["active_investigation"] == {"id": investigation, "status": "running", "waiting_question": None}
+    assert turn["result_type"] == "handoff" and turn["report_id"] is None
+    response = app.client.get(f"/api/investigations/{investigation}")
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["status"] == "running" and detail["display_name"] == question
+    assert detail["report"] is None and not detail["report_available"]
+    assert detail["turns"] == [{
+        "id": turn["id"], "result_type": "handoff", "user_message_id": turn["user_message_id"],
+        "assistant_message_id": turn["assistant_message_id"], "assistant_content": question,
+        "error_code": None, "error_message": None,
+    }]
+    for payload in (response.text, json.dumps(history, ensure_ascii=False)):
+        assert "question_receipt" not in payload and "same-turn-question" not in payload
+        assert "集群范围决定查询目标。" not in payload
     request, = app.calls
     assert {tool["function"]["name"] for tool in request["body"]["tools"]} >= {"ask_user"}
     assert "create_investigation" not in {tool["function"]["name"] for tool in request["body"]["tools"]}
@@ -1348,10 +1362,24 @@ def test_conversation_turn_reads_scoped_original_and_delivers_report(app: Harnes
     data = app.history(conversation, "handed_off")
     turn = data["turns"][-1]
     assert turn["id"] == accepted.json()["id"]
+    assert turn["result_type"] == "report" and turn["report_id"] is None
     assert data["messages"][-1]["content"] == report
     investigation = data["active_investigation"]
     assert investigation["status"] == "completed"
     assert investigation["id"] == turn["investigation_id"]
+    detail = app.client.get(f"/api/investigations/{investigation['id']}")
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["status"] == "completed" and body["display_name"] == "会话材料核查"
+    assert body["report"] == report and body["report_available"] and body["report_id"] is None
+    assert body["turns"] == [{
+        "id": turn["id"], "result_type": "report", "user_message_id": turn["user_message_id"],
+        "assistant_message_id": turn["assistant_message_id"], "assistant_content": report,
+        "error_code": None, "error_message": None,
+    }]
+    assert body["tool_calls"] == [] and body["evidence"] == []
+    assert "scoped-original" not in detail.text and "reasoning_content" not in detail.text
+    assert app.client.get(f"/api/investigations/{uuid4()}").status_code == 404
     assert len(app.calls) == 3 and not app.reply_overflow
     second_round = app.calls[-1]["body"]
     assert {schema["function"]["name"] for schema in second_round["tools"]} == {"ask_user", "read_context_message"}
@@ -1466,6 +1494,12 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
         threading.Event().wait(0.05)
     assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\\n" + app.log_text()
     assert detail["report"] == report
+    assert set(detail) == {
+        "id", "conversation_id", "source_message_id", "status", "waiting_question", "failure_code", "failure_message",
+        "draft", "report_id", "report", "report_available", "report_unavailable_reason", "related_investigations",
+        "tool_calls", "responsiveness", "evidence",
+    }
+    assert detail["report_id"] and detail["report_available"] and detail["report_unavailable_reason"] is None
     resumed_messages = app.calls[-1]["body"]["messages"]
     assert resumed_messages[-2]["role"] == "tool" and resumed_messages[-2]["tool_call_id"] == "ask-user"
     assert json.loads(resumed_messages[-2]["content"])["status"] == "answered"

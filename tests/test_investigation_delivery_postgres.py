@@ -22,7 +22,7 @@ from faultlens.context.request import ConversationContextPreparerAdapter
 from faultlens.conversations import create_conversation, history, submit
 from faultlens.db import create_pool
 from faultlens.harness import ClaimedTurnInput, TurnInput, run_turn
-from faultlens.investigation_view import investigation_view
+from faultlens.investigation_view import canonical_investigation_detail, investigation_view
 from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports, detail
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn, running_investigation_context
 from faultlens.queue import create_queue
@@ -471,6 +471,35 @@ def test_view_preserves_structured_report_for_legacy_independent_investigation(d
     assert investigation_view(delivery_db, uuid4()) is None
 
 
+def test_public_canonical_detail_only_projects_references_from_linked_turns(delivery_db) -> None:
+    conversation, first_source, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(delivery_db, conversation, origin, [],
+                                 AgentRunResult(AgentRunStatus.HANDOFF, report="Need more context"))
+    _, ordinary_source, ordinary = _seed_turn(delivery_db, conversation)
+    deliver_turn(delivery_db, conversation, ordinary, [], AgentRunResult(AgentRunStatus.NONE, report="Not a report"))
+    _, next_source, continuation = _seed_turn(delivery_db, conversation)
+    referenced, unrelated = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        for historical in (referenced, unrelated):
+            conn.execute(
+                "INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_inconclusive','[]')",
+                (historical, historical),
+            )
+        for source, historical in ((first_source, referenced), (next_source, referenced), (ordinary_source, unrelated)):
+            conn.execute("INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) "
+                         "VALUES (%s,%s,%s)", (source, conversation, historical))
+    deliver_turn(delivery_db, conversation, continuation, [], AgentRunResult(AgentRunStatus.REPORT, report="A formal report"),
+                 selected_investigation_id=investigation)
+
+    public = canonical_investigation_detail(delivery_db, investigation)
+    assert public["related_investigations"] == [{"referenced_investigation_id": referenced, "source_message_id": first_source}]
+    assert [turn["id"] for turn in public["turns"]] == [origin, continuation]
+    history_turns = history(delivery_db, conversation)["turns"]
+    assert [(turn["id"], turn.get("result_type"), turn["investigation_id"]) for turn in history_turns] == [
+        (origin, "handoff", investigation), (ordinary, None, None), (continuation, "report", investigation),
+    ]
+
+
 def test_view_collects_only_linked_turn_tools_and_evidence(delivery_db) -> None:
     conversation, _, origin = _seed_turn(delivery_db)
     outsider, _, foreign = _seed_turn(delivery_db)
@@ -677,9 +706,9 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
     registry = build_default_registry()
     preparer = ConversationContextPreparerAdapter(settings, SensitivePolicy(settings), lambda: toolset.schemas(registry))
 
-    async def execute(call, context, sensitive_processed):
+    async def execute(call):
         tool = validate_arguments(registry, toolset, call["name"], call["arguments"])
-        return tool.executor(call["arguments"], call["id"])
+        return tool.executor(call["arguments"], call["id"]), 0
 
     def run(turn_id, model):
         attempt = uuid4()
@@ -687,7 +716,7 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, turn_id))
         store = PostgresConversationRepository(delivery_db, conversation, turn_id, attempt, worker)
         return asyncio.run(run_turn(ClaimedTurnInput(
-            str(conversation), str(turn_id), store, preparer, model, lambda response: (response, 0),
+            str(conversation), str(turn_id), store, preparer, model, lambda response, tools: (response, 0),
             Gate(), lambda: None, store, execute,
         )))
 

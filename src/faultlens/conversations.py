@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
+from faultlens.investigation_view import canonical_turn_results
 from faultlens.realtime import cursor, scope_snapshot
 
 
@@ -80,8 +81,14 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             message["references"] = reference_map.get(str(message["id"]), [])
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
+        canonical_results = {result["id"]: result for result in canonical_turn_results(conn, conversation_id)}
         for turn in turns:
             turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
+            if (result := canonical_results.get(turn["id"])) is not None:
+                # The formal assistant body is already in messages. Keep one
+                # canonical copy and expose the association for continuations.
+                turn["investigation_id"] = result["investigation_id"]
+                turn["result_type"] = result["result_type"]
         active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE id=(SELECT active_investigation_id FROM conversations WHERE id=%s)", (conversation_id,)).fetchone()
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "active_investigation": active_investigation, "cursor": cursor(scope)}
 

@@ -15,6 +15,7 @@ interface Turn {
   error_message: string | null;
   attempt_id: string | null;
   investigation_id: string | null;
+  result_type?: 'report' | 'handoff' | 'failed';
   rationale: string | null;
   observation: string | null;
   next_step: string | null;
@@ -26,7 +27,16 @@ interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inc
 interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean }
 interface InvestigationResponsiveness { call_id: string; model_round: number; tool_name: string; state: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean; updated_at: string }
 interface InvestigationEvidence { id: string; source: string | null; target: string | null; observed_at: string | null; observed_start: string | null; observed_end: string | null; step_seconds: number | null; query_duration_ms: number | null; executed_at: string; query: string | null; unit: string | null; completeness: string | null; warnings: string[]; sensitive_processed: boolean | null; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }
-interface Investigation { id: string; waiting_question?: WaitingQuestion | null; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | null; report_available: boolean; report_unavailable_reason: 'expired' | 'capacity' | null; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; responsiveness?: InvestigationResponsiveness[]; evidence: InvestigationEvidence[] }
+interface InvestigationTurnResult { id: string; result_type: 'report' | 'handoff' | 'failed'; assistant_content: string | null; error_message: string | null }
+interface Investigation { id: string; waiting_question?: WaitingQuestion | null; conversation_id: string | null; source_message_id: string | null; status: string; failure_code: string | null; failure_message: string | null; report_id: string | null; report: InvestigationReport | string | null; report_available: boolean; report_unavailable_reason: 'expired' | 'capacity' | null; display_name?: string; turns?: InvestigationTurnResult[]; related_investigations?: { referenced_investigation_id: string; source_message_id: string }[]; tool_calls: InvestigationToolCall[]; responsiveness?: InvestigationResponsiveness[]; evidence: InvestigationEvidence[] }
+function investigationStatusLabel(investigation: Investigation, inspector = false): string {
+  if (investigation.status === 'running' && investigation.turns) return '调查尚未完成';
+  const labels: Record<string, string> = inspector
+    ? { queued: '等待处理', running: '调查进行中', recovering: '正在恢复', waiting_user: '等待你补充', cancelling: '正在取消', cancelled: '已取消', failed: '调查失败', completed: '调查已完成', completed_conclusive: '调查已完成', completed_inconclusive: '调查已完成（证据不足）' }
+    : { completed: '已完成', recovering: '正在可靠恢复', cancelling: '正在取消，等待后台停止…', cancelled: '已取消' };
+  return labels[investigation.status] ?? investigation.status;
+}
+
 interface TcpTlsLimits {
   max_tls_input_bytes: number;
   max_tls_output_bytes: number;
@@ -154,6 +164,7 @@ export default function App() {
   const refresh = useRef<{ id: string; read: () => Promise<void> } | null>(null);
   const viewGeneration = useRef(0);
   const draft = selected ? drafts[selected] ?? '' : '';
+  const legacyDetailId = investigation?.id === investigationId && investigation.turns === undefined ? investigationId : null;
   const linkedInvestigationId = selected
     ? conversation?.active_investigation?.id ?? [...(conversation?.turns ?? [])].reverse().find(turn => turn.investigation_id)?.investigation_id ?? null
     : null;
@@ -269,50 +280,50 @@ export default function App() {
   useEffect(() => {
     setTcpAuthorizations([]);
     setTcpLimits(null);
-    if (!investigationId) return;
+    if (!legacyDetailId) return;
     let stopped = false;
-    request<{ checks: TcpTlsAuthorization[]; limits?: TcpTlsLimits | null }>(`/api/investigations/${encodeURIComponent(investigationId)}/tcp-tls-authorizations`)
+    request<{ checks: TcpTlsAuthorization[]; limits?: TcpTlsLimits | null }>(`/api/investigations/${encodeURIComponent(legacyDetailId)}/tcp-tls-authorizations`)
       .then(result => { if (!stopped) { setTcpAuthorizations(result.checks); setTcpLimits(result.limits ?? null); } })
       .catch((cause: Error) => { if (!stopped) setError(cause.message); });
     return () => { stopped = true; };
-  }, [investigationId, reload]);
+  }, [legacyDetailId, reload]);
 
   useEffect(() => {
     let stopped = false;
     const pending = tcpAuthorizations.some(item => item.status === 'running')
       || (investigation !== null && ['queued', 'running', 'recovering', 'cancelling'].includes(investigation.status));
-    if (!investigationId || !pending) return;
+    if (!legacyDetailId || !pending) return;
     const timer = setTimeout(async () => {
       try {
-        const result = await request<{ checks: TcpTlsAuthorization[]; limits?: TcpTlsLimits | null }>(`/api/investigations/${encodeURIComponent(investigationId)}/tcp-tls-authorizations`);
+        const result = await request<{ checks: TcpTlsAuthorization[]; limits?: TcpTlsLimits | null }>(`/api/investigations/${encodeURIComponent(legacyDetailId)}/tcp-tls-authorizations`);
         if (!stopped) { setTcpAuthorizations(result.checks); setTcpLimits(result.limits ?? null); }
       } catch (cause) { if (!stopped) setError(cause instanceof Error ? cause.message : 'TCP/TLS 检查状态读取失败。'); }
     }, 500);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [investigationId, investigation?.status, tcpAuthorizations]);
+  }, [legacyDetailId, investigation?.status, tcpAuthorizations]);
 
   useEffect(() => {
     setHttpAuthorizations([]);
-    if (!investigationId) return;
+    if (!legacyDetailId) return;
     let stopped = false;
-    request<{ authorizations: HttpHealthAuthorization[] }>(`/api/investigations/${encodeURIComponent(investigationId)}/http-health-authorizations`)
+    request<{ authorizations: HttpHealthAuthorization[] }>(`/api/investigations/${encodeURIComponent(legacyDetailId)}/http-health-authorizations`)
       .then(result => { if (!stopped) setHttpAuthorizations(result.authorizations); })
       .catch((cause: Error) => { if (!stopped) setError(cause.message); });
     return () => { stopped = true; };
-  }, [investigationId, reload]);
+  }, [legacyDetailId, reload]);
 
   useEffect(() => {
     const pending = investigation !== null && ['queued', 'running', 'recovering', 'cancelling'].includes(investigation.status);
-    if (!investigationId || !pending) return;
+    if (!legacyDetailId || !pending) return;
     let stopped = false;
     const timer = setTimeout(async () => {
       try {
-        const result = await request<{ authorizations: HttpHealthAuthorization[] }>(`/api/investigations/${encodeURIComponent(investigationId)}/http-health-authorizations`);
+        const result = await request<{ authorizations: HttpHealthAuthorization[] }>(`/api/investigations/${encodeURIComponent(legacyDetailId)}/http-health-authorizations`);
         if (!stopped) setHttpAuthorizations(result.authorizations);
       } catch (cause) { if (!stopped) setError(cause instanceof Error ? cause.message : 'HTTP 检查状态读取失败。'); }
     }, 500);
     return () => { stopped = true; clearTimeout(timer); };
-  }, [investigationId, investigation?.status, httpAuthorizations]);
+  }, [legacyDetailId, investigation?.status, httpAuthorizations]);
 
   useEffect(() => {
     setConversation(null);
@@ -724,7 +735,8 @@ export default function App() {
         {!investigationId && !selected && <section className="welcome"><h2>从一个问题开始</h2><p>新建会话后直接描述问题。助手可回答、澄清或发起调查。</p></section>}
         {investigationId && !investigation && <p className="status" role="status">正在读取调查详情…</p>}
         {investigationId && investigation && <article className="investigation-report" data-testid="investigation-report">
-          <p className="status">调查状态：{{ recovering: '正在可靠恢复', cancelling: '正在取消，等待后台停止…', cancelled: '已取消' }[investigation.status] ?? investigation.status}</p>
+          {investigation.display_name && <h2>{investigation.display_name}</h2>}
+          <p className="status">调查状态：{investigationStatusLabel(investigation)}</p>
           {investigation.related_investigations?.map(parent => <p key={parent.referenced_investigation_id}>关联的历史调查报告：<button type="button" onClick={() => openInvestigation(parent.referenced_investigation_id)}>{parent.referenced_investigation_id}</button></p>)}
           {investigation.status === 'waiting_user' && investigation.waiting_question && <section aria-label="调查等待回答">
             <h2>调查等待回答</h2>
@@ -737,7 +749,7 @@ export default function App() {
               <button type="submit" disabled={busy || !waitingAnswer.trim()}>提交回答并继续调查</button>
             </form>
           </section>}
-          {investigation && <section aria-label="TCP/TLS 授权与检查">
+          {legacyDetailId && <section aria-label="TCP/TLS 授权与检查">
             <h2>TCP/TLS 授权与检查</h2>
             <p>仅建立 TCP 连接或执行 TLS 握手，不读取应用数据。TLS 字节限制约束适配器读取和发送的密文，不是内核缓冲或 TLS 库内部内存分配上限。操作期限覆盖 DNS、TCP 连接和可选 TLS 握手；清理和结果持久化不计入操作期限，不是端到端完成时限。</p>
             {tcpLimits ? <p>
@@ -766,7 +778,7 @@ export default function App() {
               {!item.revoked_at && ['queued', 'running', 'waiting_user'].includes(investigation.status) && <button type="button" disabled={busy} onClick={() => void revokeTcpTls(item.id)}>撤销授权</button>}
             </li>)}</ul>}
           </section>}
-          {investigation && <section aria-label="HTTP 健康检查授权与结果">
+          {legacyDetailId && <section aria-label="HTTP 健康检查授权与结果">
             <h2>HTTP 健康检查授权与结果</h2>
             <p>只批准明确用途和不可变请求。GET/HEAD 不代表安全；执行位置为 Worker，且只支持无认证请求。不会自动跟随重定向，不读取代理或 Cookie，不向 Agent 提供或保存响应正文、Cookie 或敏感响应头。仅报告有界状态、耗时、读取字节数和允许清单内的头；HEAD 的大小信息不证明正文大小，不依据未读取正文判断依赖健康。</p>
             {['queued', 'running', 'waiting_user'].includes(investigation.status) && <>
@@ -804,7 +816,12 @@ export default function App() {
           {investigation.status === 'failed' && <p className="turn-error" role="alert">调查失败：{investigation.failure_message ?? '未能交付有效报告。'}<small>{investigation.failure_code}</small></p>}
           {!investigation.report && investigation.report_id && <p role="status">历史报告已按保留策略清理，无法回查（{investigation.report_unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）。</p>}
           {!investigation.report && !investigation.report_id && investigation.status !== 'failed' && <p role="status">调查尚未交付正式报告。</p>}
-          {investigation.report && <>
+          {investigation.turns?.map(turn => <section key={turn.id}>
+            <h3>{turn.result_type === 'report' ? '正式报告' : turn.result_type === 'handoff' ? '调查交接' : '本轮未交付'}</h3>
+            {turn.assistant_content && <p className="message-content">{turn.assistant_content}</p>}
+            {turn.result_type === 'failed' && turn.error_message && <p className="turn-error">{turn.error_message}</p>}
+          </section>)}
+          {investigation.report && typeof investigation.report !== 'string' && <>
             <h2>{investigation.report.conclusion}</h2><p>范围：{investigation.report.coverage}</p>
             <p>确定程度：{investigation.report.certainty === 'conclusive' ? '有依据' : '证据不足'}</p>
             <h3>依据</h3><ul>{investigation.report.evidence.map((item, index) => { const evidence = investigation.evidence.find(candidate => candidate.id === item); return <li key={index}>{evidence?.available ? <a href={`/api/investigations/${encodeURIComponent(investigation.id)}/evidence/${encodeURIComponent(item)}`} target="_blank" rel="noreferrer">证据快照 {item}</a> : evidence ? <>证据快照 {item} 已清理，无法回查（{evidence.unavailable_reason === 'expired' ? '超过保留期限' : '超过保留容量'}）</> : item}</li>; })}</ul>
@@ -831,7 +848,8 @@ export default function App() {
             {turn.status === 'cancelled' && <p className="status" role="status">已取消，未交付回答</p>}
             {turn.can_retry && <button type="button" disabled={busy || active || loading} onClick={() => void act('retry', turn)}>重试原消息</button>}
             {turn.user_visible && turn.rationale && <section className="status" aria-label="处理进度"><p>{turn.rationale}</p>{turn.observation && <p>观察：{turn.observation}</p>}{turn.next_step && <p>下一步：{turn.next_step}</p>}</section>}
-            {turn.status === 'handed_off' && turn.investigation_id && <p className="status">调查已可靠交接。<button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>查看调查报告</button></p>}
+            {turn.result_type && turn.investigation_id && <button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>{turn.result_type === 'report' ? '查看调查报告' : turn.result_type === 'handoff' ? '查看调查交接' : '查看调查详情'}</button>}
+            {!turn.result_type && turn.status === 'handed_off' && turn.investigation_id && <p className="status">调查已可靠交接。<button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>查看调查报告</button></p>}
             {turn.status === 'queued' && <p className="status" role="status">已接收，等待后台处理</p>}
             {turn.status === 'running' && <p className="status" role="status">正在生成完整回答…</p>}
             {turn.status === 'running' && fragments[turn.id]?.attempt_id === turn.attempt_id && <div className="temporary-progress" role="status" aria-label="临时进展">
@@ -873,7 +891,7 @@ export default function App() {
           <header className="inspector-header">
             <div><span className="eyebrow">INVESTIGATION</span><h2>关联调查</h2></div>
             <span className={`inspector-status status-${inspectorInvestigation.status}`} data-testid="conversation-investigation-status">
-              {{ queued: '等待处理', running: '调查进行中', recovering: '正在恢复', waiting_user: '等待你补充', cancelling: '正在取消', cancelled: '已取消', failed: '调查失败', completed_conclusive: '调查已完成', completed_inconclusive: '调查已完成（证据不足）' }[inspectorInvestigation.status] ?? inspectorInvestigation.status}
+              {investigationStatusLabel(inspectorInvestigation, true)}
             </span>
           </header>
           <p className="inspector-id">调查 ID：<code>{inspectorInvestigation.id}</code></p>
@@ -882,7 +900,7 @@ export default function App() {
             <small>{inspectorInvestigation.waiting_question.missing_information_significance}</small>
             <p>请在左侧会话输入框回答，答案会绑定到当前调查。</p>
           </section>}
-          {['queued', 'running', 'recovering', 'cancelling'].includes(inspectorInvestigation.status) && <section className="inspector-section">
+          {!inspectorInvestigation.turns && ['queued', 'running', 'recovering', 'cancelling'].includes(inspectorInvestigation.status) && <section className="inspector-section">
             <h3>调查进度</h3><p>后台正在处理本次调查，新的状态会自动更新。</p>
           </section>}
           {inspectorInvestigation.status === 'failed' && <section className="inspector-section inspector-failure" role="status">
@@ -899,7 +917,17 @@ export default function App() {
           {inspectorInvestigation.tool_calls.length > 0 && <section className="inspector-section">
             <h3>最近的调查活动</h3><ol className="inspector-activity">{inspectorInvestigation.tool_calls.slice(-4).map(call => <li key={call.id}><strong>{call.tool_name}</strong><span>{call.status}</span></li>)}</ol>
           </section>}
-          {inspectorInvestigation.report && <section className="inspector-section inspector-report">
+          {inspectorInvestigation.turns && inspectorInvestigation.status === 'running' && (() => {
+            const latest = inspectorInvestigation.turns.at(-1);
+            return latest?.result_type === 'handoff' && <section className="inspector-section">
+              <h3>调查交接</h3><p className="message-content">{latest.assistant_content}</p>
+              <p>可在会话中发送下一条消息继续。</p>
+            </section>;
+          })()}
+          {typeof inspectorInvestigation.report === 'string' && <section className="inspector-section inspector-report">
+            <h3>正式报告</h3><p className="message-content">{inspectorInvestigation.report}</p>
+          </section>}
+          {inspectorInvestigation.report && typeof inspectorInvestigation.report !== 'string' && <section className="inspector-section inspector-report">
             <h3>正式报告</h3><p className="inspector-conclusion">{inspectorInvestigation.report.conclusion}</p>
             <p>确定程度：{inspectorInvestigation.report.certainty === 'conclusive' ? '有证据支持' : '证据不足'}</p>
             <p>恢复状态：{inspectorInvestigation.report.recovery_status}</p>
