@@ -2115,6 +2115,63 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
         ]
 
 
+def test_failed_report_compensation_does_not_deliver_an_assistant_message(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
+                   FAULTLENS_MAX_CONTEXT_BYTES="8192")
+    question = "超时是从几点开始的？"
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "tool_calls": [{"id": "question-for-report", "type": "function", "function": {
+            "name": "ask_user", "arguments": json.dumps({
+                "question": question, "missing_information_significance": "用于限定查询范围。",
+            }),
+        }}],
+    }}]}]
+    app.start(worker=True)
+    conversation = app.create()
+    opening = "请调查队列超时"
+    first = app.send(conversation, opening)
+    assert first.status_code == 202, first.text
+    initial = app.history(conversation, "handed_off")
+    investigation = initial["active_investigation"]["id"]
+
+    report_fragment = "不应交付的截断报告"
+    handoff_fragment = "不应交付的截断交接"
+    read = {"id": "read-before-truncated-report", "type": "function", "function": {
+        "name": "read_context_message", "arguments": json.dumps({"message_id": first.json()["user_message_id"], "offset": 0}),
+    }}
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [read]}}]},
+        *[{"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": fragment}}]}
+          for fragment in (report_fragment, handoff_fragment)],
+    ]
+    followup = "从 14:00 开始"
+    accepted = app.send(conversation, followup)
+    assert accepted.status_code == 202, accepted.text
+    failed = app.history(conversation, "failed")
+    turn = failed["turns"][-1]
+    assert (turn["id"], turn["result_type"], turn["assistant_message_id"]) == (accepted.json()["id"], "failed", None)
+    assert turn["error_code"] == "invalid_model_response"
+    assert failed["active_investigation"] == {"id": investigation, "status": "running", "waiting_question": None}
+    assert [(item["role"], item["content"]) for item in failed["messages"]] == [
+        ("user", opening), ("assistant", question), ("user", followup),
+    ]
+    detail = app.client.get(f"/api/investigations/{investigation}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["status"] == "running" and detail.json()["report"] is None
+    failed_result = detail.json()["turns"][-1]
+    assert failed_result["result_type"] == "failed" and failed_result["assistant_content"] is None
+    assert failed_result["error_message"] == turn["error_message"]
+    assert failed_result["error_message"]
+    assert len(app.calls) == 4 and not app.reply_overflow
+    report_request, compensation = [call["body"] for call in app.calls[-2:]]
+    assert report_request["tools"] and compensation["tools"] == []
+    assert report_request["max_tokens"] == compensation["max_tokens"] == 128
+    assert report_request["messages"][-1]["tool_call_id"] == read["id"]
+    assert runtime_items(compensation, "turn_tool_history")[0]["data"][-1]["tool_call_id"] == read["id"]
+    for payload in (detail.text, json.dumps(failed, ensure_ascii=False), json.dumps(compensation, ensure_ascii=False)):
+        assert report_fragment not in payload and handoff_fragment not in payload
+
+
 def test_independent_report_preserves_ordered_service_ranking_in_detail_and_chat_reference(app: Harness) -> None:
     """A legacy structured report keeps its ordering and identity when explicitly referenced."""
     report = {
