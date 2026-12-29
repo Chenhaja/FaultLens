@@ -139,10 +139,11 @@ class _FixtureRecoverySource:
         return self.postgres.admit(claim)
 
 
-def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_investigation_id=None, **kwargs):
+def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_investigation_id=None,
+             prometheus_connection_id="https://prometheus.test", **kwargs):
     conversation, turn, _, worker = map(str, claim)
     repository = PostgresConversationRepository(pool, *claim)
-    recovery = PostgresTurnRecovery(pool, *claim)
+    recovery = PostgresTurnRecovery(pool, *claim, prometheus_connection_id=prometheus_connection_id)
     if fixture_proof is not None:
         recovery = _FixtureRecoverySource(recovery, *fixture_proof, domain=domain)
 
@@ -307,7 +308,10 @@ def test_later_unrecorded_model_invocation_clears_an_older_proven_batch(delivery
     assert queries == ["up"]
 
 
-@pytest.mark.parametrize("conflict", ["arguments", "order", "selection", "recovery-selection", "retired", "owner"])
+@pytest.mark.parametrize("conflict", [
+    "arguments", "order", "selection", "recovery-selection", "deleted-with-end", "deleted-without-end", "expired", "owner",
+    "recovery-connection", "egress-denied", "evidence-connection", "evidence-duration",
+])
 def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monkeypatch, _local_tokenizer, conflict):
     queries = []
 
@@ -343,7 +347,7 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
     async def interrupt(event):
         if event.kind is ToolWalEventKind.END:
             assert event.result["status"] == "success"
-            if conflict == "retired":
+            if conflict == "deleted-with-end":
                 await wal(event)
             raise _Interrupted
         await wal(event)
@@ -358,9 +362,18 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
         # this Turn; cancellation fencing would otherwise mask the selection fence.
         with delivery_db.connection() as conn:
             conn.execute("UPDATE investigations SET status='completed' WHERE id=%s", (selected,))
-    if conflict == "retired":
+    if conflict.startswith("deleted"):
         with delivery_db.connection() as conn:
             conn.execute("DELETE FROM turn_evidence WHERE turn_id=%s", (original[1],))
+    elif conflict == "expired":
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET executed_at=now()-interval '31 days' WHERE turn_id=%s", (original[1],))
+    elif conflict == "evidence-connection":
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET connection_id='https://different.test' WHERE turn_id=%s", (original[1],))
+    elif conflict == "evidence-duration":
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET query_duration_ms=query_duration_ms+1 WHERE turn_id=%s", (original[1],))
 
     async def forbidden(*args):
         pytest.fail("a mismatched receipt or claim reached model/requery")
@@ -368,6 +381,7 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
     result, _ = _recover(
         delivery_db, original if conflict == "owner" else replacement, forbidden,
         selected_investigation_id=uuid4() if conflict == "recovery-selection" else selected,
+        prometheus_connection_id={"recovery-connection": "https://different.test", "egress-denied": None}.get(conflict, _METRIC_URL),
         replay_read_only={"prometheus_query": forbidden},
     )
     assert result.error_code == ("turn_recovery_owner_lost" if conflict == "owner" else "turn_recovery_unproven")
