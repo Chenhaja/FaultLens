@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
+from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evidence_availability
 from faultlens.prometheus import PrometheusQuery
 from faultlens.prompt import request_context_message
 from faultlens.recovery import (
@@ -277,12 +278,14 @@ class PostgresTurnRecovery:
     def _read_observations(
         self, conn: Any, frontier: RecoveryFrontier, committed_ids: list[str],
     ) -> tuple[tuple[ToolReceipt, ...], bool]:
+        lock_turn_evidence_availability(conn)
         rows = conn.execute(
-            "SELECT id,model_turn,call_id,source,target,connection_id,query,observed_at,observed_start,observed_end,"
+            "SELECT e.id,model_turn,call_id,source,target,connection_id,query,observed_at,observed_start,observed_end,"
             "step_seconds,query_duration_ms,value,warnings,completeness,sensitive_processed,recovery_receipt,"
-            "executed_at < clock_timestamp()-make_interval(secs => %s) AS expired FROM turn_evidence "
-            "WHERE conversation_id=%s AND turn_id=%s AND model_turn>=%s "
-            "ORDER BY model_turn,id LIMIT %s FOR SHARE",
+            "executed_at < clock_timestamp()-make_interval(secs => %s) AS expired,retired.id IS NOT NULL AS retired "
+            "FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id "
+            "WHERE e.conversation_id=%s AND e.turn_id=%s AND e.model_turn>=%s "
+            "ORDER BY e.model_turn,e.id LIMIT %s FOR SHARE OF e",
             (self.evidence_retention_seconds, self.conversation_id, self.turn_id, frontier.model_turn,
              _MAX_BATCH_CALLS + 1),
         ).fetchall()
@@ -294,7 +297,7 @@ class PostgresTurnRecovery:
         receipts = []
         for row in rows:
             proof = row["recovery_receipt"]
-            if (row["expired"] or row["model_turn"] != frontier.model_turn
+            if (row["expired"] or row["retired"] or row["model_turn"] != frontier.model_turn
                     or (row["source"], row["target"]) != ("prometheus", "query")
                     or row["connection_id"] != self.prometheus_connection_id
                     or not isinstance(proof, dict) or proof["proof_id"] != str(frontier.proof_id)
@@ -351,4 +354,32 @@ class PostgresTurnRecovery:
             except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
                 raise RecoveryRefused from None
             self._write(conn, None)
+            yield
+
+    @contextmanager
+    def admit_model(self, snapshot: RecoverySnapshot) -> Iterator[None]:
+        """Recheck reused bodies at model admission, even after a sibling requery."""
+        frontier = snapshot.frontier
+        if frontier is None:
+            raise RecoveryRefused
+        with self.pool.connection() as conn:
+            current = self._lock_claim(conn)
+            if self._claim(current) != frontier.claim:
+                raise RecoveryFenceLost
+            if not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"],
+                                                 frontier.selected_investigation_id):
+                raise RecoveryRefused
+            if snapshot.domain_receipts:
+                ids = [UUID(receipt.result["evidence_ids"][0]) for receipt in snapshot.domain_receipts]
+                lock_turn_evidence_availability(conn)
+                live = conn.execute("""
+                    SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
+                    WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s
+                      AND e.source='prometheus' AND e.connection_id=%s AND retired.id IS NULL
+                      AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
+                    FOR SHARE OF e
+                """, (ids, self.conversation_id, self.turn_id, self.prometheus_connection_id,
+                      self.evidence_retention_seconds)).fetchall()
+                if {row["id"] for row in live} != set(ids):
+                    raise RecoveryRefused
             yield

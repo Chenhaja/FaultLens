@@ -195,8 +195,9 @@ def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> Tool
 CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))  # Legacy declaration only.
 CONVERSATION_TOOLSET = ToolSet("conversation", frozenset({
     "ask_user", "read_context_message", "submit_service_mapping", "prometheus_query",
-    "tempo_discover", "tempo_search", "tempo_read_trace",
-    "loki_discover", "loki_query_logs", "loki_query_stats",
+    "tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence",
+    "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
+    "prometheus_read_evidence",
 }))
 INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "prometheus_discover", "prometheus_query", "prometheus_read_evidence",

@@ -107,6 +107,8 @@ class RecoverySource(Protocol):
 
     def begin_continuation(self, snapshot: RecoverySnapshot) -> AbstractContextManager[None]: ...
 
+    def admit_model(self, snapshot: RecoverySnapshot) -> AbstractContextManager[None]: ...
+
 
 # This is an integration's authorized one-shot recovery operation, not the
 # normal executor. It must apply the current Tool Set, authorization, cancel,
