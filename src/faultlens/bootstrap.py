@@ -19,6 +19,7 @@ from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
+from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
@@ -29,6 +30,7 @@ from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 
 
@@ -42,6 +44,10 @@ def assemble_claimed_turn(
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
+    connections = {source: url for source, url in (
+        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
+    ) if url is not None}
+    retention_seconds = getattr(settings, "evidence_retention_seconds", 2_592_000)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
     tempo = TempoToolConfig.configured(settings)
     loki = LokiToolConfig.configured(settings)
@@ -56,22 +62,26 @@ def assemble_claimed_turn(
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
+    saved_reads = {name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections}
+    observation_tools.update({name: partial(read_evidence, settings=settings, process=policy.process)
+                              for name in saved_reads})
     capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
+        evidence = PostgresTurnEvidence(observation, retention_seconds)
 
         def context_for(call: ToolCall) -> AgentToolContext:
+            source = saved_reads.get(call.name)
+            if source is not None:
+                return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": evidence.read})
             config, _ = observation_bindings.get(call.name, (None, None))
             if config is not None:
                 return config.context(ObservationAccess(observation.admit, observation.save))
             return AgentToolContext({}, {}, {})
 
         return context_for
-    connections = {source: url for source, url in (
-        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
-    ) if url is not None}
 
     async def service_mappings() -> list[dict[str, Any]]:
         return await asyncio.to_thread(load_verified_service_mappings, pool, connections)
