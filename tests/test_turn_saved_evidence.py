@@ -122,7 +122,7 @@ def test_read_is_scoped_to_owned_or_delivered_selected_turn_and_exact_config(del
                                  AgentRunResult(AgentRunStatus.HANDOFF, report='Need more information'))
     _, _, failed = _seed_turn(delivery_db, conversation)
     failed_link = _snapshot(delivery_db, failed, 'loki', loki.url, ['failed linked data'])
-    deliver_turn(delivery_db, conversation, failed, [], AgentRunResult(AgentRunStatus.FAILED),
+    deliver_turn(delivery_db, conversation, failed, [], AgentRunResult(AgentRunStatus.FAILED, error_code='fixture_failure'),
                  selected_investigation_id=investigation)
     _, _, unlinked = _seed_turn(delivery_db, conversation)
     orphan = _snapshot(delivery_db, unlinked, 'loki', loki.url, ['cancelled unlinked data'])
@@ -172,8 +172,13 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_
     app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_LOKI_TIMEOUT_SECONDS='2',
                    FAULTLENS_MAX_INPUT_TOKENS='8192', FAULTLENS_MODEL_CONTEXT_TOKENS='8320',
                    FAULTLENS_MAX_CONTEXT_BYTES='32768', FAULTLENS_MAX_RESPONSE_BYTES='32768')
+    saved_payload = 'synthetic-native-saved-observation'
+    loki.payload = {'status': 'success', 'data': {'resultType': 'streams', 'result': [
+        {'stream': {'app': 'api'}, 'values': [['1700000000000000000', saved_payload]]},
+    ]}}
     app.replies = [_tool_reply(('query', 'loki_query_logs', LOGS)),
-                   _tool_reply(('clarify', 'ask_user', {'question': 'Which region?'}))]
+                   _tool_reply(('clarify', 'ask_user', {'question': 'Which region?',
+                                                       'missing_information_significance': 'Determines scope'}))]
     app.start()
     app.worker()
     app.wait_for_worker_startup(timeout=30)
@@ -194,7 +199,7 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_
 
     def retire_after_page(body):
         assert _observations(body['messages'])[-1][1]['status'] == 'success'
-        assert 'timeout' in json.dumps(body)
+        assert saved_payload in json.dumps(body)
         with ConnectionPool(app.env['FAULTLENS_DATABASE_DSN']) as conn_pool:
             cleanup_evidence(conn_pool, retention_seconds=3600, max_bytes=0)
         assert app.client.get(endpoint).json() == original_detail
@@ -202,7 +207,7 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_
 
     def report_without_retired(body):
         assert [result['status'] for _, result in _observations(body['messages'])] == ['unavailable', 'unavailable']
-        assert 'timeout' not in json.dumps(body)
+        assert saved_payload not in json.dumps(body)
         scope, = runtime_items(body, 'running_investigation')
         assert scope['data']['evidence'] == []
         return _report_reply()

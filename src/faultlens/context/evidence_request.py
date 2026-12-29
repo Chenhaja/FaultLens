@@ -40,7 +40,14 @@ def project_available_evidence(
         if message.get("role") == "assistant":
             calls = {call["id"]: sources_by_tool.get(call["function"]["name"])
                      for call in message.get("tool_calls") or []}
-        elif message.get("role") == "tool" and (source := calls.get(message.get("tool_call_id"))) is not None:
+        elif message.get("role") == "tool":
+            call_id = message.get("tool_call_id")
+            source = calls.get(call_id) if isinstance(call_id, str) else None
+            if source is None:
+                continue
+            if not isinstance(content, str):
+                results[index] = None
+                continue
             result = json.loads(content)
             if not isinstance(result, dict) or result.get("status") != "success":
                 continue
