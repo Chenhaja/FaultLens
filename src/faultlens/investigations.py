@@ -24,6 +24,7 @@ from faultlens.tcp_tls import TCP_TLS_TOOL
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.loki import LokiAdapter, LokiFailure
+from faultlens.persistence.postgres.legacy_investigation_history import archive_context as archive_context
 from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
 from faultlens.persistence.postgres.turn_evidence_retention import retire_turn_evidence
 from faultlens.persistence.postgres.turn_gate import request_turn_cancel
@@ -71,18 +72,6 @@ def read_context_original(pool: ConnectionPool[Any], investigation_id: UUID, mes
     return {"message_id": message_id, "source": message["role"], "content": content[offset:end],
             "offset": offset, "next_offset": end if end < len(content) else None,
             "complete": end >= len(content), "kind": "original_message"}
-
-
-def archive_context(conn: Any, investigation_id: UUID, messages: list[dict[str, Any]]) -> None:
-    """Keep immutable copies before compacted model context replaces them."""
-    for message in messages:
-        if message.get("role") not in {"user", "assistant"}:
-            continue
-        identity = str(message.get("id") or hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest())
-        conn.execute(
-            "INSERT INTO investigation_context_originals(investigation_id,id,message) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-            (investigation_id, identity, Jsonb(message)),
-        )
 
 
 def pending_supplement_messages(pool: ConnectionPool[Any], investigation_id: UUID) -> list[dict[str, Any]]:

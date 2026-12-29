@@ -11,15 +11,16 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 from psycopg import Error as PostgresError
-from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from faultlens import investigations, tcp_tls, http_health
 from faultlens.refresh import LegacyObservationBatch, Source
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
-from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
-from faultlens.context.legacy_investigation import prepare_historical_topology
-from faultlens.persistence.postgres.legacy_investigation_history import load_legacy_investigation_history
+from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, protocol_messages
+from faultlens.context.legacy_investigation import prepare_historical_topology, prepare_legacy_investigation_request
+from faultlens.persistence.postgres.legacy_investigation_history import (
+    checkpoint_legacy_investigation_context, load_legacy_investigation_history,
+)
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.harness import run_turn
@@ -28,10 +29,7 @@ from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.model import complete, ModelFailure, validate_response
 from faultlens.safety import SensitivePolicy, SensitiveFailure
-from faultlens.prompt import (
-    missing_report_event, render_production_request,
-    request_context_message, runtime_item, split_investigation_context,
-)
+from faultlens.prompt import missing_report_event, request_context_message, runtime_item, split_investigation_context
 from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
 from faultlens.tool_registry import (
     ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
@@ -306,9 +304,6 @@ async def run() -> None:
             return
         started = time.monotonic()
         draft: Any = None
-        last_request_view: list[dict[str, Any]] | None = None
-        last_context_snapshot: list[dict[str, Any]] | None = None
-        last_context_diagnostics: dict[str, Any] = {}
 
         def settle_investigation_cancel() -> bool:
             """Settle only an actual cancellation still owned by this live attempt."""
@@ -424,64 +419,6 @@ async def run() -> None:
                 except SensitiveFailure as exc:
                     raise ModelFailure("sensitive_processing_failed") from exc
 
-            def request_token_estimate(request_messages: list[dict[str, Any]]) -> int:
-                payload: dict[str, Any] = {
-                    "model": settings.model_name, "messages": request_messages,
-                    "tools": toolset, "stream": True,
-                    "thinking": {"type": settings.thinking},
-                    "max_tokens": settings.max_output_tokens,
-                }
-                if toolset:
-                    payload["tool_choice"] = "auto"
-                return settings.token_counter.estimate(payload) + settings.token_reserve
-
-            async def fit_context(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                nonlocal messages, last_request_view, last_context_snapshot, last_context_diagnostics
-                local_records = [item for item in messages if item.get("role") is None]
-                original_history = identify_context([item for item in messages if item.get("role") is not None])
-                original_messages = [*local_records, *original_history]
-                runtime_data = [*snapshots, *topology_data, *(item["runtime_data"] for item in local_records)]
-
-                def investigation_request(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    return render_production_request(candidate, investigation=True, data=runtime_data, legacy_report=True)
-
-                prepared, summary = await prepare_context(
-                    original_history, settings=settings, generate=summarize_investigation,
-                    tools=toolset, anchor_message_id=anchor_message_id,
-                    render_request=investigation_request,
-                )
-                request_view = protocol_messages(investigation_request(prepared))
-                originals = {item["id"]: item for item in original_history if item.get("role") == "tool"}
-                prepared = [*local_records, *(
-                    originals[item["id"]] if item.get("role") == "tool" and item.get("id") in originals else item
-                    for item in prepared
-                )]
-                last_request_view = request_view
-                last_context_snapshot = prepared
-                last_context_diagnostics = {
-                    "stage": "model_request", "durable_message_count": len(prepared),
-                    "request_message_count": len(request_view),
-                    "estimated_input_tokens": request_token_estimate(request_view),
-                    "max_input_tokens": settings.max_input_tokens,
-                    "token_reserve": settings.token_reserve,
-                    "model_context_tokens": settings.model_context_tokens,
-                    "tool_names": [item["function"]["name"] for item in toolset],
-                    "compaction_completed": summary is not None or prepared != original_messages,
-                    "summary_present": summary is not None,
-                }
-                if prepared != original_messages:
-                    with pool.connection() as conn:
-                        with conn.transaction():
-                            row = conn.execute(
-                                "UPDATE investigations SET model_context=%s WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL RETURNING id",
-                                (Jsonb(prepared), identifier, job_id),
-                            ).fetchone()
-                            if row is None:
-                                raise ModelFailure("context_checkpoint_rejected")
-                            investigations.archive_context(conn, identifier, original_messages)
-                messages = prepared
-                return request_view
-
             while True:
                 if investigations.is_cancelled(pool, identifier):
                     with pool.connection() as conn:
@@ -495,7 +432,19 @@ async def run() -> None:
                         _tcp_tls_authorization_message(pool, identifier, policy),
                         _http_health_authorization_message(pool, identifier, policy),
                     ]
-                    request_view = await fit_context(snapshots)
+                    prepared_context = await prepare_legacy_investigation_request(
+                        messages, settings=settings, generate=summarize_investigation,
+                        tools=toolset, anchor_message_id=anchor_message_id,
+                        request_data=[*snapshots, *topology_data],
+                    )
+                    checkpoint_legacy_investigation_context(
+                        pool, identifier, job_id, durable_messages=prepared_context.durable_messages,
+                        original_messages=prepared_context.original_messages,
+                    )
+                    messages = prepared_context.durable_messages
+                    request_view = prepared_context.request_messages
+                    # The uncompressed originals need not survive the checkpoint.
+                    del prepared_context
                     supplement_message_ids = []
                     for item in messages:
                         if item.get("id") is None:

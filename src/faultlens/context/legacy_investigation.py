@@ -1,12 +1,65 @@
-"""Prepare historical request material for independent legacy investigations."""
+"""Prepare model requests and historical context for independent legacy investigations."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 import json
 from typing import Any
 
 from faultlens.config import Settings
-from faultlens.prompt import runtime_item
+from faultlens.context import identify_context, prepare_context, protocol_messages
+from faultlens.model import build_request_payload
+from faultlens.prompt import render_production_request, runtime_item
 from faultlens.safety import SensitivePolicy
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyRequestContext:
+    request_messages: list[dict[str, Any]]
+    durable_messages: list[dict[str, Any]]
+    original_messages: list[dict[str, Any]]
+    diagnostics: dict[str, Any]
+
+
+async def prepare_legacy_investigation_request(
+    messages: list[dict[str, Any]], *, settings: Settings,
+    generate: Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]],
+    tools: list[dict[str, Any]], anchor_message_id: str | None,
+    request_data: list[dict[str, Any]],
+) -> LegacyRequestContext:
+    """Fit the wire request while keeping request-only data out of durable and summary inputs."""
+    local_records = [item for item in messages if item.get("role") is None]
+    original_history = identify_context([item for item in messages if item.get("role") is not None])
+    original_messages = [*local_records, *original_history]
+    runtime_data = [*request_data, *(item["runtime_data"] for item in local_records)]
+
+    def investigation_request(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return render_production_request(candidate, investigation=True, data=runtime_data, legacy_report=True)
+
+    prepared, summary = await prepare_context(
+        original_history, settings=settings, generate=generate, tools=tools,
+        anchor_message_id=anchor_message_id, render_request=investigation_request,
+    )
+    request_view = protocol_messages(investigation_request(prepared))
+    # Reference cards are request-only; checkpoint any retained tool results in full.
+    originals = {item["id"]: item for item in original_history if item.get("role") == "tool"}
+    durable_messages = [*local_records, *(
+        originals[item["id"]] if item.get("role") == "tool" and item.get("id") in originals else item
+        for item in prepared
+    )]
+    diagnostics = {
+        "stage": "model_request", "durable_message_count": len(durable_messages),
+        "request_message_count": len(request_view),
+        "estimated_input_tokens": settings.token_counter.estimate(build_request_payload(settings, request_view, tools))
+        + settings.token_reserve,
+        "max_input_tokens": settings.max_input_tokens,
+        "token_reserve": settings.token_reserve,
+        "model_context_tokens": settings.model_context_tokens,
+        "tool_names": [item["function"]["name"] for item in tools],
+        "compaction_completed": summary is not None or durable_messages != original_messages,
+        "summary_present": summary is not None,
+    }
+    return LegacyRequestContext(request_view, durable_messages, original_messages, diagnostics)
 
 
 def project_historical_topology(
