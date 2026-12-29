@@ -25,6 +25,7 @@ from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
+from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.tempo import TempoSearchConfig, search_tempo
@@ -41,9 +42,12 @@ def assemble_claimed_turn(
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    loki = LokiToolConfig.configured(settings)
     observation_bindings = {
         "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
         "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+        "loki_query_logs": (loki, query_loki),
+        "loki_query_stats": (loki, query_loki),
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
