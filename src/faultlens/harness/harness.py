@@ -211,11 +211,11 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
 
 
 async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
-    """Run one Turn, append its formal assistant result, and deliver it.
+    """Run one Turn, append any delivered assistant message, and persist the result.
 
-    A failed result describes this Turn's undelivered outcome only. Persistence
-    owns any Investigation transition and may reject delivery without implying
-    a domain-level Investigation failure.
+    A failed result may deliver a server-authored notice, but not a report.
+    Persistence owns any Investigation transition and may reject delivery
+    without implying a domain-level Investigation failure.
     """
     if isinstance(turn, ClaimedTurnInput):
         prepared_turn = await _assemble_turn(turn)
@@ -227,8 +227,12 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
 
 async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = False) -> AgentRunResult:
     result = await react_loop(turn.run)
-    if result.assistant_content and result.status is not AgentRunStatus.FAILED:
-        turn.run.messages.append({"role": "assistant", "content": result.assistant_content})
+    if result.status is AgentRunStatus.FAILED:
+        assistant_content = None if result.preserve_checkpoint else result.failure_assistant_content
+    else:
+        assistant_content = result.assistant_content
+    if assistant_content:
+        turn.run.messages.append({"role": "assistant", "content": assistant_content})
     try:
         await turn.deliver(turn.run.messages, result)
     except Exception as exc:

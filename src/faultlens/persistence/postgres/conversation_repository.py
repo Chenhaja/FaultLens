@@ -130,9 +130,15 @@ def deliver_turn(
     """
     investigation_id: UUID | None = None
     content = result.assistant_content if result.assistant_content.strip() else ""
+    failure_notice = None
     if result.status is AgentRunStatus.FAILED:
         content = ""
-    legacy_response = dict(result.model_response) if result.model_response else None
+        if not result.preserve_checkpoint:
+            failure_notice = result.failure_assistant_content
+    # The notice belongs to the conversation and checkpoint, not a model response.
+    legacy_response = (
+        dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
+    )
     result_payload: dict[str, Any] = legacy_response or {
         "status": result.status.value,
         "report": content or None,
@@ -229,12 +235,13 @@ def deliver_turn(
                 )
 
             assistant_id: UUID | None = None
-            if content:
+            assistant_body = failure_notice or content
+            if assistant_body:
                 assistant_id = uuid4()
                 conn.execute(
                     "INSERT INTO messages(id,conversation_id,role,content,seq) "
                     "VALUES (%s,%s,'assistant',%s,%s)",
-                    (assistant_id, conversation_id, content, conversation["next_seq"]),
+                    (assistant_id, conversation_id, assistant_body, conversation["next_seq"]),
                 )
                 conn.execute(
                     "UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s",
@@ -256,13 +263,13 @@ def deliver_turn(
                     if owner is not None else "Turn failed"
                 )
                 conn.execute(
-                    "UPDATE turns SET status='failed',response=%s,assistant_message_id=NULL,"
+                    "UPDATE turns SET status='failed',response=%s,assistant_message_id=%s,"
                     "error_code=%s,error_message=%s,"
                     "turn_checkpoint=CASE WHEN %s THEN turn_checkpoint ELSE %s END,"
                     "model_turn=CASE WHEN %s THEN model_turn ELSE %s END "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
-                    (Jsonb(result_payload), result.error_code, error_message,
+                    (Jsonb(result_payload), assistant_id, result.error_code, error_message,
                      result.preserve_checkpoint, Jsonb(messages), result.preserve_checkpoint, result.model_turn,
                      turn_id, conversation_id),
                 )
