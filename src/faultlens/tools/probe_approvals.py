@@ -32,19 +32,24 @@ def admit_http_health(
     """Admit the same immutable request and deployment credential scope as before."""
     if any(len(pair) != 2 for pair in parameters):
         raise HttpHealthFailure("invalid_parameters")
-    spec = HttpHealthSpec.create(
-        purpose=purpose, safety_confirmed=safety_confirmed, method=method, scheme=scheme,
-        host=host, port=port, path=path, parameters=tuple((name, value) for name, value in parameters),
-        execution_view="worker", credential_ref=credential_ref,
-    )
-    # PostgreSQL text/JSONB reject NUL and invalid Unicode. Do not let such
-    # content reach database logs, and do not rewrite a fingerprinted spec.
-    for value in (spec.purpose, spec.host, spec.path, *(part for pair in spec.parameters for part in pair)):
+    # Validate submitted text before fingerprinting it. PostgreSQL text and
+    # JSONB cannot store NUL or lone surrogates, and sanitizing would change
+    # the exact approved request.
+    fields = (purpose, method, scheme, host, path, *(part for pair in parameters for part in pair))
+    if credential_ref is not None:
+        fields += (credential_ref,)
+    for value in fields:
         try:
             value.encode("utf-8")
         except UnicodeError:
             raise HttpHealthFailure("invalid_spec_text") from None
         if "\0" in value:
             raise HttpHealthFailure("invalid_spec_text")
+
+    spec = HttpHealthSpec.create(
+        purpose=purpose, safety_confirmed=safety_confirmed, method=method, scheme=scheme,
+        host=host, port=port, path=path, parameters=tuple((name, value) for name, value in parameters),
+        execution_view="worker", credential_ref=credential_ref,
+    )
     http_health_credentials.authorization_for(spec)
     return spec

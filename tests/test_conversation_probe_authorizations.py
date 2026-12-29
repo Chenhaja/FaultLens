@@ -140,6 +140,34 @@ def test_http_health_approval_preserves_exact_spec_and_credential_reference(appr
         assert after == {**approval, "revoked_at": after["revoked_at"]}
 
 
+def test_http_health_rejects_malformed_unicode_without_saving_approval(approval_api) -> None:
+    body = {
+        "purpose": "Check readiness", "safety_confirmed": True, "method": "GET", "scheme": "https",
+        "host": "health.example.test", "port": 443, "path": "/ready", "parameters": [["name", "value"]],
+    }
+    headers = {"Content-Type": "application/json"}
+    with approval_api() as client:
+        client.auth = OPERATOR
+        collection = _create_conversation(client) + "/http-health-authorizations"
+        payload = json.dumps(body).encode("ascii")
+        malformed = client.post(collection, content=payload.replace(b"readiness", b"\xff"), headers=headers)
+        assert malformed.status_code in {400, 422}, malformed.text
+        for override in (
+            {"purpose": "\ud800"}, {"path": "/\ud800"}, {"host": "\ud800.example.test"},
+            {"parameters": [["\ud800", "value"]]}, {"parameters": [["name", "\ud800"]]},
+        ):
+            serialized = json.dumps(body | override, ensure_ascii=True).encode("ascii")
+            rejected = client.post(collection, content=serialized, headers=headers)
+            assert rejected.status_code == 422, rejected.text
+            assert rejected.json() in ({"detail": "输入格式无效"}, {"detail": "invalid_spec_text"})
+            assert r"\ud800" not in rejected.text
+        assert client.get(collection).json() == {"authorizations": []}
+
+        accepted = client.post(collection, json=body | {"purpose": "Vérifier la disponibilité"})
+        assert accepted.status_code == 201, accepted.text
+        assert accepted.json()["spec"]["purpose"] == "Vérifier la disponibilité"
+
+
 @pytest.mark.parametrize(("kind", "body"), [
     ("tcp-tls", {"host": "svc.example.test", "port": 443, "tls": False, "safety_confirmed": True}),
     ("http-health", {"purpose": "Check readiness", "method": "HEAD", "scheme": "https",
