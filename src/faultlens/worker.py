@@ -7,7 +7,7 @@ import json
 import logging
 import sys
 import time
-from typing import Any, cast
+from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import Error as PostgresError
@@ -16,7 +16,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from faultlens import investigations, tcp_tls, http_health
 from faultlens.refresh import LegacyObservationBatch, Source
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
-from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, protocol_messages
+from faultlens.context import READ_CONTEXT_TOOL, identify_context, protocol_messages
 from faultlens.context.legacy_investigation import prepare_historical_topology, prepare_legacy_investigation_request
 from faultlens.persistence.postgres.legacy_investigation_history import (
     checkpoint_legacy_investigation_context, load_legacy_investigation_history,
@@ -161,15 +161,6 @@ def _tcp_tls_authorization_message(pool: Any, investigation_id: UUID, policy: Se
         ).fetchall()
     grants = [{"authorization_id": str(row["id"]), "host": row["host"], "port": row["port"], "tls": row["tls"]} for row in rows]
     return _authorization_snapshot("tcp_tls_authorizations", grants, policy)
-
-
-def _compact_investigation_messages(
-    messages: list[dict[str, Any]], *, anchor_message_id: str | None,
-    recent_limit: int,
-) -> list[dict[str, Any]]:
-    """Compact investigation history after the caller detects an over-budget request."""
-    compacted = compact_messages(messages, anchor_message_id=anchor_message_id, recent_limit=recent_limit)
-    return cast(list[dict[str, Any]], compacted["messages"])
 
 
 async def run() -> None:
