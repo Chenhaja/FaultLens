@@ -99,7 +99,8 @@ async def reconcile(settings: Settings, pool: ConnectionPool[Any], run_id: UUID)
                 if requeue:
                     await queue.job_manager.retry_job(job)
                 else:
-                    state = Status.SUCCEEDED if turn is None or turn["status"] == "succeeded" else Status.FAILED
+                    # A delivered report or handoff is already terminal, even without the queue ACK.
+                    state = Status.SUCCEEDED if turn is None or turn["status"] in {"succeeded", "handed_off"} else Status.FAILED
                     await queue.job_manager.finish_job(job, state, delete_job=False)
             investigation_jobs = list(await queue.job_manager.list_jobs_async(queue="investigations", status="doing"))
             for job in investigation_jobs:

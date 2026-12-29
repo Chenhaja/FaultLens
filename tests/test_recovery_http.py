@@ -778,6 +778,84 @@ worker.main()
         upstream.close()
 
 
+@pytest.mark.parametrize("result_type", ["handoff", "report"])
+def test_reconcile_acknowledges_committed_turn_after_worker_exit(
+    app: Harness, monkeypatch: pytest.MonkeyPatch, result_type: str,
+) -> None:
+    """Both committed 'handed_off' results survive a confirmed exit before ACK."""
+    from procrastinate import App
+
+    from faultlens import supervisor, worker
+    from faultlens.config import Settings
+
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
+                   FAULTLENS_MAX_CONTEXT_BYTES="8192")
+    app.start()
+    conversation = app.create()
+    submitted = app.send(conversation, "调查服务错误")
+    assert submitted.status_code == 202, submitted.text
+    accepted = submitted.json()
+    reply = "哪个集群出现错误？" if result_type == "handoff" else "目前只有用户陈述，原因尚未确认。"
+    name, arguments = (
+        ("ask_user", {"question": reply, "missing_information_significance": "集群范围决定查询目标。"})
+        if result_type == "handoff" else
+        ("read_context_message", {"message_id": accepted["user_message_id"], "offset": 0})
+    )
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "tool_calls": [{
+            "id": "delivery-before-ack", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }],
+    }}]}]
+    if result_type == "report":
+        app.replies.append({"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": reply,
+        }}]})
+    expected_model_calls = len(app.replies)
+    job, = queue_jobs(app)
+    before_reconcile: dict[str, Any] = {}
+
+    async def run_without_ack(queue: App, **_: Any) -> None:
+        queue_worker = await queue.job_manager.register_worker()
+        claimed = await queue.job_manager.fetch_job(["conversations"], queue_worker)
+        assert claimed is not None and claimed.id == job["id"]
+        await queue.tasks[claimed.task_name](SimpleNamespace(job=claimed), **claimed.task_kwargs)
+        # Stop the in-process scheduler after the real handler commits, without ACK.
+        doing, = await queue.job_manager.list_jobs_async(queue="conversations", status="doing")
+        assert doing.id == claimed.id
+
+    def start_child(_command: list[str], *, env: dict[str, str]) -> SimpleNamespace:
+        def wait() -> int:
+            with monkeypatch.context() as child_env:
+                for name in ("FAULTLENS_WORKER_RUN_ID", "FAULTLENS_SUPERVISOR_ID"):
+                    child_env.setenv(name, env[name])
+                asyncio.run(worker.run(), loop_factory=asyncio.SelectorEventLoop)
+            before_reconcile.update(app.history(conversation))
+            turn, = before_reconcile["turns"]
+            assert (turn["id"], turn["status"], turn["result_type"]) == (accepted["id"], "handed_off", result_type)
+            assert before_reconcile["messages"][-1]["content"] == reply
+            return 73  # Simulated confirmed child exit; the supervisor persists the proof.
+
+        return SimpleNamespace(wait=wait)
+
+    settings = Settings.load(env=app.env)
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.setattr(App, "run_worker_async", run_without_ack)
+    monkeypatch.setattr(supervisor, "subprocess", SimpleNamespace(Popen=start_child))
+    # CLI logging setup would replace pytest's root handlers in this process.
+    monkeypatch.setattr(supervisor, "configure_logging", lambda: None)
+    monkeypatch.setattr(worker, "configure_logging", lambda: None)
+    previous_policy = asyncio.get_event_loop_policy()
+    try:
+        assert supervisor.supervise() == 73
+    finally:
+        asyncio.set_event_loop_policy(previous_policy)
+
+    assert app.history(conversation) == before_reconcile
+    assert len(app.calls) == expected_model_calls and not app.reply_overflow
+    assert queue_jobs(app) == [{**job, "status": "succeeded"}]
+
+
 def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:
     """模型在途进程退出后保留原消息、失败原因并解锁，不重新生成。
 
