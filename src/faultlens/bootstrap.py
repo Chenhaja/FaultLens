@@ -44,12 +44,14 @@ from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
 
+def _advertised_names(tools: list[dict[str, Any]] | None) -> frozenset[str]:
+    return frozenset(tool["function"]["name"] for tool in tools or ())
+
+
 async def complete_conversation(
     settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    defer_arguments = any(tool["function"]["name"] == SUBMIT_SERVICE_MAPPING for tool in tools or ())
-    return await complete(settings, messages, tools=tools,
-                          defer_tool_arguments=frozenset({SUBMIT_SERVICE_MAPPING}) if defer_arguments else frozenset())
+    return await complete(settings, messages, tools=tools, defer_tool_arguments=_advertised_names(tools))
 
 
 def assemble_claimed_turn(
@@ -147,9 +149,11 @@ def assemble_claimed_turn(
     mapping_tools = frozenset({SUBMIT_SERVICE_MAPPING}) if connections else frozenset()
 
     def prepare_response(response: dict[str, Any], tools: list[dict[str, Any]] | None) -> tuple[dict[str, Any], int]:
-        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=mapping_tools if tools else frozenset())
-        if tools:
-            capability.validate_batch(safe_response)
+        advertised = _advertised_names(tools)
+        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=advertised,
+                                                     tools_allowed=tools != [])
+        if advertised:
+            capability.validate_batch(safe_response, advertised)
         return safe_response, count
 
     def live_evidence(refs: set[EvidenceRef]) -> set[EvidenceRef]:
@@ -246,7 +250,7 @@ def assemble_claimed_turn(
         recovery_count=recovery_count,
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
-        non_investigative_tools=mapping_tools,
+        non_investigative_tools=mapping_tools | {"ask_user"},
         recovery_frontier=recovery if "prometheus_query" in observation_tools and not recovering else None,
         recovery_source=recovery if recovering else None,
         replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
