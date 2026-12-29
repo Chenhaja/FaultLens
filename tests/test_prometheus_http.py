@@ -1209,9 +1209,11 @@ def test_large_series_discovery_cards_and_explicit_pages_preserve_durable_eviden
             "FAULTLENS_PROMETHEUS_URL": fixture.url,
             "FAULTLENS_TEST_TOKENIZER_PATH": tokenizer,
             "FAULTLENS_TOKENIZER_PATH": tokenizer,
-            "FAULTLENS_MAX_INPUT_TOKENS": "8192",
+            # Keep both explicit pages below the compaction threshold; this
+            # fixture scripts evidence paging, not a summary round.
+            "FAULTLENS_MAX_INPUT_TOKENS": "9216",
             "FAULTLENS_MAX_OUTPUT_TOKENS": "128",
-            "FAULTLENS_MODEL_CONTEXT_TOKENS": "8320",
+            "FAULTLENS_MODEL_CONTEXT_TOKENS": "9344",
             "FAULTLENS_TOKEN_RESERVE": "32",
             "FAULTLENS_MAX_CONTEXT_BYTES": "1048576",
             "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
