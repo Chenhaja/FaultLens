@@ -115,7 +115,20 @@ class PostgresTurnSupplements:
         if not self._lock(conn, investigation_id):
             return False
         self._insert_window(conn, investigation_id)
+        self._invalidate_empty_window(conn)
         return True
+
+    def _invalidate_empty_window(self, conn: Any) -> None:
+        # The conversation, Turn claim and Investigation are already fenced.
+        # An unresolved receipt makes availability false even with a window.
+        # Reopening on inclusion and closing on a Turn status change already
+        # invalidate History via their own durable changes.
+        conn.execute(
+            "SELECT record_change('conversation',%s,'supplement.availability',%s) "
+            "WHERE NOT EXISTS (SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
+            "AND status IN ('pending', 'in_flight'))",
+            (self.conversation_id, self.turn_id, self.conversation_id, self.turn_id),
+        )
 
     def _insert_window(self, conn: Any, investigation_id: UUID) -> None:
         conn.execute(
@@ -142,11 +155,14 @@ class PostgresTurnSupplements:
                 # A lost claim is not proof that no input was accepted.
                 raise ModelFailure("supplement_claim_unavailable")
             self._delete_window(conn, investigation_id)
-            return conn.execute(
+            pending = conn.execute(
                 "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
                 "AND turn_attempt_id=%s AND investigation_id=%s AND status='pending'",
                 (self.conversation_id, self.turn_id, self.attempt_id, investigation_id),
             ).fetchone() is not None
+            if not pending:
+                self._invalidate_empty_window(conn)
+            return pending
 
     def freeze_for_request(self, investigation_id: UUID, model_turn: int, *, keep_empty_window: bool) -> FrozenSupplement | None:
         # Serialize against HTTP submission and cancellation in the very same
@@ -165,6 +181,8 @@ class PostgresTurnSupplements:
         if row is not None or not keep_empty_window:
             self._delete_window(conn, investigation_id)
         if row is None:
+            if not keep_empty_window:
+                self._invalidate_empty_window(conn)
             return None
         return FrozenSupplement(row["user_message_id"], request_id, row["content"], model_turn)
 

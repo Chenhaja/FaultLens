@@ -11,6 +11,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import httpx
 from procrastinate import App
+import pytest
 
 from faultlens import worker
 from faultlens.api import create_app
@@ -53,7 +54,8 @@ async def _replay_changes(client, path, cursor, *, last_event_id=None):
     return changes
 
 
-def test_history_supplement_availability_and_receipt_sse(delivery_db, monkeypatch):
+@pytest.mark.parametrize("outcome", ["empty-window", "receipt", "receipt-reopen"])
+def test_history_supplement_availability_and_sse(delivery_db, monkeypatch, outcome):
     origin = "http://testserver"
     settings = Settings(
         dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
@@ -75,8 +77,8 @@ def test_history_supplement_availability_and_receipt_sse(delivery_db, monkeypatc
                                                   "fetch_job_polling_interval": 0.05, "shutdown_graceful_timeout": 3}))
 
     monkeypatch.setattr(App, "run_worker_async", poll_queue)
-    first_request, second_request = asyncio.Event(), asyncio.Event()
-    release_first, release_second = asyncio.Event(), asyncio.Event()
+    first_request, second_request, third_request = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_first, release_second, release_third = asyncio.Event(), asyncio.Event(), asyncio.Event()
     replies = [_tools(("ask-release-time", "ask_user", {
         "question": "When was the deployment?",
         "missing_information_significance": "The deployment sets the observation window.",
@@ -92,6 +94,9 @@ def test_history_supplement_availability_and_receipt_sse(delivery_db, monkeypatc
         elif len(calls) == 3:
             second_request.set()
             await release_second.wait()
+        elif len(calls) == 4:
+            third_request.set()
+            await release_third.wait()
         assert replies, "Unexpected outbound model request"
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               stream=httpx.ByteStream(stream_reply(replies.pop(0))))
@@ -133,12 +138,40 @@ def test_history_supplement_availability_and_receipt_sse(delivery_db, monkeypatc
                 assert selected["active_investigation"]["status"] == "running"
                 assert selected["can_submit_supplement"] is False
 
-                send("Checkout slowed after our deployment.")
+                continuation = send("Checkout slowed after our deployment.")
+                queued = history()
+                assert queued["turns"][-1]["status"] == "queued"
+                assert queued["can_submit_supplement"] is False
                 await first_request.wait()
                 opened = history()
                 assert opened["can_submit_supplement"] is True
                 assert opened["active_investigation"] == selected["active_investigation"]
                 assert opened["supplements"] == []
+                opened_changes = await _replay_changes(client, path, queued["cursor"])
+                assert [change["kind"] for _, change in opened_changes] == ["turn.updated", "supplement.availability"]
+                opened_cursor, opened_change = opened_changes[-1]
+                assert opened_cursor == opened["cursor"]
+                assert opened_change == {"kind": "supplement.availability", "reload": True,
+                                         "entity_id": continuation["id"], "version": int(opened_cursor.rsplit(".", 1)[-1]),
+                                         "change_id": opened_change["change_id"]}
+
+                if outcome == "empty-window":
+                    replies.append(_tools(("follow-up-question", "ask_user", {
+                        "question": "Was the rollback completed?",
+                        "missing_information_significance": "A completed rollback bounds the follow-up.",
+                    })))
+                    release_first.set()
+                    closed = await delivered()
+                    assert closed["can_submit_supplement"] is False
+                    assert closed["supplements"] == []
+                    changes = await _replay_changes(client, path, "invalid", last_event_id=opened_cursor)
+                    assert changes[0][1]["kind"] == "supplement.availability"
+                    assert changes[0][1]["entity_id"] == continuation["id"]
+                    assert changes[0][1]["reload"] is True
+                    assert sum(change["kind"] == "supplement.availability" for _, change in changes) == 1
+                    assert changes[-1][0] == closed["cursor"]
+                    assert len(calls) == 2 and not replies
+                    return
 
                 receipt = send("The rollback finished at 22:03.")
                 assert receipt["status"] == "pending_supplement"
@@ -164,6 +197,31 @@ def test_history_supplement_availability_and_receipt_sse(delivery_db, monkeypatc
                 assert frozen["supplements"] == pending["supplements"]
                 assert all(not change["kind"].startswith("supplement.")
                            for _, change in await _replay_changes(client, path, pending["cursor"]))
+                if outcome == "receipt-reopen":
+                    replies.append(_tools(("read-anchor-again", "read_context_message", {
+                        "message_id": initial["user_message_id"], "offset": 0,
+                    })))
+                    release_second.set()
+                    await third_request.wait()
+                    reopened = history()
+                    assert reopened["can_submit_supplement"] is True
+                    assert reopened["supplements"][0]["status"] == "included"
+                    changes = await _replay_changes(client, path, frozen["cursor"])
+                    assert [change["entity_id"] for _, change in changes
+                            if change["kind"] == "supplement.updated"] == [receipt["user_message_id"]]
+                    assert all(change["kind"] != "supplement.availability" for _, change in changes)
+                    assert changes[-1][0] == reopened["cursor"]
+                    replies.append(_reply("The rollback timing is user-provided; the cause remains unverified."))
+                    release_third.set()
+                    final = await delivered()
+                    assert final["can_submit_supplement"] is False
+                    assert final["supplements"] == reopened["supplements"]
+                    changes = await _replay_changes(client, path, reopened["cursor"])
+                    assert changes[0][1]["kind"] == "supplement.availability"
+                    assert sum(change["kind"] == "supplement.availability" for _, change in changes) == 1
+                    assert len(calls) == 4 and not replies
+                    return
+
                 replies.append(_reply("The rollback timing is user-provided; the cause remains unverified."))
                 release_second.set()
                 final = await delivered()
@@ -172,6 +230,7 @@ def test_history_supplement_availability_and_receipt_sse(delivery_db, monkeypatc
                 changes = await _replay_changes(client, path, frozen["cursor"])
                 settled = [change for _, change in changes if change["kind"] == "supplement.updated"]
                 assert [change["entity_id"] for change in settled] == [receipt["user_message_id"]]
+                assert all(change["kind"] != "supplement.availability" for _, change in changes)
                 assert changes[-1][0] == final["cursor"]
                 assert len(calls) == 3 and not replies
             finally:
