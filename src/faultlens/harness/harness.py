@@ -11,7 +11,8 @@ from faultlens.context.request import ConversationContextPreparer
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
 from faultlens.recovery import (
-    ReadOnlyReplay, RecoveryDecision, RecoveryFenceLost, RecoveryRefused, RecoverySource, encode_result, plan_recovery,
+    ReadOnlyReplay, RecoveryDecision, RecoveryFenceLost, RecoveryFrontierWriter, RecoveryRefused, RecoverySource,
+    encode_result, plan_recovery,
 )
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.tool_pipeline import ToolContextFactory, ToolWalRecorder
@@ -32,6 +33,7 @@ class TurnInput:
     turn_id: str = ""
     recovery_count: int = 0
     worker_run_id: str | None = None
+    selected_investigation_id: UUID | None = None
 
 
 ModelRequest = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Coroutine[Any, Any, dict[str, Any]]]
@@ -59,14 +61,32 @@ class ClaimedTurnInput:
     worker_run_id: str | None = None
     tool_execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
+    recovery_frontier: RecoveryFrontierWriter | None = None
     non_investigative_tools: frozenset[str] = frozenset()
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
+    frontier = turn.recovery_frontier
+    history = await turn.context.load()
+    # Reuse the initial context read's claim-scoped absence proof; an adapter
+    # that cannot prove absence still has to invalidate before any model work.
+    frontier_may_exist = frontier is not None and not history.recovery_frontier_absent
+
     async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        nonlocal frontier_may_exist
+        if frontier is not None and frontier_may_exist:
+            try:
+                await frontier.invalidate()
+            except RecoveryFenceLost:
+                # Let the regular admission gate settle cancellation or reject
+                # a lost claim. It must not start a call after failed invalidation.
+                with turn.gate.admit_model() as admitted:
+                    if not admitted:
+                        return None
+                raise
+            frontier_may_exist = False
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
 
-    history = await turn.context.load()
     running = history.running_investigation
     selected_investigation_id = running.investigation_id if running is not None else None
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
@@ -82,6 +102,11 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         response, output_count = turn.prepare_response(response, tools)
         sensitive_processed = sensitive_processed or output_count > 0
         return response
+
+    async def record_frontier(model_turn: int, messages: list[dict[str, Any]]) -> None:
+        nonlocal frontier_may_exist
+        if frontier is not None:
+            frontier_may_exist = await frontier.record(model_turn, messages, selected_investigation_id, sensitive_processed)
 
     async def execute_tool(call: dict[str, Any]) -> Any:
         nonlocal sensitive_processed
@@ -108,9 +133,11 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             conversation_id=turn.conversation_id, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
             tool_context_factory=tool_context, tool_wal=turn.tool_wal,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
+            before_tool_batch=record_frontier if frontier is not None else None,
             non_investigative_tools=turn.non_investigative_tools,
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
+        selected_investigation_id=selected_investigation_id,
     )
 
 
@@ -190,7 +217,11 @@ async def recover_turn(
             return owner_lost()
         return result
 
+    execution_started = False
+
     async def admit(operation: Callable[[], Awaitable[Any]]) -> Any:
+        nonlocal execution_started
+
         async def invoke() -> Any:
             return await operation()
 
@@ -198,8 +229,12 @@ async def recover_turn(
         # coroutine does not execute external I/O until after that scope exits.
         task = None
         try:
-            with source.admit(claim):
+            boundary = (source.begin_continuation(snapshot)
+                        if not execution_started and snapshot.frontier is not None and snapshot.frontier.proof_id is not None
+                        else source.admit(claim))
+            with boundary:
                 task = asyncio.create_task(invoke())
+            execution_started = True
             result = await task
             # A late result must not drive another model round or formal delivery.
             with source.admit(claim):
@@ -217,7 +252,9 @@ async def recover_turn(
         return await refuse()
 
     assert snapshot.frontier is not None  # plan_recovery requires verified frontier material
-    if snapshot.frontier.model_turn >= turn.run.max_model_turns:
+    if (snapshot.frontier.model_turn >= turn.run.max_model_turns
+            or (snapshot.frontier.proof_id is not None
+                and snapshot.frontier.selected_investigation_id != turn.selected_investigation_id)):
         return await refuse()
     recovered = copy.deepcopy(messages)
     try:
@@ -230,7 +267,7 @@ async def recover_turn(
                         "recovery_observation": "new", "result": saved,
                     }
                     encode_result(saved)
-                except (RecoveryFenceLost, ModelFailure):
+                except (RecoveryRefused, ModelFailure):
                     raise
                 except Exception:
                     saved = {"status": "unknown", "error_code": "tool_reread_failed"}
@@ -242,8 +279,9 @@ async def recover_turn(
             return await admit(lambda: prepared.model_call(messages, tools))
 
         async def execute(call: dict[str, Any]) -> Any:
-            assert prepared.execute_tool is not None
-            return await admit(lambda: prepared.execute_tool(call))
+            executor = prepared.execute_tool
+            assert executor is not None
+            return await admit(lambda: executor(call))
 
         turn.run.messages[:] = recovered
         turn.run.model_turn_start = snapshot.frontier.model_turn
@@ -254,3 +292,5 @@ async def recover_turn(
         return await _run_and_deliver(resumed, propagate_delivery_error=True)
     except RecoveryFenceLost:
         return owner_lost()
+    except RecoveryRefused:
+        return await refuse()

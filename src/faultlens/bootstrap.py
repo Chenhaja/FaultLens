@@ -9,7 +9,7 @@ from uuid import UUID
 
 from psycopg_pool import ConnectionPool
 
-from faultlens.config import Settings
+from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
 from faultlens.conversations import read_context_message
@@ -21,6 +21,7 @@ from faultlens.persistence.postgres.service_mapping_context import load_verified
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
+from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
@@ -76,7 +77,9 @@ def assemble_claimed_turn(
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
-        mapping = PostgresTurnServiceMapping(observation, getattr(settings, "evidence_retention_seconds", 2_592_000))
+        mapping = PostgresTurnServiceMapping(
+            observation, getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS),
+        )
 
         def context_for(call: ToolCall) -> AgentToolContext:
             if call.name == SUBMIT_SERVICE_MAPPING and connections:
@@ -132,4 +135,11 @@ def assemble_claimed_turn(
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
         non_investigative_tools=mapping_tools,
+        # Writes a frontier for the original Harness path only; takeover and
+        # Worker/supervisor routing to recover_turn are separate work.
+        recovery_frontier=(PostgresTurnRecovery(
+            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
+            evidence_retention_seconds=getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS),
+            prometheus_connection_id=settings.prometheus_url if settings.allow_egress else None,
+        ) if "prometheus_query" in observation_tools else None),
     )

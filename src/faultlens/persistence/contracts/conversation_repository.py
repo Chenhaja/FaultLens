@@ -23,6 +23,9 @@ class ConversationHistory:
     saved_summary: dict[str, Any] | None
     referenced_reports: list[dict[str, Any]]
     running_investigation: RunningInvestigationContext | None = None
+    # The existing context read can prove there is no frontier to invalidate
+    # before the first request. Unknown adapters leave the conservative default.
+    recovery_frontier_absent: bool = False
 
 
 class ConversationContextSource(Protocol):
