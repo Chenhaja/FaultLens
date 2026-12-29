@@ -47,6 +47,12 @@ def search_parameters(traceql: str, start: datetime, end: datetime, *, limit: in
             "limit": str(limit)}
 
 
+def validate_trace_id(trace_id: str) -> None:
+    # This includes the standard 32-hex-digit form as well as Tempo's legacy IDs.
+    if not isinstance(trace_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", trace_id):
+        raise TempoFailure("invalid_trace_id")
+
+
 class TempoAdapter:
     """Perform bounded metadata discovery, TraceQL search, and trace lookup."""
 
@@ -164,8 +170,7 @@ class TempoAdapter:
         return result
 
     def trace(self, trace_id: str) -> dict[str, Any]:
-        if not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", trace_id) and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", trace_id):
-            raise TempoFailure("invalid_trace_id")
+        validate_trace_id(trace_id)
         result = self._request("/api/traces/" + quote(trace_id, safe=""))
         data = result["data"]
         batches = data.get("batches") if isinstance(data, dict) else None

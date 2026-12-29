@@ -343,7 +343,8 @@ def test_failed_report_compensation_appends_an_assistant_notice_without_deliveri
 
 
 @pytest.mark.parametrize("outcome_type", [
-    "handoff", "failed-then-new-turn", "failed-then-retry", "failed-then-thinking", "http-error",
+    "handoff", "failed-then-new-turn", "failed-then-retry", "failed-then-thinking",
+    "failed-then-http-error", "failed-then-timeout",
 ])
 def test_worker_compensates_when_output_cap_is_reached_before_visible_report_text(
     delivery_db, monkeypatch, outcome_type,
@@ -358,8 +359,12 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
     from faultlens.config import Settings
     from test_conversation_http import runtime_items, stream_reply
 
+    transport_error = {
+        "failed-then-http-error": "model_http_error",
+        "failed-then-timeout": "model_timeout",
+    }.get(outcome_type)
     compensation_fails = outcome_type.startswith("failed-")
-    thinking = "disabled" if outcome_type in {"failed-then-new-turn", "failed-then-retry"} else "enabled"
+    thinking = "disabled" if outcome_type in {"failed-then-new-turn", "failed-then-retry"} or transport_error else "enabled"
     origin = "http://testserver"
     tokenizer = load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41")))
     settings = Settings(
@@ -418,8 +423,11 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
         def model_stub(request):
             assert str(request.url) == "https://model.invalid/chat/completions"
             requests.append(json.loads(request.content))
-            if outcome_type == "http-error" and len(requests) == 3:
-                return httpx.Response(503, text=malformed_reply)
+            if len(requests) == 3:
+                if transport_error == "model_http_error":
+                    return httpx.Response(503, text=malformed_reply)
+                if transport_error == "model_timeout":
+                    raise httpx.ReadTimeout(malformed_reply, request=request)
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                                   stream=httpx.ByteStream(stream_reply(next(replies))))
 
@@ -453,7 +461,8 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
             if compensation_fails:
                 notice = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
                 assert (outcome["id"], outcome["status"]) == (turn["id"], "failed")
-                assert outcome["error_code"] == "invalid_model_response"
+                assert outcome["error_code"] == (transport_error or "invalid_model_response")
+                assert outcome.get("result_type") not in {"report", "handoff"}
                 assert outcome.get("report_id") is None and not outcome.get("investigation_id")
                 assert history["active_investigation"] is None
                 assert [(row["role"], row["content"]) for row in history["messages"]] == [
@@ -462,6 +471,7 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
                 assistant = history["messages"][-1]
                 assert outcome["assistant_message_id"] == assistant["id"]
                 assert outcome["error_message"] == notice
+                assert malformed_reply not in response.text
 
                 continuation = "Check upstream request timing."
                 if outcome_type == "failed-then-thinking":
@@ -524,13 +534,6 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
                 await delivered(other_url, 1)
                 assert len(requests) == (7 if outcome_type == "failed-then-thinking" else 5)
                 assert notice not in json.dumps(requests[-1], ensure_ascii=False)
-            elif outcome_type == "http-error":
-                assert (outcome["status"], outcome["error_code"], outcome["assistant_message_id"]) == (
-                    "failed", "model_http_error", None,
-                )
-                assert history["active_investigation"] is None
-                assert [(row["role"], row["content"]) for row in history["messages"]] == [("user", question)]
-                assert malformed_reply not in response.text
             else:
                 assert (outcome["id"], outcome["status"], outcome["result_type"]) == (turn["id"], "handed_off", "handoff")
                 assert [(row["role"], row["content"]) for row in history["messages"]] == [("user", question), ("assistant", handoff)]

@@ -13,11 +13,13 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from procrastinate import App
 from procrastinate.jobs import Status
 from psycopg.types.json import Jsonb
 
 from faultlens import bootstrap, supervisor, worker
+from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.config import Settings
 from faultlens.conversations import cancel_turn, create_conversation, history, submit
@@ -654,6 +656,198 @@ def test_worker_recovers_only_the_proven_first_tempo_search_batch(delivery_db, m
 
     with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
         runner.run(recover())
+
+
+@pytest.mark.parametrize("outcome", [
+    "fresh", "disconnect", "retired", "retired-during-read", "selection-during-read",
+    "changed-origin", "egress-denied", "changed-policy", "masked-trace-shape", "lossy-jsonb",
+    "changed-target-during-read", "mixed-tools", "later-round",
+])
+def test_worker_recovers_first_tempo_trace_batch_without_wal(delivery_db, monkeypatch, _local_tokenizer, outcome):
+    api_origin, tempo_origin = "http://testserver", "https://tempo.test"
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture-password",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="fixture-model-key",
+        thinking="disabled", allow_egress=True, origins=(api_origin,), model_timeout=5,
+        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=8320, token_reserve=32, token_counter=_local_tokenizer,
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
+        tempo_url=tempo_origin, tempo_timeout=1, tempo_max_response=2048, tempo_bearer_token="fixture-tempo-token",
+    )
+    if outcome == "masked-trace-shape":
+        settings = replace(settings, sensitive_fields=("batches",))
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
+    calls = [_request(call_id, "tempo_read_trace", {"trace_id": trace_id}) for call_id, trace_id in (
+        ("saved", "Trace_Original"), ("rejected", "invalid/id"),
+        ("refresh", "Trace_New"), ("bounded", "Trace_New"),
+    )]
+    if outcome == "mixed-tools":
+        calls[-1] = _request("bounded", "tempo_discover", {"operation": "tags"})
+    reads, requests, interrupted = [], [], []
+
+    def change_selection(conn):
+        investigation_id = uuid4()
+        conn.execute(
+            "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,"
+            "request_id,status,model_context) SELECT %s,conversation_id,user_message_id,id,id,"
+            "%s,'running','[]'::jsonb FROM turns WHERE id=%s",
+            (investigation_id, uuid4(), turn_id),
+        )
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))
+
+    def upstream(request):
+        assert request.method == "GET" and request.url.host == "tempo.test" and not request.url.query
+        assert request.headers["Authorization"] == "Bearer fixture-tempo-token"
+        reads.append(request.url.path)
+        if len(reads) == 1:
+            batch = {"note": "fixture-tempo-token"}
+            if outcome == "lossy-jsonb":
+                # jsonb converts this exponent into a decimal integer; loading
+                # it and re-encoding would silently change model-visible JSON.
+                batch["numeric_attribute"] = 1e20
+            return httpx.Response(206, json={"batches": [batch]})
+        assert len(reads) == 2, "recovery retried or dispatched another logical call"
+        if outcome == "disconnect":
+            raise httpx.ReadError("fixture disconnect", request=request)
+        if outcome == "retired-during-read":
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        elif outcome in {"selection-during-read", "changed-target-during-read"}:
+            with delivery_db.connection() as conn:
+                if outcome == "selection-during-read":
+                    change_selection(conn)
+                else:
+                    conn.execute("UPDATE turn_evidence SET target='trace:Other' WHERE turn_id=%s", (turn_id,))
+        return httpx.Response(200, json={"batches": []})
+
+    monkeypatch.setattr("faultlens.tools.tempo.TempoAdapter", partial(TempoAdapter, transport=httpx.MockTransport(upstream)))
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        assert "tempo_read_trace" in {schema["function"]["name"] for schema in tools}
+        if outcome == "later-round" and len(requests) == 1:
+            # A deterministic rejection advances the model with no Tempo I/O.
+            return _tool_response(_request("first-round", "tempo_read_trace", {"trace_id": "invalid/id"}))
+        if len(requests) == (2 if outcome == "later-round" else 1):
+            return _tool_response(*calls)
+        assert outcome in {"fresh", "disconnect"} and len(requests) == 2, "unproven recovery reached the model"
+        return _response()
+
+    monkeypatch.setattr(worker, "complete_conversation", model)
+    assemble = worker.assemble_claimed_turn
+
+    def serial_batch(**kwargs):
+        turn = assemble(**kwargs)
+        turn.tool_execution_mode = lambda _: ExecutionMode.SERIAL
+        return turn
+
+    monkeypatch.setattr(worker, "assemble_claimed_turn", serial_batch)
+
+    def interrupt_before_end(_pool, event, *, attempt_id):
+        # Drop all WAL from the exited Worker; its evidence transaction is real.
+        if event.kind is ToolWalEventKind.END and event.identity.call_id != "first-round":
+            assert event.identity.call_id == "saved"
+            interrupted.append((UUID(event.identity.worker_run_id), event.result))
+            raise _Interrupted
+
+    async def one_queue_job(queue, **_):
+        queue_worker = await queue.job_manager.register_worker()
+        job = await queue.job_manager.fetch_job(["conversations"], queue_worker)
+        assert job is not None and job.id == job_id
+        await queue.tasks[job.task_name](SimpleNamespace(job=job), **job.task_kwargs)
+        await queue.job_manager.finish_job(job, Status.SUCCEEDED, delete_job=False)
+
+    monkeypatch.setattr(App, "run_worker_async", one_queue_job)
+
+    with TestClient(create_app(), base_url=api_origin, headers={"Origin": api_origin}) as client:
+        assert client.get("/api/conversations").status_code == 401
+        client.auth = (settings.auth_user, settings.auth_password)
+        created = client.post("/api/conversations")
+        assert created.status_code == 201
+        conversation_id = created.json()["id"]
+        url = f"/api/conversations/{conversation_id}"
+        accepted = client.post(f"{url}/messages", json={"content": "Inspect the service traces", "submission_id": str(uuid4())})
+        assert accepted.status_code == 202
+        turn_id = accepted.json()["id"]
+        job_id = _row(delivery_db, "SELECT job_id FROM turns WHERE id=%s", (turn_id,))["job_id"]
+
+        untracked = outcome in {"mixed-tools", "later-round", "lossy-jsonb"}
+
+        async def recover():
+            nonlocal settings
+            with monkeypatch.context() as outage:
+                outage.setattr(bootstrap, "record_tool_wal", interrupt_before_end)
+                with pytest.raises(_Interrupted):
+                    await worker.run()
+            (exited, saved), = interrupted
+            assert reads == ["/api/traces/Trace_Original"]
+            assert _row(delivery_db, "SELECT 1 FROM investigation_tool_calls WHERE turn_id=%s", (turn_id,)) is None
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=74 WHERE id=%s", (exited,))
+            await supervisor.reconcile(settings, delivery_db, exited)
+            staged, = client.get(url).json()["turns"]
+            assert (staged["id"], staged["status"]) == (turn_id, "failed" if untracked else "queued")
+            if outcome == "retired":
+                cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+            elif outcome == "changed-origin":
+                settings = replace(settings, tempo_url=tempo_origin + "/")
+            elif outcome == "egress-denied":
+                settings = replace(settings, allow_egress=False)
+            elif outcome == "changed-policy":
+                settings = replace(settings, sensitive_fields=("batches",))
+            if not untracked:
+                await worker.run()
+            return saved
+
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            saved = runner.run(recover())
+
+        response = client.get(url)
+        assert response.status_code == 200
+        delivered = response.json()
+        final, = delivered["turns"]
+        assert final["id"] == turn_id
+        second_read = outcome in {"fresh", "disconnect", "retired-during-read", "selection-during-read", "changed-target-during-read"}
+        assert reads == ["/api/traces/Trace_Original"] + (["/api/traces/Trace_New"] if second_read else [])
+        if outcome not in {"fresh", "disconnect"}:
+            assert final["status"] == "failed" and final["assistant_message_id"] is None
+            assert final["error_code"] == ("execution_interrupted" if untracked else "turn_recovery_unproven")
+            assert len(requests) == (2 if outcome == "later-round" else 1)
+            return
+        assert (final["status"], final["result_type"]) == ("handed_off", "report")
+        assert delivered["messages"][-1]["content"] == "Continued"
+        _, messages = requests
+        batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
+        assert batch == calls
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in messages if message["role"] == "tool"]
+        assert [call_id for call_id, _ in results] == ["saved", "rejected", "refresh", "bounded"]
+        assert results[0][1] == saved
+        assert saved["data"]["data"] == {"batches": [{"note": "[REDACTED]"}]}
+        assert saved["completeness"] == "partial" and saved["warnings"] == ["tempo_partial_response"]
+        assert results[1][1] == {"status": "failed", "error_code": "invalid_trace_id", "evidence_ids": [], "requeried": False}
+        fresh = results[2][1]
+        if outcome == "disconnect":
+            assert fresh == {"status": "failed", "error_code": "tempo_http_error", "evidence_ids": [],
+                             "requeried": False, "recovery_observation": "new"}
+        else:
+            assert fresh["status"] == "success" and fresh["recovery_observation"] == "new"
+            assert fresh["data"]["data"] == {"batches": []} and fresh["completeness"] == "empty"
+            assert fresh["evidence_ids"] != saved["evidence_ids"]
+        assert results[3][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        # The authoritative observation still belongs to the original logical
+        # key, and a fresh observation uses its sibling's key in that same batch.
+        with delivery_db.connection() as conn:
+            rows = conn.execute(
+                "SELECT call_id,id::text,model_turn FROM turn_evidence WHERE conversation_id=%s AND turn_id=%s ORDER BY call_id",
+                (conversation_id, turn_id),
+            ).fetchall()
+        expected = [{"call_id": "saved", "id": saved["evidence_ids"][0], "model_turn": 1}]
+        if outcome == "fresh":
+            expected.insert(0, {"call_id": "refresh", "id": fresh["evidence_ids"][0], "model_turn": 1})
+        assert rows == expected
 
 
 @contextmanager
