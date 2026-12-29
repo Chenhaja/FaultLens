@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -857,7 +859,22 @@ def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
     assert _row(delivery_db, "SELECT count(*) AS n FROM messages WHERE conversation_id=%s", (conversation_id,))["n"] == 1
 
 
-def test_question_handoff_then_ordinary_message_uses_running_context_without_linking(delivery_db) -> None:
+def _wait_for_blocked_backend(gate, blocker_pid, operation) -> int:
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        row = gate.execute(
+            "SELECT pid FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))",
+            (blocker_pid,),
+        ).fetchone()
+        if row is not None:
+            return row[0]
+        if operation.done():
+            pytest.fail(f"Expected a PostgreSQL lock wait, but the operation returned {operation.result()!r}")
+        sleep(0.01)
+    pytest.fail("Expected a PostgreSQL lock wait before the deadline")
+
+
+def test_ordinary_submit_racing_question_commit_queues_distinct_turn_and_uses_running_context(delivery_db) -> None:
     settings = SimpleNamespace(
         dsn=delivery_db.conninfo, auth_password="", model_key="", sensitive_secrets=(),
         sensitive_fields=(), sensitive_patterns=(), model_name="deepseek-flash", thinking="disabled",
@@ -866,7 +883,7 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             "FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41"),
         ))),
     )
-    _, task, _ = create_queue(settings)
+    _, task, investigation_task = create_queue(settings)
     conversation = create_conversation(delivery_db)["id"]
     first = submit(delivery_db, task, conversation, "API errors after release", uuid4(), "first")
     first_turn = first["id"]
@@ -903,13 +920,14 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
         )))
 
     calls = []
+    before_delivery = None
 
     async def ask(messages, tools):
-        from fastapi import HTTPException
-
+        nonlocal before_delivery
         calls.append("ask")
+        before_delivery = history(delivery_db, conversation)
         with pytest.raises(HTTPException) as busy:
-            submit(delivery_db, task, conversation, "too early", uuid4(), "busy")
+            submit(delivery_db, task, conversation, "too early", uuid4(), "busy", investigation_task=investigation_task)
         assert busy.value.status_code == 409
         return {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None, "tool_calls": [{
@@ -921,20 +939,65 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             }],
         }}]}
 
-    first_result = run(first_turn, ask)
+    def queued_jobs():
+        # Conversation history intentionally does not expose native queue jobs.
+        with delivery_db.connection() as conn:
+            return conn.execute("SELECT task_name,args,status FROM procrastinate_jobs ORDER BY id").fetchall()
+
+    def answer_job(turn_id):
+        return {"task_name": "faultlens.answer", "args": {"turn_id": str(turn_id)}, "status": "todo"}
+    with ThreadPoolExecutor(max_workers=2) as executor, psycopg.connect(delivery_db.conninfo, autocommit=True) as gate:
+        lock_key = uuid4().int % (1 << 63)
+        gate.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+        # A deferred trigger fires at COMMIT, after all formal question writes
+        # but while the delivery transaction still holds its conversation lock.
+        gate.execute("""
+            CREATE FUNCTION pause_question_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(TG_ARGV[0]::bigint);
+                RETURN NEW;
+            END $$
+        """)
+        gate.execute(sql.SQL("""
+            CREATE CONSTRAINT TRIGGER pause_question_commit
+            AFTER INSERT ON investigation_turns DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.turn_id = {} AND NEW.result_type = 'handoff')
+            EXECUTE FUNCTION pause_question_commit({})
+        """).format(sql.Literal(first_turn), sql.Literal(str(lock_key))))
+        try:
+            delivery = executor.submit(run, first_turn, ask)
+            delivery_pid = _wait_for_blocked_backend(gate, gate.info.backend_pid, delivery)
+            racing_submit = executor.submit(
+                submit, delivery_db, task, conversation, "EU", uuid4(), "second",
+                investigation_task=investigation_task,
+            )
+            _wait_for_blocked_backend(gate, delivery_pid, racing_submit)
+
+            before_commit = history(delivery_db, conversation)
+            assert before_commit == before_delivery
+            assert queued_jobs() == [answer_job(first_turn)]
+        finally:
+            gate.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+        first_result = delivery.result(timeout=10)
+        second = racing_submit.result(timeout=10)
+
     assert first_result.status is AgentRunStatus.HANDOFF
     assert first_result.question_receipt["call_id"] == "question-1"
     assert calls == ["ask"]
-    after_question = history(delivery_db, conversation)
-    active = after_question["active_investigation"]
-    assert active["status"] == "running" and active["waiting_question"] is None
-    assert [turn["id"] for turn in after_question["turns"]] == [first_turn]
-    assert [(message["role"], message["content"]) for message in after_question["messages"]] == [
-        ("user", "API errors after release"), ("assistant", "Which region?"),
-    ]
-
-    second = submit(delivery_db, task, conversation, "EU", uuid4(), "second")
     assert second["status"] == "queued" and second["id"] != first_turn
+    assert second["user_message_id"] != first["user_message_id"]
+    after_commit = history(delivery_db, conversation)
+    active = after_commit["active_investigation"]
+    assert active["status"] == "running" and active["waiting_question"] is None
+    assert [(turn["id"], turn["status"], turn["investigation_id"]) for turn in after_commit["turns"]] == [
+        (first_turn, "handed_off", active["id"]), (second["id"], "queued", None),
+    ]
+    assert [(message["role"], message["content"]) for message in after_commit["messages"]] == [
+        ("user", "API errors after release"), ("assistant", "Which region?"), ("user", "EU"),
+    ]
+    assert after_commit["messages"][-1]["id"] == second["user_message_id"]
+    assert after_commit["supplements"] == []
+    assert queued_jobs() == [answer_job(first_turn), answer_job(second["id"])]
     assert [turn["id"] for turn in investigation_view(delivery_db, active["id"])["turns"]] == [first_turn]
 
     async def answer(messages, tools):
