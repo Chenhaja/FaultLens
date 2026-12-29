@@ -33,14 +33,14 @@ def _lock_selection(conn: Any, conversation_id: UUID, investigation_id: UUID) ->
 
 def accept_supplement(
     conn: Any, conversation_id: UUID, investigation_id: UUID, *, message_id: UUID,
-    submission_id: UUID, fingerprint: str, content: str, seq: int,
+    submission_id: UUID, fingerprint: str, content: str, seq: int, expected_turn_id: UUID | None = None,
 ) -> UUID | None:
     """Under the submission's conversation lock, attach input to the exact live claim."""
     window = conn.execute(
         "SELECT turn_id, attempt_id, worker_run_id FROM turn_supplement_windows "
         "WHERE conversation_id=%s AND investigation_id=%s", (conversation_id, investigation_id),
     ).fetchone()
-    if window is None:
+    if window is None or (expected_turn_id is not None and window["turn_id"] != expected_turn_id):
         return None
     turn_id: UUID = window["turn_id"]
     if (lock_live_turn_claim(conn, conversation_id, turn_id, window["attempt_id"], window["worker_run_id"]) != "running"

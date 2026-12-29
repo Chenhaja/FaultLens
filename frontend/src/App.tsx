@@ -22,7 +22,7 @@ interface Turn {
   user_visible: boolean;
 }
 interface WaitingQuestion { id: string; question: string; missing_information_significance: string }
-interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; cursor: string }
+interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; can_submit_supplement?: boolean; supplement_turn_id?: string | null; cursor: string }
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string; recovery_judgment?: { criterion_source: string; scope: string; status: 'met' | 'not_met' | 'insufficient'; evidence: string[] } }
 interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean }
 interface InvestigationResponsiveness { call_id: string; model_round: number; tool_name: string; state: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean; updated_at: string }
@@ -85,9 +85,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+type SubmissionAssociation = { investigation_id: string; question_id: string } | { supplement_turn_id: string };
 interface SubmissionMetadata {
   reference_ids: string[];
-  association: { investigation_id: string; question_id: string } | null;
+  association: SubmissionAssociation | null;
 }
 interface PendingSubmission { digest: string; submission_id: string; metadata?: SubmissionMetadata }
 const pendingKey = 'faultlens.pending-submissions';
@@ -96,6 +97,14 @@ const pendingKey = 'faultlens.pending-submissions';
 async function contentDigest(content: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function associationPayload(association: SubmissionAssociation | null) {
+  // Preserve the serialized legacy shape/order so existing digests still match.
+  if (!association) return {};
+  return 'supplement_turn_id' in association
+    ? { supplement_turn_id: association.supplement_turn_id }
+    : { investigation_id: association.investigation_id, question_id: association.question_id };
 }
 
 /** 恢复当前标签未确认的提交，不因刷新把网络重传变成新发送。 */
@@ -111,8 +120,11 @@ function readPending(): Record<string, PendingSubmission> {
     const metadata = entry.metadata;
     if (metadata !== undefined && (!metadata || !Array.isArray(metadata.reference_ids)
         || !metadata.reference_ids.every((id: unknown) => typeof id === 'string')
-        || (metadata.association !== null && (typeof metadata.association?.investigation_id !== 'string'
-          || typeof metadata.association?.question_id !== 'string')))) {
+        || (metadata.association !== null && (!metadata.association || typeof metadata.association !== 'object'
+          || ('supplement_turn_id' in metadata.association
+            ? typeof metadata.association.supplement_turn_id !== 'string' || metadata.reference_ids.length !== 0
+              || 'investigation_id' in metadata.association || 'question_id' in metadata.association
+            : typeof metadata.association.investigation_id !== 'string' || typeof metadata.association.question_id !== 'string'))))) {
       throw new Error('未确认提交记录无效，请保留草稿后清理当前标签存储。');
     }
   }
@@ -188,6 +200,12 @@ export default function App() {
   const active = (conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false)
     || (conversation?.supplements.some(receipt => receipt.status === 'pending_supplement') ?? false);
   const currentTurn = [...(conversation?.turns ?? [])].reverse().find(turn => ['queued', 'running', 'cancelling'].includes(turn.status));
+  const supplementTurnId = conversation?.id === selected && conversation?.can_submit_supplement === true
+    && currentTurn?.status === 'running' && currentTurn.id === conversation.supplement_turn_id ? currentTurn.id : null;
+  const pendingAssociation = pendingSubmission?.metadata?.association;
+  const replaysSupplement = pendingAssociation != null && 'supplement_turn_id' in pendingAssociation;
+  const canSend = !!selected && conversation?.id === selected && !loading && !busy
+    && (replaysSupplement || (pendingSubmission ? !active : (supplementTurnId !== null ? referenceIds.length === 0 : !active)));
   const latestFormalReport = (conversation?.turns ?? []).filter(turn => turn.result_type === 'report').at(-1)?.assistant_message_id;
 
   useEffect(() => {
@@ -632,7 +650,7 @@ export default function App() {
   /** 仅在确认接收后清除原会话草稿，不自动补发或重试。 */
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!selected || !draft.trim() || busy || active || loading) return;
+    if (!selected || !draft.trim() || !canSend) return;
     const id = selected;
     const submitted = draft;
     const generation = viewGeneration.current;
@@ -643,11 +661,11 @@ export default function App() {
       const waiting = conversation?.active_investigation;
       const metadata = previous?.metadata ?? {
         reference_ids: referenceIds.slice(),
-        association: waiting?.status === 'waiting_user' && waiting.waiting_question
-          ? { investigation_id: waiting.id, question_id: waiting.waiting_question.id } : null,
+        association: supplementTurnId !== null ? { supplement_turn_id: supplementTurnId }
+          : waiting?.status === 'waiting_user' && waiting.waiting_question
+            ? { investigation_id: waiting.id, question_id: waiting.waiting_question.id } : null,
       };
-      const association = metadata.association
-        ? { investigation_id: metadata.association.investigation_id, question_id: metadata.association.question_id } : {};
+      const association = associationPayload(metadata.association);
       const digest = await contentDigest(`${submitted}\\0${metadata.reference_ids.slice().sort().join(',')}\\0${JSON.stringify(association)}`);
       if (previous && previous.digest !== digest) {
         // 旧记录仅在重新得到的完整摘要匹配时才可沿用，不能改用新的身份发送。
@@ -749,7 +767,7 @@ export default function App() {
       </header>
       {error && <div className="error" role="alert">{error}</div>}
       {pendingSubmission && <p role="status">存在结果不明的提交，浏览器未保存原文。{pendingSubmission.metadata
-        ? '请重新输入原文确认；重传会沿用原提交身份、调查问题关联和引用，不会自动补发。'
+        ? '请重新输入原文确认；重传会沿用原提交身份、关联和引用，不会自动补发。'
         : '请重新输入原文并恢复原引用；只有完整摘要匹配才会沿用原提交身份，不会自动补发。'}</p>}
       <div className={`conversation-layout${selected && inspectorInvestigation ? '' : ' single-column'}`}>
         <section className="conversation-column" aria-label={selected ? '会话工作区' : '调查工作区'}>
@@ -905,13 +923,15 @@ export default function App() {
       {!investigationId && !directInvestigation && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
         {referenceCandidates.length > 0 && <label htmlFor="investigation-references">引用已完成调查报告（可多选，不会重跑或读取底层材料）</label>}
-        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={pendingSubmission?.metadata?.reference_ids ?? referenceIds} disabled={busy || active || loading || !!pendingSubmission?.metadata} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
+        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={pendingSubmission?.metadata?.reference_ids ?? referenceIds} disabled={busy || (active && supplementTurnId === null) || loading || !!pendingSubmission?.metadata} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
         <textarea id="message" ref={input} value={draft} disabled={!selected || busy} rows={3}
           placeholder={selected ? '描述你的问题，请勿输入密钥或凭证' : '请先新建或选择会话'}
           onChange={event => { if (selected) setDrafts(current => ({ ...current, [selected]: event.target.value })); }} />
-        <div className="composer-actions"><span>{active ? '当前消息仍在处理中' : '完整回答保存后可刷新读取；本页不会自动重发'}</span>
+        <div className="composer-actions"><span>{supplementTurnId !== null && !pendingSubmission
+          ? (referenceIds.length ? '清除报告引用后可发送本轮调查补充' : '可向本轮调查发送补充')
+          : active ? '当前消息仍在处理中' : '完整回答保存后可刷新读取；本页不会自动重发'}</span>
           {active && <button type="button" disabled={busy || conversation?.turns.some(turn => turn.status === 'cancelling')} onClick={() => void act('cancel')}>取消处理</button>}
-          <button type="submit" disabled={!selected || !draft.trim() || active || busy || loading}>发送</button>
+          <button type="submit" disabled={!draft.trim() || !canSend}>发送</button>
         </div>
       </form>}
         </section>

@@ -156,6 +156,9 @@ def test_history_supplement_availability_and_sse(delivery_db, monkeypatch, outco
                                          "change_id": opened_change["change_id"]}
 
                 if outcome == "empty-window":
+                    assert opened["supplement_turn_id"] == continuation["id"]
+                    stale_input = {"content": "The rollback finished at 22:03.", "submission_id": str(uuid4()),
+                                   "supplement_turn_id": opened["supplement_turn_id"]}
                     replies.append(_tools(("follow-up-question", "ask_user", {
                         "question": "Was the rollback completed?",
                         "missing_information_significance": "A completed rollback bounds the follow-up.",
@@ -170,13 +173,51 @@ def test_history_supplement_availability_and_sse(delivery_db, monkeypatch, outco
                     assert changes[0][1]["reload"] is True
                     assert sum(change["kind"] == "supplement.availability" for _, change in changes) == 1
                     assert changes[-1][0] == closed["cursor"]
-                    assert len(calls) == 2 and not replies
+                    rejected = client.post(f"{url}/messages", json=stale_input)
+                    assert rejected.status_code == 409, rejected.text
+                    assert history() == closed
+
+                    replies.append(_tools(("another-question", "ask_user", {
+                        "question": "Has traffic returned to normal?",
+                        "missing_information_significance": "This establishes whether the symptoms persist.",
+                    })))
+                    follow_up = send("Traffic is stable again.")
+                    await second_request.wait()
+                    other_window = history()
+                    assert other_window["supplement_turn_id"] == follow_up["id"]
+                    rejected = client.post(f"{url}/messages", json=stale_input)
+                    assert rejected.status_code == 409, rejected.text
+                    assert history() == other_window
+                    release_second.set()
+                    await delivered()
+                    assert len(calls) == 3 and not replies
                     return
 
-                receipt = send("The rollback finished at 22:03.")
+                content = "The rollback finished at 22:03."
+                if outcome == "receipt":
+                    # Old clients can still submit an unassociated ordinary POST.
+                    receipt = send(content)
+                else:
+                    original = {"content": content, "submission_id": str(uuid4()),
+                                "supplement_turn_id": opened["supplement_turn_id"]}
+                    accepted = client.post(f"{url}/messages", json=original)
+                    assert accepted.status_code == 202, accepted.text
+                    receipt = accepted.json()
+                    assert receipt["turn_id"] == continuation["id"]
                 assert receipt["status"] == "pending_supplement"
                 pending = history()
                 assert pending["can_submit_supplement"] is False
+                assert pending["supplement_turn_id"] is None
+                if outcome == "receipt-reopen":
+                    replay = client.post(f"{url}/messages", json=original)
+                    assert (replay.status_code, replay.json()) == (202, receipt)
+                    for changed in ({"supplement_turn_id": initial["id"]}, {"supplement_turn_id": None},
+                                    {"content": "The rollback finished at 22:04."}):
+                        conflict = client.post(f"{url}/messages", json=original | changed)
+                        assert conflict.status_code == 409, conflict.text
+                    competing = client.post(f"{url}/messages", json=original | {"submission_id": str(uuid4())})
+                    assert competing.status_code == 409, competing.text
+                    assert history() == pending
                 changes = await _replay_changes(client, path, opened["cursor"])
                 assert [change["kind"] for _, change in changes] == ["message.created", "supplement.created"]
                 assert changes[-1][0] == pending["cursor"]
@@ -216,6 +257,9 @@ def test_history_supplement_availability_and_sse(delivery_db, monkeypatch, outco
                     final = await delivered()
                     assert final["can_submit_supplement"] is False
                     assert final["supplements"] == reopened["supplements"]
+                    replay = client.post(f"{url}/messages", json=original)
+                    assert (replay.status_code, replay.json()) == (202, receipt)
+                    assert history() == final
                     changes = await _replay_changes(client, path, reopened["cursor"])
                     assert changes[0][1]["kind"] == "supplement.availability"
                     assert sum(change["kind"] == "supplement.availability" for _, change in changes) == 1

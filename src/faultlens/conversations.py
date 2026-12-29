@@ -139,26 +139,25 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         # Only a live, exactly owned canonical window can accept a fresh input.
         # This is a snapshot hint; POST still checks admission under its own locks.
         availability = conn.execute("""
-            SELECT EXISTS (
-                SELECT 1 FROM turn_supplement_windows win
-                JOIN conversations c ON c.id=win.conversation_id AND c.active_investigation_id=win.investigation_id
-                JOIN investigations i ON i.conversation_id=c.id AND i.id=win.investigation_id
-                JOIN investigation_turns it ON it.conversation_id=c.id AND it.investigation_id=i.id
-                                            AND it.turn_id=i.source_turn_id
-                JOIN turns t ON t.conversation_id=c.id AND t.id=win.turn_id
-                            AND t.attempt_id=win.attempt_id AND t.worker_run_id=win.worker_run_id
-                JOIN worker_runs w ON w.id=t.worker_run_id
-                WHERE c.id=%s AND i.status='running' AND i.job_id IS NULL AND t.status='running'
-                  AND w.exited_at IS NULL AND w.reconciled_at IS NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM investigation_supplements s
-                      WHERE s.conversation_id=c.id AND s.turn_id=win.turn_id
-                        AND s.status IN ('pending', 'in_flight')
-                  )
-            ) AS can_submit_supplement
+            SELECT win.turn_id FROM turn_supplement_windows win
+            JOIN conversations c ON c.id=win.conversation_id AND c.active_investigation_id=win.investigation_id
+            JOIN investigations i ON i.conversation_id=c.id AND i.id=win.investigation_id
+            JOIN investigation_turns it ON it.conversation_id=c.id AND it.investigation_id=i.id
+                                        AND it.turn_id=i.source_turn_id
+            JOIN turns t ON t.conversation_id=c.id AND t.id=win.turn_id
+                        AND t.attempt_id=win.attempt_id AND t.worker_run_id=win.worker_run_id
+            JOIN worker_runs w ON w.id=t.worker_run_id
+            WHERE c.id=%s AND i.status='running' AND i.job_id IS NULL AND t.status='running'
+              AND w.exited_at IS NULL AND w.reconciled_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM investigation_supplements s
+                  WHERE s.conversation_id=c.id AND s.turn_id=win.turn_id
+                    AND s.status IN ('pending', 'in_flight')
+              )
         """, (conversation_id,)).fetchone()
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements,
-                "active_investigation": active_investigation, "can_submit_supplement": availability["can_submit_supplement"],
+                "active_investigation": active_investigation, "can_submit_supplement": availability is not None,
+                "supplement_turn_id": availability["turn_id"] if availability is not None else None,
                 "cursor": cursor(scope)}
 
 
@@ -290,7 +289,7 @@ def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id:
         return _accepted({"id": new_id, "user_message_id": original["user_message_id"]})
 
 
-def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None, investigation_task: Task[Any, Any, Any] | None = None, investigation_id: UUID | None = None, question_id: str | None = None) -> dict[str, Any]:
+def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None, investigation_task: Task[Any, Any, Any] | None = None, investigation_id: UUID | None = None, question_id: str | None = None, *, supplement_turn_id: UUID | None = None) -> dict[str, Any]:
     """用同一连接原子保存用户输入、处理与队列任务。
 
     Args:
@@ -327,10 +326,12 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
             if active_id is not None and investigation_id is None and question_id is None and not reference_ids:
                 supplement_turn = accept_supplement(
                     conn, conversation_id, active_id, message_id=message_id, submission_id=submission_id,
-                    fingerprint=fingerprint, content=content, seq=row["next_seq"],
+                    fingerprint=fingerprint, content=content, seq=row["next_seq"], expected_turn_id=supplement_turn_id,
                 )
                 if supplement_turn is not None:
                     return _supplement_receipt(message_id, active_id, supplement_turn)
+            if supplement_turn_id is not None:
+                raise HTTPException(409, "原轮次暂不可接纳此补充；输入未发送，草稿已保留。")
             # Do not take the canonical Investigation lock ahead of the Turn.
             # Its own input path above already fenced the exact running claim.
             selected = conn.execute(
