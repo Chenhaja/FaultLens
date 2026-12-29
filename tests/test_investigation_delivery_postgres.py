@@ -292,7 +292,7 @@ def test_reply_using_inherited_tool_history_does_not_complete_running_investigat
         "role": "assistant", "content": "Not a handoff", "tool_calls": [{"id": "forbidden"}],
     }}, id="unexpected-tool"),
 ])
-def test_final_report_compensation_failures_are_view_metadata_not_assistant_messages(delivery_db, compensation) -> None:
+def test_failed_report_compensation_appends_an_assistant_notice_without_delivering_a_report(delivery_db, compensation) -> None:
     conversation, _, origin = _seed_turn(delivery_db)
     investigation = deliver_turn(
         delivery_db, conversation, origin, [],
@@ -321,17 +321,31 @@ def test_final_report_compensation_failures_are_view_metadata_not_assistant_mess
     assert result.report == ""
     assert result.model_turn == 1
     assert [tools for _, tools in requests] == [[], []]
-    assert [item["role"] for item in messages] == ["user"]
-    view = investigation_view(delivery_db, investigation)
-    assert view["status"] == "running"
-    assert view["report"] is None
+    notice = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
+    assistant = {"role": "assistant", "content": notice}
+    assert messages == [{"role": "user", "content": "Continue the investigation"}, assistant]
+    conversation_history = history(delivery_db, conversation)
+    assert conversation_history["messages"][-1]["content"] == notice
+    assert conversation_history["turns"][-1]["assistant_message_id"] == conversation_history["messages"][-1]["id"]
+    assert conversation_history["turns"][-1]["status"] == "failed"
+    # Checkpoint has no public read API; verify the terminal delivery record.
+    turn_record = _row(delivery_db, "SELECT turn_checkpoint,response FROM turns WHERE id=%s", (followup,))
+    assert turn_record["turn_checkpoint"][-1] == assistant
+    assert turn_record["response"]["status"] == "failed"
+    assert turn_record["response"]["report"] is None
+    assert turn_record["response"]["choices"][0]["message"]["content"] is None
+    view = canonical_investigation_detail(delivery_db, investigation)
+    assert view["status"] == "running" and view["report"] is None
     failed = view["turns"][-1]
     assert (failed["id"], failed["result_type"], failed["assistant_content"]) == (followup, "failed", None)
-    assert failed["error_message"] == "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
+    assert failed["error_message"] == notice
 
 
-def test_worker_compensates_when_output_cap_is_reached_before_visible_report_text(delivery_db, monkeypatch) -> None:
-    """A provider can exhaust max_tokens on reasoning after tool work, before any prose."""
+@pytest.mark.parametrize("outcome_type", ["handoff", "failed-then-new-turn", "failed-then-retry", "http-error"])
+def test_worker_compensates_when_output_cap_is_reached_before_visible_report_text(
+    delivery_db, monkeypatch, outcome_type,
+) -> None:
+    """An interrupted report gets one compensation; a failure enters ordinary conversation history."""
     import httpx
     from fastapi.testclient import TestClient
     from procrastinate import App
@@ -341,31 +355,40 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
     from faultlens.config import Settings
     from test_conversation_http import runtime_items, stream_reply
 
+    compensation_fails = outcome_type.startswith("failed-")
+    thinking = "disabled" if compensation_fails else "enabled"
     origin = "http://testserver"
     tokenizer = load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41")))
     settings = Settings(
         dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
         model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="stub-only",
-        thinking="enabled", allow_egress=True, origins=(origin,), model_timeout=5,
+        thinking=thinking, allow_egress=True, origins=(origin,), model_timeout=5,
         max_input=2048, max_context=16384, max_response=4096, max_input_tokens=4096,
         max_output_tokens=128, model_context_tokens=4224, token_reserve=32, token_counter=tokenizer,
         conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
         evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
         report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
     )
-    # Run the API and real queue consumer in this process; only the stub may
-    # answer model requests, and the queue exits when the test job is done.
     monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
     real_worker_loop = App.run_worker_async
 
-    async def drain_queue(queue, **kwargs):
-        await real_worker_loop(queue, **(kwargs | {"wait": False, "install_signal_handlers": False, "listen_notify": False}))
+    async def poll_queue(queue, **kwargs):
+        await real_worker_loop(queue, **(kwargs | {"install_signal_handlers": False, "listen_notify": False,
+                                                  "fetch_job_polling_interval": 0.05, "shutdown_graceful_timeout": 3}))
 
-    monkeypatch.setattr(App, "run_worker_async", drain_queue)
+    monkeypatch.setattr(App, "run_worker_async", poll_queue)
     requests = []
     question = "Check the reported queue latency."
     handoff = "The user reported queue latency; check upstream request timing next."
     private_fragment = "Not a visible report: consideration interrupted by the cap."
+    malformed_reply = "Malformed compensation fragment"
+    follow_up = "What should we check next?"
+
+    def reply(content, *, finish="stop", **fields):
+        return {"choices": [{"finish_reason": finish, "message": {
+            "role": "assistant", "content": content, **fields,
+        }}]}
 
     with TestClient(create_app(), base_url=origin, headers={"Origin": origin}) as client:
         client.auth = (settings.auth_user, settings.auth_password)
@@ -377,51 +400,135 @@ def test_worker_compensates_when_output_cap_is_reached_before_visible_report_tex
         turn = queued.json()
         replies = iter([
             {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
-                "reasoning_content": "Read the original user statement.", "tool_calls": [{
+                **({"reasoning_content": "Read the original user statement."} if thinking == "enabled" else {}),
+                "tool_calls": [{
                 "id": "read-original", "type": "function", "function": {"name": "read_context_message",
                     "arguments": json.dumps({"message_id": turn["user_message_id"], "offset": 0})},
             }]}}]},
-            {"choices": [{"finish_reason": "length", "message": {
-                "role": "assistant", "content": None, "reasoning_content": private_fragment,
-            }}]},
-            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": handoff}}]},
+            reply(None, finish="length", reasoning_content=private_fragment),
+            reply(malformed_reply, reasoning_content="Private compensation reasoning", refusal="Bad delta")
+            if compensation_fails else reply(handoff),
         ])
 
         def model_stub(request):
             assert str(request.url) == "https://model.invalid/chat/completions"
             requests.append(json.loads(request.content))
+            if outcome_type == "http-error" and len(requests) == 3:
+                return httpx.Response(503, text=malformed_reply)
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                                   stream=httpx.ByteStream(stream_reply(next(replies))))
 
         original_client = httpx.AsyncClient
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(model_stub), **kwargs))
-        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
-            runner.run(asyncio.wait_for(worker.run(), timeout=15))
-        response = client.get(url)
-        assert response.status_code == 200, response.text
-        history = response.json()
-        assert [(row["id"], row["status"], row.get("result_type")) for row in history["turns"]] == [
-            (turn["id"], "handed_off", "handoff"),
-        ]
-        assert [(row["role"], row["content"]) for row in history["messages"]] == [("user", question), ("assistant", handoff)]
-        investigation = history["active_investigation"]
-        detail = client.get(f"/api/investigations/{investigation['id']}")
-        assert detail.status_code == 200, detail.text
-        assert investigation["status"] == detail.json()["status"] == "running"
-        assert detail.json()["report"] is None
-        assert [(row["id"], row["result_type"], row["assistant_content"]) for row in detail.json()["turns"]] == [
-            (turn["id"], "handoff", handoff),
-        ]
 
-    initial, capped, compensation = requests
-    assert all(request["max_tokens"] == 128 and request["thinking"] == {"type": "enabled"} for request in requests)
+        async def delivered(target, count):
+            while True:
+                response = client.get(target)
+                assert response.status_code == 200, response.text
+                turns = response.json()["turns"]
+                if len(turns) == count and turns[-1]["status"] not in {"queued", "running"}:
+                    return response
+                await asyncio.sleep(0.05)
+
+        async def exercise():
+            consumer = asyncio.create_task(worker.run())
+            try:
+                await verify()
+            finally:
+                consumer.cancel()
+                with suppress(asyncio.CancelledError):
+                    await consumer
+
+        async def verify():
+            nonlocal replies
+            response = await delivered(url, 1)
+            history = response.json()
+            outcome, = history["turns"]
+            assert len(requests) == 3
+            if compensation_fails:
+                notice = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
+                assert (outcome["id"], outcome["status"]) == (turn["id"], "failed")
+                assert outcome["error_code"] == "invalid_model_response"
+                assert outcome.get("report_id") is None and not outcome.get("investigation_id")
+                assert history["active_investigation"] is None
+                assert [(row["role"], row["content"]) for row in history["messages"]] == [
+                    ("user", question), ("assistant", notice),
+                ]
+                assistant = history["messages"][-1]
+                assert outcome["assistant_message_id"] == assistant["id"]
+                assert outcome["error_message"] == notice
+
+                replies = iter([reply("Check upstream request timing.")])
+                if outcome_type == "failed-then-retry":
+                    assert outcome["can_retry"]
+                    queued = client.post(f"{url}/turns/{turn['id']}/retry", json={"submission_id": str(uuid4())})
+                    expected_messages = [
+                        ("user", question), ("assistant", notice), ("assistant", "Check upstream request timing."),
+                    ]
+                else:
+                    queued = client.post(f"{url}/messages", json={"content": follow_up, "submission_id": str(uuid4())})
+                    expected_messages = [
+                        ("user", question), ("assistant", notice),
+                        ("user", follow_up), ("assistant", "Check upstream request timing."),
+                    ]
+                assert queued.status_code == 202, queued.text
+                assert queued.json()["id"] != turn["id"]
+                visible = (await delivered(url, 2)).json()
+                assert len(requests) == 4
+                assert [row["status"] for row in visible["turns"]] == ["failed", "succeeded"]
+                assert [(row["role"], row["content"]) for row in visible["messages"]] == expected_messages
+                assert requests[-1]["messages"][-3:-1] == [
+                    {"role": "user", "content": question}, {"role": "assistant", "content": assistant["content"]},
+                ]
+                if outcome_type == "failed-then-new-turn":
+                    assert requests[-1]["messages"][-1] == {"role": "user", "content": follow_up}
+                outbound = json.dumps(requests[-1]) + json.dumps(visible)
+                for private in (private_fragment, malformed_reply, "Private compensation reasoning", "read-original", "unsupported_delta"):
+                    assert private not in outbound
+
+                # Another conversation never receives this assistant message.
+                replies = iter([reply("Can you clarify?")])
+                other = client.post("/api/conversations")
+                assert other.status_code == 201, other.text
+                other_url = f"/api/conversations/{other.json()['id']}"
+                queued = client.post(f"{other_url}/messages", json={"content": "Unrelated question", "submission_id": str(uuid4())})
+                assert queued.status_code == 202, queued.text
+                await delivered(other_url, 1)
+                assert len(requests) == 5
+                assert notice not in json.dumps(requests[-1], ensure_ascii=False)
+            elif outcome_type == "http-error":
+                assert (outcome["status"], outcome["error_code"], outcome["assistant_message_id"]) == (
+                    "failed", "model_http_error", None,
+                )
+                assert history["active_investigation"] is None
+                assert [(row["role"], row["content"]) for row in history["messages"]] == [("user", question)]
+                assert malformed_reply not in response.text
+            else:
+                assert (outcome["id"], outcome["status"], outcome["result_type"]) == (turn["id"], "handed_off", "handoff")
+                assert [(row["role"], row["content"]) for row in history["messages"]] == [("user", question), ("assistant", handoff)]
+                investigation = history["active_investigation"]
+                detail = client.get(f"/api/investigations/{investigation['id']}")
+                assert detail.status_code == 200, detail.text
+                assert investigation["status"] == detail.json()["status"] == "running"
+                assert detail.json()["report"] is None
+                assert [(row["id"], row["result_type"], row["assistant_content"]) for row in detail.json()["turns"]] == [
+                    (turn["id"], "handoff", handoff),
+                ]
+                assert private_fragment not in detail.text
+            assert private_fragment not in response.text
+
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(asyncio.wait_for(exercise(), timeout=20))
+
+    initial, capped, compensation = requests[:3]
+    assert all(request["max_tokens"] == 128 and request["thinking"] == {"type": thinking} for request in requests)
     assert {tool["function"]["name"] for tool in initial["tools"]} == {"ask_user", "read_context_message"}
     assert capped["tools"] == initial["tools"]
     assert compensation["tools"] == [] and "tool_choice" not in compensation
     (material,) = runtime_items(compensation, "turn_tool_history")
     assert material["data"][-1]["tool_call_id"] == "read-original"
     assert json.loads(material["data"][-1]["content"])["content"] == question
-    assert private_fragment not in response.text + detail.text + json.dumps(compensation)
+    assert private_fragment not in json.dumps(compensation)
 
 
 @pytest.mark.parametrize("terminal", ["completed", "cancelled"])
@@ -644,8 +751,9 @@ def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db
     assert investigation_view(delivery_db, first_id)["report"] == "First report"
 
 
+@pytest.mark.parametrize("result_type", ["report", "compensation-failure"])
 @pytest.mark.parametrize("scope", ["turn", "investigation"])
-def test_cancellation_of_claimed_continuation_keeps_history_and_fences_late_delivery(delivery_db, scope) -> None:
+def test_cancellation_of_claimed_continuation_keeps_history_and_fences_late_delivery(delivery_db, scope, result_type) -> None:
     conversation, _, origin = _seed_turn(delivery_db)
     investigation = deliver_turn(
         delivery_db, conversation, origin, [],
@@ -675,7 +783,11 @@ def test_cancellation_of_claimed_continuation_keeps_history_and_fences_late_deli
         submit(delivery_db, task, conversation, "Too early", uuid4(), "too-early")
     assert busy.value.status_code == 409
 
-    late = AgentRunResult(AgentRunStatus.REPORT, report="The late report cannot be delivered")
+    if result_type == "compensation-failure":
+        late = AgentRunResult(AgentRunStatus.FAILED, error_code="handoff_failed",
+                              failure_assistant_content="The late failure notice cannot be delivered")
+    else:
+        late = AgentRunResult(AgentRunStatus.REPORT, report="The late report cannot be delivered")
     assert deliver_turn(delivery_db, conversation, continuation, [], late,
                         owner=(uuid4(), worker), selected_investigation_id=selected) is None
     assert history(delivery_db, conversation)["turns"][-1]["status"] == "cancelling"
