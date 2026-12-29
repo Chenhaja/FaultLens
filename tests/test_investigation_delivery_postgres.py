@@ -513,6 +513,114 @@ def test_legacy_investigation_cancel_waits_for_its_worker_and_does_not_cancel_an
     assert history(delivery_db, conversation)["turns"][-1]["status"] == "queued"
 
 
+def test_admitted_legacy_context_read_returns_scoped_original_and_records_progress(delivery_db) -> None:
+    from faultlens.investigations import archive_context, save_pending_tool_call, set_tool_lifecycle
+    from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+    from faultlens.tools.legacy_investigation import LegacyInvestigationControls
+
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    current = create_independent(delivery_db, investigate, uuid4(), "legacy", "Current question")["id"]
+    foreign = create_independent(delivery_db, investigate, uuid4(), "legacy", "Foreign question")["id"]
+    worker, name, call_id = uuid4(), "read_context_message", "read-original"
+    args = {"message_id": "archive:shared-id", "offset": 5}
+    assistant = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}},
+    ]}
+    job = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (current,))["job_id"]
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        archive_context(conn, current, [{"role": "user", "id": args["message_id"], "content": "old: current original"}])
+        archive_context(conn, foreign, [{"role": "user", "id": args["message_id"], "content": "old: foreign original"}])
+    assert claim(delivery_db, current, job, worker) is not None
+    save_pending_tool_call(delivery_db, current, job, assistant, 1, worker_run_id=worker)
+    registry = build_default_registry()
+    controls = LegacyInvestigationControls(delivery_db, current, job, worker)
+    executor = controls.bind(registry, 1, assistant, frozenset())[name]
+
+    def lifecycle(event):
+        if event.state is CallState.RUNNING:
+            set_tool_lifecycle(delivery_db, current, 1, call_id, "running", job_id=job, worker_run_id=worker)
+
+    call = asyncio.run(execute_call(ToolCall(call_id, name, args), registry, ToolSet("legacy", frozenset({name})),
+                                   executor, record=lifecycle, defer_settlement=True))
+    assert call.result.tool_result == {"message_id": args["message_id"], "source": "user", "content": "current original",
+                                       "offset": 5, "next_offset": None, "complete": True, "kind": "original_message"}
+    progress, = detail(delivery_db, current)["responsiveness"]
+    assert progress["call_id"] == call_id and progress["observation"]
+
+
+@pytest.mark.parametrize("supplement_timing", ["none", "present", "at_wait_gate"])
+def test_admitted_legacy_question_commits_wait_or_preserves_supplement_priority(delivery_db, supplement_timing, monkeypatch) -> None:
+    from faultlens import investigations
+    from faultlens.investigations import answer_question, save_pending_tool_call, set_tool_lifecycle
+    from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+    from faultlens.tools.legacy_investigation import LegacyInvestigationControls
+
+    _, task, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    current = uuid4()
+    conversation_id, source_id, origin_turn = _seed_turn(delivery_db)
+    worker, name, call_id = uuid4(), "ask_user", "region-question"
+    args = {"question": "Which region?", "missing_information_significance": "Limits scope"}
+    assistant = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}},
+    ]}
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        job = investigate.configure(connection=conn).defer(investigation_id=str(current))
+        conn.execute(
+            "INSERT INTO investigations(id,turn_id,conversation_id,source_message_id,source_turn_id,"
+            "request_id,request_fingerprint,job_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,%s,'legacy-compat',%s,'queued','[]')",
+            (current, origin_turn, conversation_id, source_id, origin_turn, uuid4(), job),
+        )
+        conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s WHERE id=%s", (current, origin_turn))
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (current, conversation_id))
+    assert claim(delivery_db, current, job, worker) is not None
+
+    def send_supplement():
+        assert submit(delivery_db, task, conversation_id, "Check east", uuid4(), "supplement")["status"] == "pending_supplement"
+
+    if supplement_timing == "present":
+        send_supplement()
+    elif supplement_timing == "at_wait_gate":
+        wait = investigations.wait_for_user
+
+        def supplement_before_wait(*args, **kwargs):
+            send_supplement()
+            return wait(*args, **kwargs)
+
+        monkeypatch.setattr(investigations, "wait_for_user", supplement_before_wait)
+    save_pending_tool_call(delivery_db, current, job, assistant, 1, worker_run_id=worker)
+    registry = build_default_registry()
+    controls = LegacyInvestigationControls(delivery_db, current, job, worker)
+    executor = controls.bind(registry, 1, assistant, frozenset())[name]
+
+    started = False
+
+    def lifecycle(event):
+        nonlocal started
+        if event.state is CallState.RUNNING and not started:
+            set_tool_lifecycle(delivery_db, current, 1, call_id, "running", job_id=job, worker_run_id=worker)
+            started = True
+
+    call = asyncio.run(execute_call(ToolCall(call_id, name, args), registry, ToolSet("legacy", frozenset({name})),
+                                   executor, record=lifecycle, defer_settlement=True, propagate_executor_errors=True))
+    public = detail(delivery_db, current)
+    if supplement_timing == "none":
+        question = public["waiting_question"]
+        assert call.result.committed and public["status"] == "waiting_user"
+        assert question == {"id": question["id"], **args, "tool_call_id": call_id}
+        assert call.result.tool_result == {"status": "waiting_user", "question_id": question["id"]}
+        assert answer_question(delivery_db, investigate, current, question["id"], "East") == {
+            "id": current, "status": "queued", "question_id": question["id"],
+        }
+    else:
+        assert not call.result.committed and public["status"] == "running" and public["waiting_question"] is None
+        assert call.result.tool_result == {"status": "question_deferred", "reason": "新补充到达，先交由 Agent 纳入判断"}
+        supplement, = call.result.supplements
+        assert supplement["content"] == "Check east"
+
+
 def test_mapping_submit_reuses_only_the_original_committed_call_after_worker_recovery(delivery_db) -> None:
     from faultlens.investigations import save_pending_tool_call, set_tool_lifecycle
     from faultlens.service_mappings import list_mappings, save_admitted_mapping

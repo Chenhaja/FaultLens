@@ -40,6 +40,7 @@ from faultlens.logging import configure_logging
 from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
 from faultlens.supervisor import register_worker
+from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls
 
 logger = logging.getLogger("faultlens.worker")
 
@@ -92,7 +93,7 @@ async def _execute_investigation_tool(
 async def _admit_tool_call(
     pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
     registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
-    call: ToolCall | None = None,
+    call: ToolCall | None = None, defer_execution_failure: bool = False,
 ) -> ToolCall:
     """Run the shared admission/lifecycle boundary before domain execution."""
     function = item.get("function") if isinstance(item, dict) else None
@@ -100,7 +101,19 @@ async def _admit_tool_call(
     call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
     call = call or _tool_call_from_item(item, registry)
 
+    entered_execution = False
+
+    async def invoke(admitted: ToolCall) -> Any:
+        nonlocal entered_execution
+        entered_execution = True
+        return await executor(admitted)
+
     def record(event: Any) -> None:
+        # A bound compatibility control may settle the call and release job
+        # ownership itself. Its execution errors are handled by the outer job
+        # failure/cancel path, as they were before the binding moved here.
+        if defer_execution_failure and entered_execution:
+            return
         if event.state is CallState.RUNNING:
             investigations.set_tool_lifecycle(pool, investigation_id, model_round, call_id, "running", worker_run_id=worker_run_id, job_id=job_id)
         elif event.state is CallState.FAILED:
@@ -114,7 +127,7 @@ async def _admit_tool_call(
             job_id=job_id, worker_run_id=worker_run_id,
         )
     await execute_call(
-        call, registry, toolset, executor,
+        call, registry, toolset, invoke,
         record=record, defer_settlement=True, propagate_executor_errors=True,
     )
     observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
@@ -426,6 +439,7 @@ async def run() -> None:
             legacy_flow = "legacy_investigation"
             toolset = list(toolset_for_schemas(legacy_flow, toolset).schemas(tool_registry))
             domain_executors = {"submit_service_mapping": tool_registry.get("submit_service_mapping").executor}
+            legacy_controls = LegacyInvestigationControls(pool, identifier, job_id, worker_run_id)
             mapping_connections = {source: url for source, url in (
                 ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
             ) if url is not None}
@@ -597,11 +611,19 @@ async def run() -> None:
                 registry = tool_registry
                 active_set = toolset_for_schemas(legacy_flow, toolset)
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
+                agent_message = response["choices"][0]["message"]
+                legacy_executors = legacy_controls.bind(registry, model_round, agent_message, frozenset(
+                    item["id"] for item in messages if "id" in item
+                ))
 
                 async def execute_pipeline_domain(call: ToolCall) -> Any:
+                    legacy_executor = legacy_executors.get(call.name)
+                    if legacy_executor is not None:
+                        return await legacy_executor(call)
                     bound = domain_executors.get(call.name)
                     if bound is not None:
-                        return await asyncio.to_thread(bound, pool, identifier, job_id, worker_run_id, model_round, call)
+                        result = await asyncio.to_thread(bound, pool, identifier, job_id, worker_run_id, model_round, call)
+                        return LegacyControlOutcome(result)
                     return await _execute_investigation_tool(
                         call, registry, active_set, pool, identifier, settings, policy,
                         model_round=model_round, observations_allowed=observations_allowed,
@@ -627,7 +649,6 @@ async def run() -> None:
                     raise ModelFailure("unsupported_investigation_tool")
                 if len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
                     raise ModelFailure("unsupported_investigation_tool")
-                agent_message = response["choices"][0]["message"]
                 agent_message.setdefault("content", None)
                 if pending_tool_call is None:
                     investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round, worker_run_id=worker_run_id)
@@ -648,7 +669,7 @@ async def run() -> None:
                         admitted = await _admit_tool_call(
                             pool, identifier, model_round, item, registry, active_set,
                             execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
-                            call=tool_call,
+                            call=tool_call, defer_execution_failure=tool_call.name in legacy_executors,
                         )
                     except Exception as exc:
                         pipeline_errors.append(exc)
@@ -701,63 +722,22 @@ async def run() -> None:
                     call = executable_calls[0]
                     name = call["function"]["name"]
                     arguments = admitted_calls[call["id"]].arguments
-                if name in domain_executors:
-                    messages = tool_result_transition(messages, agent_message, call["id"], admitted_calls[call["id"]].result)
+                result = admitted_calls[call["id"]].result
+                if isinstance(result, LegacyControlOutcome):
+                    if result.committed:
+                        logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
+                        return
+                    messages = tool_result_transition(messages, agent_message, call["id"], result.tool_result)
+                    if result.supplements:
+                        safe_supplements, supplement_count = policy.process([
+                            {"role": item["role"], "content": item["content"]} for item in result.supplements
+                        ])
+                        for safe_supplement, original in zip(safe_supplements, result.supplements):
+                            safe_supplement["id"] = str(original["user_message_id"])
+                        messages.extend(safe_supplements)
+                        input_count += supplement_count
+                        supplement_seq = max(item["seq"] for item in result.supplements)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name == "read_context_message":
-                    if set(arguments) != {"message_id", "offset"} or not isinstance(arguments["message_id"], str) or type(arguments["offset"]) is not int or arguments["offset"] < 0:
-                        raise ModelFailure("invalid_context_read_arguments")
-                    tool_result = await asyncio.to_thread(
-                        validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier,
-                        arguments["message_id"], arguments["offset"],
-                    )
-                    investigations.record_user_progress(
-                        pool, identifier, model_round, call["id"], name, tool_result,
-                        job_id=job_id, worker_run_id=worker_run_id,
-                    )
-                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name == "ask_user":
-                    if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
-                        raise ModelFailure("invalid_ask_user_arguments")
-                    # This queue still owns the legacy wait/answer transaction.
-                    # Canonical ask_user stays a receipt handled by ReAct Turn delivery.
-                    late_supplements = unrepresented_supplements(messages)
-                    if not late_supplements:
-                        question_result = investigations.wait_for_user(
-                            pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"],
-                            agent_message, call["id"], worker_run_id=worker_run_id,
-                        )
-                        if question_result != "supplement_pending":
-                            logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
-                            return
-                        investigations.record_user_progress(
-                            pool, identifier, model_round, call["id"], name, {"status": "question_deferred"},
-                            job_id=job_id, worker_run_id=worker_run_id,
-                        )
-                        late_supplements = unrepresented_supplements(messages)
-                        if not late_supplements:
-                            raise ModelFailure("pending_supplement_not_loaded")
-                    messages = tool_result_transition(messages, agent_message, call["id"], {
-                        "status": "question_deferred", "reason": "新补充到达，先交由 Agent 纳入判断",
-                    })
-                    safe_supplements, supplement_count = policy.process([
-                        {"role": item["role"], "content": item["content"]} for item in late_supplements
-                    ])
-                    for safe_supplement, original in zip(safe_supplements, late_supplements):
-                        safe_supplement["id"] = str(original["user_message_id"])
-                    messages.extend(safe_supplements)
-                    input_count += supplement_count
-                    supplement_seq = max(item["seq"] for item in late_supplements)
-                    investigations.save_tool_transition(
-                        pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id,
-                    )
                     pending_tool_call = None
                     model_round += 1
                     continue
