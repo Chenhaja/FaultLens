@@ -22,11 +22,11 @@ from procrastinate.schema import SchemaManager
 
 from faultlens import migrate
 from faultlens.context.request import ConversationContextPreparerAdapter
-from faultlens.conversations import create_conversation, eligible_references, history, submit
+from faultlens.conversations import cancel_turn, create_conversation, eligible_references, history, submit
 from faultlens.db import create_pool
 from faultlens.harness import ClaimedTurnInput, TurnInput, run_turn
 from faultlens.investigation_view import canonical_investigation_detail, investigation_view
-from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports, detail
+from faultlens.investigations import cancel, claim, cleanup_evidence, cleanup_reports, create_independent, detail
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn, running_investigation_context
 from faultlens.queue import create_queue
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
@@ -358,6 +358,117 @@ def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db
     assert investigation_view(delivery_db, first_id)["report"] == "First report"
 
 
+@pytest.mark.parametrize("scope", ["turn", "investigation"])
+def test_cancellation_of_claimed_continuation_keeps_history_and_fences_late_delivery(delivery_db, scope) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Which region?"),
+    )
+    _, _, continuation = _seed_turn(delivery_db, conversation, content="EU")
+    attempt, worker = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, continuation))
+    selected = running_investigation_context(delivery_db, conversation)
+    assert selected == investigation
+
+    if scope == "turn":
+        assert cancel_turn(delivery_db, conversation, continuation)["status"] == "cancelling"
+        expected_status = "running"
+    else:
+        assert cancel(delivery_db, investigation)["status"] == "cancelled"
+        expected_status = "cancelled"
+    snapshot = history(delivery_db, conversation)
+    assert snapshot["active_investigation"] == {"id": investigation, "status": expected_status, "waiting_question": None}
+    assert snapshot["turns"][-1]["status"] == "cancelling"
+    assert snapshot["turns"][-1]["investigation_id"] is None
+    assert running_investigation_context(delivery_db, conversation) == (investigation if scope == "turn" else None)
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    with pytest.raises(HTTPException) as busy:
+        submit(delivery_db, task, conversation, "Too early", uuid4(), "too-early")
+    assert busy.value.status_code == 409
+
+    late = AgentRunResult(AgentRunStatus.REPORT, report="The late report cannot be delivered")
+    assert deliver_turn(delivery_db, conversation, continuation, [], late,
+                        owner=(uuid4(), worker), selected_investigation_id=selected) is None
+    assert history(delivery_db, conversation)["turns"][-1]["status"] == "cancelling"
+    assert deliver_turn(delivery_db, conversation, continuation, [], late,
+                        owner=(attempt, worker), selected_investigation_id=selected) is None
+    finished = history(delivery_db, conversation)
+    assert finished["turns"][-1]["status"] == "cancelled"
+    assert finished["turns"][-1]["assistant_message_id"] is None
+    assert finished["messages"] == snapshot["messages"]
+    assert finished["active_investigation"] == snapshot["active_investigation"]
+    original = investigation_view(delivery_db, investigation)
+    assert original["status"] == expected_status and original["report"] is None
+    assert [(turn["id"], turn["assistant_content"]) for turn in original["turns"]] == [(origin, "Which region?")]
+    successor = submit(delivery_db, task, conversation, "Successor", uuid4(), "successor")
+    assert successor["status"] == "queued" and successor["id"] != continuation
+
+
+def test_investigation_cancellation_waits_for_the_conversation_gate(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more information"),
+    )
+    _, _, continuation = _seed_turn(delivery_db, conversation)
+    with ThreadPoolExecutor(max_workers=1) as executor, psycopg.connect(delivery_db.conninfo, autocommit=True) as gate:
+        with gate.transaction():
+            gate.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation,))
+            cancelling = executor.submit(cancel, delivery_db, investigation)
+            _wait_for_blocked_backend(gate, gate.info.backend_pid, cancelling)
+            assert history(delivery_db, conversation)["active_investigation"]["status"] == "running"
+        assert cancelling.result(timeout=10) == {"id": investigation, "status": "cancelled"}
+    timeline = history(delivery_db, conversation)
+    assert timeline["turns"][-1]["id"] == continuation
+    assert timeline["turns"][-1]["status"] == "cancelled"
+
+
+def test_investigation_cancellation_racing_report_delivery_observes_committed_report(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more information"),
+    )
+    _, _, continuation = _seed_turn(delivery_db, conversation)
+    with ThreadPoolExecutor(max_workers=2) as executor, psycopg.connect(delivery_db.conninfo, autocommit=True) as gate:
+        lock_key = uuid4().int % (1 << 63)
+        gate.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+        gate.execute("""
+            CREATE FUNCTION pause_report_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(TG_ARGV[0]::bigint);
+                RETURN NEW;
+            END $$
+        """)
+        gate.execute(sql.SQL("""
+            CREATE CONSTRAINT TRIGGER pause_report_delivery
+            AFTER INSERT ON investigation_turns DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.turn_id = {} AND NEW.result_type = 'report')
+            EXECUTE FUNCTION pause_report_delivery({})
+        """).format(sql.Literal(continuation), sql.Literal(str(lock_key))))
+        try:
+            delivery = executor.submit(
+                deliver_turn, delivery_db, conversation, continuation, [],
+                AgentRunResult(AgentRunStatus.REPORT, report="Formal report"),
+                selected_investigation_id=investigation,
+            )
+            delivery_pid = _wait_for_blocked_backend(gate, gate.info.backend_pid, delivery)
+            cancelling = executor.submit(cancel, delivery_db, investigation)
+            _wait_for_blocked_backend(gate, delivery_pid, cancelling)
+        finally:
+            gate.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+        assert delivery.result(timeout=10) == investigation
+        assert cancelling.result(timeout=10) == {"id": investigation, "status": "completed"}
+    timeline = history(delivery_db, conversation)
+    assert timeline["turns"][-1]["status"] == "succeeded"
+    view = investigation_view(delivery_db, investigation)
+    assert view["status"] == "completed" and view["report"] == "Formal report"
+    assert [turn["id"] for turn in view["turns"]] == [origin, continuation]
+
+
 def test_cancelled_active_investigation_remains_visible_but_is_not_context(delivery_db) -> None:
     conversation_id, _, original_turn = _seed_turn(delivery_db)
     original = deliver_turn(
@@ -370,6 +481,8 @@ def test_cancelled_active_investigation_remains_visible_but_is_not_context(deliv
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == original
 
     _, _, new_turn = _seed_turn(delivery_db, conversation_id)
+    assert cancel(delivery_db, original)["status"] == "cancelled"
+    assert history(delivery_db, conversation_id)["turns"][-1]["status"] == "queued"
     new = deliver_turn(
         delivery_db, conversation_id, new_turn, [],
         AgentRunResult(AgentRunStatus.REPORT, report="Different investigation", model_turn=2),
@@ -378,7 +491,26 @@ def test_cancelled_active_investigation_remains_visible_but_is_not_context(deliv
     old_view = investigation_view(delivery_db, original)
     assert old_view["status"] == "cancelled"
     assert [turn["id"] for turn in old_view["turns"]] == [original_turn]
+    assert cancel(delivery_db, original)["status"] == "cancelled"
+    assert [turn["id"] for turn in investigation_view(delivery_db, new)["turns"]] == [new_turn]
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == new
+
+
+def test_legacy_investigation_cancel_waits_for_its_worker_and_does_not_cancel_an_unrelated_turn(delivery_db) -> None:
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    legacy = create_independent(delivery_db, investigate, uuid4(), "legacy", "Which service is down?")["id"]
+    worker = uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+    job = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (legacy,))["job_id"]
+    assert claim(delivery_db, legacy, job, worker) is not None
+    conversation, _, unrelated = _seed_turn(delivery_db)
+
+    assert cancel(delivery_db, legacy) == {"id": legacy, "status": "cancelling"}
+    assert cancel(delivery_db, legacy) == {"id": legacy, "status": "cancelling"}
+    assert detail(delivery_db, legacy)["status"] == "cancelling"
+    assert history(delivery_db, conversation)["turns"][-1]["id"] == unrelated
+    assert history(delivery_db, conversation)["turns"][-1]["status"] == "queued"
 
 
 def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_db) -> None:
@@ -1023,8 +1155,7 @@ def test_ordinary_submit_racing_question_commit_queues_distinct_turn_and_uses_ru
 
     third = submit(delivery_db, task, conversation, "Please clarify further", uuid4(), "third")
 
-    async def stale_question(messages, tools):
-        assert cancel(delivery_db, active["id"])["status"] == "cancelled"
+    async def question_reply(messages, tools):
         return {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None, "tool_calls": [{
                 "id": "question-2", "type": "function", "function": {
@@ -1035,12 +1166,16 @@ def test_ordinary_submit_racing_question_commit_queues_distinct_turn_and_uses_ru
             }],
         }}]}
 
-    run(third["id"], stale_question)
-    after_stale = history(delivery_db, conversation)
-    assert after_stale["active_investigation"]["id"] == active["id"]
-    assert after_stale["active_investigation"]["status"] == "cancelled"
-    assert after_stale["turns"][-1]["status"] == "failed"
-    assert "Do not deliver this question" not in json.dumps(after_stale, default=str)
+    async def cancel_before_question(messages, tools):
+        assert cancel(delivery_db, active["id"])["status"] == "cancelled"
+        return await question_reply(messages, tools)
+
+    run(third["id"], cancel_before_question)
+    after_cancel = history(delivery_db, conversation)
+    assert after_cancel["active_investigation"]["id"] == active["id"]
+    assert after_cancel["active_investigation"]["status"] == "cancelled"
+    assert after_cancel["turns"][-1]["status"] == "cancelled"
+    assert "Do not deliver this question" not in json.dumps(after_cancel, default=str)
     assert [turn["id"] for turn in investigation_view(delivery_db, active["id"])["turns"]] == [first_turn]
     fourth = submit(delivery_db, task, conversation, "New request", uuid4(), "fourth")
     assert fourth["status"] == "queued"
@@ -1048,7 +1183,7 @@ def test_ordinary_submit_racing_question_commit_queues_distinct_turn_and_uses_ru
     async def new_request(messages, tools):
         envelope = next(json.loads(m["content"]) for m in messages if m["role"] == "user")
         assert all(item["kind"] != "running_investigation" for item in envelope["items"])
-        return await stale_question(messages, tools)
+        return await question_reply(messages, tools)
 
     assert run(fourth["id"], new_request).status is AgentRunStatus.HANDOFF
     new_active = history(delivery_db, conversation)["active_investigation"]

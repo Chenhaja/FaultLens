@@ -68,14 +68,7 @@ def test_cancel_turn_conditionally_marks_only_the_requested_running_turn():
     assert "status='running'" in conn.queries[-1][0]
 
 
-def test_investigation_cancel_is_terminal_and_cancels_current_turn_separately():
-    investigation_id, conversation_id = uuid4(), uuid4()
-    conn = Connection([
-        {"id": investigation_id, "status": "running", "conversation_id": conversation_id, "source_turn_id": uuid4()},
-        {"id": investigation_id, "status": "cancelled"},
-        None, None, None,
-    ])
-    result = investigations.cancel(Pool(conn), investigation_id)
-    assert result == {"id": investigation_id, "status": "cancelled"}
-    assert any("UPDATE turns SET status='cancelled'" in query for query, _ in conn.queries)
-    assert any("UPDATE investigations SET status='cancelled'" in query for query, _ in conn.queries)
+def test_investigation_cancel_of_missing_id_is_not_a_turn_operation():
+    with pytest.raises(HTTPException) as error:
+        investigations.cancel(Pool(Connection([None])), uuid4())
+    assert error.value.status_code == 404

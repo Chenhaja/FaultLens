@@ -25,6 +25,7 @@ from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
+from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.prompt import referenced_reports
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.tool_pipeline import UserProgress, user_progress
@@ -1172,38 +1173,55 @@ def create_independent(
                     (investigation_id, referenced_id),
                 )
             return {"id": investigation_id, "status": "queued"}
-def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
-    """Explicitly cancel an Investigation and its current Turn independently.
 
-    The Investigation row is the linearization point.  Its active Turn, when
-    present, is conditionally fenced by its own attempt and worker identity;
-    no late Turn write can transition the cancelled Investigation or create a
-    new active association.
+
+def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
+    """Cancel the aggregate and request cancellation of its current Turn, if any.
+
+    Canonical continuations only acquire a history link at delivery. The
+    active selection and the one live Turn instead share the conversation
+    gate with claim, admission and delivery. A legacy job owns its own
+    execution and acknowledges cancellation separately.
     """
     with pool.connection() as conn:
-        with conn.transaction():
-            row = conn.execute(
-                "SELECT id,status,conversation_id,source_turn_id FROM investigations "
-                "WHERE id=%s FOR UPDATE", (investigation_id,),
+        row = conn.execute(
+            "SELECT conversation_id,job_id FROM investigations WHERE id=%s",
+            (investigation_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "调查不存在")
+        conversation_id = row["conversation_id"]
+        turn = None
+        if conversation_id is not None and row["job_id"] is None:
+            conversation = conn.execute(
+                "SELECT active_investigation_id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,),
             ).fetchone()
-            if row is None:
-                raise HTTPException(404, "调查不存在")
-            status = row["status"]
-            if status in {"queued", "waiting_user", "recovering", "running", "cancelling"}:
+            if conversation["active_investigation_id"] == investigation_id:
+                turn = conn.execute(
+                    "SELECT id,status,investigation_id,attempt_id,worker_run_id FROM turns "
+                    "WHERE conversation_id=%s AND status IN ('queued','running','cancelling') FOR UPDATE",
+                    (conversation_id,),
+                ).fetchone()
+        # Ownership is immutable, but the state may have changed while we waited.
+        row = conn.execute(
+            "SELECT id,status,job_id,worker_run_id FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,),
+        ).fetchone()
+        status = row["status"]
+        if status in {"queued", "waiting_user", "recovering", "running", "cancelling"}:
+            legacy = row["job_id"] is not None
+            next_status = "cancelling" if legacy and status in {"running", "cancelling"} else "cancelled"
+            if next_status != status:
                 updated = conn.execute(
-                    "UPDATE investigations SET status='cancelled' WHERE id=%s "
-                    "AND status IN ('queued','waiting_user','recovering','running','cancelling') "
-                    "RETURNING id,status", (investigation_id,),
+                    "UPDATE investigations SET status=%s WHERE id=%s AND status=%s "
+                    "AND job_id IS NOT DISTINCT FROM %s AND worker_run_id IS NOT DISTINCT FROM %s "
+                    "RETURNING status",
+                    (next_status, investigation_id, status, row["job_id"], row["worker_run_id"]),
                 ).fetchone()
                 if updated is not None:
                     status = updated["status"]
-            if row["conversation_id"] is not None:
-                conn.execute(
-                    "UPDATE turns SET status='cancelled' "
-                    "WHERE investigation_id=%s AND status IN ('queued','running','cancelling') "
-                    "AND worker_run_id IS NOT DISTINCT FROM (SELECT worker_run_id FROM investigations WHERE id=%s)",
-                    (investigation_id, investigation_id),
-                )
+                    if not legacy and turn is not None:
+                        request_turn_cancel(conn, conversation_id, turn)
+        if status in {"cancelling", "cancelled"} and row["job_id"] is not None:
             conn.execute(
                 "UPDATE investigation_supplements SET status='not_included',status_reason='investigation_cancelled',request_id=NULL "
                 "WHERE investigation_id=%s AND status IN ('pending','in_flight')", (investigation_id,),
@@ -1213,7 +1231,7 @@ def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
                 "WHERE investigation_id=%s AND state IN ('pending','running')",
                 (Jsonb({"status": "cancelled", "error_code": "investigation_cancelled"}), investigation_id),
             )
-            return {"id": investigation_id, "status": status}
+        return {"id": investigation_id, "status": status}
 
 
 def _require_execution_owner(conn: Any, investigation_id: UUID, job_id: int,

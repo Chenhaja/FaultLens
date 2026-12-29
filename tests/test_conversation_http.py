@@ -1337,6 +1337,116 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness) ->
     assert not app.reply_overflow
 
 
+def test_native_split_cancellation_preserves_history_and_starts_a_distinct_investigation(app: Harness) -> None:
+    def question_reply(question: str, call_id: str) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({
+                    "question": question, "missing_information_significance": "Determines scope",
+                })},
+            }],
+        }}]}
+
+    def blocked_reply(started: threading.Event, release: threading.Event, call_id: str):
+        def reply(_):
+            started.set()
+            release.wait(10)
+            return question_reply("Uncommitted question", call_id)
+        return reply
+
+    first_started, first_release = threading.Event(), threading.Event()
+    second_started, second_release = threading.Event(), threading.Event()
+    app.replies = [
+        question_reply("Which region?", "origin"),
+        blocked_reply(first_started, first_release, "late-turn"),
+        blocked_reply(second_started, second_release, "late-investigation"),
+        question_reply("Which endpoint?", "successor"),
+    ]
+    app.start(worker=True)
+    app.wait_for_worker_startup(timeout=30)
+    conversation = app.create()
+    try:
+        opened = app.send(conversation, "Investigate an outage")
+        assert opened.status_code == 202, opened.text
+        origin = opened.json()["id"]
+        investigation = app.history(conversation, "handed_off")["active_investigation"]["id"]
+        investigation_url = f"/api/investigations/{investigation}"
+
+        continuation = app.send(conversation, "Check EU")
+        assert continuation.status_code == 202, continuation.text
+        assert first_started.wait(10), app.log_text()
+        turn_id = continuation.json()["id"]
+        response = app.client.post(f"/api/conversations/{conversation}/turns/{turn_id}/cancel")
+        assert response.status_code == 202 and response.json()["status"] == "cancelling"
+        first_release.set()
+        stopped = app.history(conversation, "cancelled")
+        assert stopped["active_investigation"] == {"id": investigation, "status": "running", "waiting_question": None}
+        assert stopped["turns"][-1]["assistant_message_id"] is None
+
+        continuation = app.send(conversation, "Check US")
+        assert continuation.status_code == 202, continuation.text
+        assert second_started.wait(10), app.log_text()
+        response = app.client.post(investigation_url + "/cancel")
+        assert response.status_code == 202 and response.json() == {"id": investigation, "status": "cancelled"}
+        second_release.set()
+        stopped = app.history(conversation, "cancelled")
+        assert stopped["active_investigation"] == {"id": investigation, "status": "cancelled", "waiting_question": None}
+        assert [turn["status"] for turn in stopped["turns"]] == ["handed_off", "cancelled", "cancelled"]
+        assert all(turn["assistant_message_id"] is None for turn in stopped["turns"][1:])
+        assert [message["content"] for message in stopped["messages"]] == [
+            "Investigate an outage", "Which region?", "Check EU", "Check US",
+        ]
+        cancelled_view = app.client.get(investigation_url).json()
+        assert cancelled_view["status"] == "cancelled" and cancelled_view["report"] is None
+        assert [turn["id"] for turn in cancelled_view["turns"]] == [origin]
+
+        successor = app.send(conversation, "Investigate a different outage")
+        assert successor.status_code == 202, successor.text
+        distinct = app.history(conversation, "handed_off")["active_investigation"]
+        assert distinct["status"] == "running" and distinct["id"] != investigation
+        new_view = app.client.get(f"/api/investigations/{distinct['id']}").json()
+        assert [turn["id"] for turn in new_view["turns"]] == [successor.json()["id"]]
+        assert app.client.get(investigation_url).json() == cancelled_view
+        assert len(app.calls) == 4 and not app.reply_overflow
+        assert all(runtime_items(call["body"], "running_investigation") for call in app.calls[1:3])
+        assert runtime_items(app.calls[3]["body"], "running_investigation") == []
+    finally:
+        first_release.set()
+        second_release.set()
+
+
+def test_investigation_cancel_persists_when_sse_cannot_publish(app: Harness) -> None:
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": [{
+            "id": "origin", "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({
+                "question": "Which region?", "missing_information_significance": "Determines scope",
+            })},
+        }],
+    }}]}]
+    app.start(worker=True)
+    conversation = app.create()
+    accepted = app.send(conversation, "Investigate an outage")
+    assert accepted.status_code == 202, accepted.text
+    before = app.history(conversation, "handed_off")
+    investigation = before["active_investigation"]["id"]
+    event_path = f"/api/conversations/{conversation}/events"
+    with app.client.stream("GET", event_path, params={"cursor": before["cursor"]}) as stream:
+        assert stream.status_code == 200
+        lines = stream.iter_lines()
+        assert next(lines) == ": keepalive"
+        # Fail an established subscriber's publication path, not durable
+        # change recording in the transaction that accepts cancellation.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("UPDATE change_scopes SET generation=gen_random_uuid() WHERE scope_id=%s", (conversation,))
+        response = app.client.post(f"/api/investigations/{investigation}/cancel")
+        assert response.status_code == 202 and response.json()["status"] == "cancelled"
+        assert "event: reload_required" in list(lines)
+    after = app.history(conversation)
+    assert after["active_investigation"] == {"id": investigation, "status": "cancelled", "waiting_question": None}
+    assert after["messages"] == before["messages"] and after["turns"] == before["turns"]
+    assert len(app.calls) == 1 and not app.reply_overflow
+
+
 @pytest.mark.parametrize("winner", ["cancel", "delivery"])
 def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winner: str) -> None:
     """Cancellation and formal handoff cannot both claim the same Turn."""

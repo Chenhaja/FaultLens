@@ -14,6 +14,7 @@ from faultlens.investigation_view import canonical_turn_results
 from faultlens.persistence.postgres.reference_reports import (
     CANONICAL_REPORT_JOIN, lock_report_reference_submission, selectable_reports,
 )
+from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.realtime import cursor, scope_snapshot
 
 
@@ -183,24 +184,7 @@ def cancel_turn(pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID)
         ).fetchone()
         if row is None:
             raise HTTPException(404, "处理轮次不存在")
-        if row["status"] == "queued":
-            updated = conn.execute(
-                "UPDATE turns SET status='cancelled' WHERE id=%s AND conversation_id=%s "
-                "AND status='queued' AND attempt_id IS NULL AND worker_run_id IS NULL "
-                "RETURNING id,status,investigation_id,attempt_id,worker_run_id",
-                (turn_id, conversation_id),
-            ).fetchone()
-            if updated is not None:
-                row = updated
-        elif row["status"] == "running":
-            updated = conn.execute(
-                "UPDATE turns SET status='cancelling' WHERE id=%s AND conversation_id=%s "
-                "AND status='running' RETURNING id,status,investigation_id,attempt_id,worker_run_id",
-                (turn_id, conversation_id),
-            ).fetchone()
-            if updated is not None:
-                row = updated
-        return dict(row)
+        return dict(request_turn_cancel(conn, conversation_id, row))
 
 
 def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
@@ -220,17 +204,16 @@ def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     with pool.connection() as conn:
         if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone() is None:
             raise HTTPException(404, "会话不存在")
-        turn = conn.execute("SELECT t.id,t.status,t.investigation_id FROM turns t JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,)).fetchone()
+        turn = conn.execute(
+            "SELECT t.id,t.status,t.investigation_id,t.attempt_id,t.worker_run_id FROM turns t "
+            "JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s "
+            "ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,),
+        ).fetchone()
         if turn is None:
             return {"id": None, "status": None}
-        if turn["status"] in {"queued", "running"}:
-            status = "cancelled" if turn["status"] == "queued" else "cancelling"
-            conn.execute("UPDATE turns SET status=%s WHERE id=%s", (status, turn["id"]))
-            turn["status"] = status
-        # A handed-off Turn is historical.  Cancelling the conversation
-        # operation must never implicitly cancel its Investigation; callers
-        # use the Investigation endpoint for that independent operation.
-        return dict(turn)
+        # A handed-off Turn is historical, not the Investigation's execution.
+        turn = request_turn_cancel(conn, conversation_id, turn)
+        return {key: turn[key] for key in ("id", "status", "investigation_id")}
 
 
 def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, turn_id: UUID, submission_id: UUID) -> dict[str, Any]:
