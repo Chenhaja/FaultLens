@@ -457,6 +457,164 @@ worker.main()
         upstream.close()
 
 
+def test_supervised_replacement_resumes_same_turn_from_partial_loki_stats_batch(app: Harness) -> None:
+    """Native exit before WAL End: reuse retained stats, reread once, and deliver one report."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from test_loki_http import LokiFixture
+
+    upstream = LokiFixture()
+    try:
+        app.env.update(FAULTLENS_LOKI_URL=upstream.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
+                       FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768")
+        retained_stats = {"streams": 1, "entries": 4, "bytes": 28}
+        upstream.payload = {"status": "success", "data": retained_stats, "warnings": []}
+        call_ids = ("saved", "refresh", "bounded")
+        calls = [{"id": call_id, "type": "function", "function": {
+            "name": "loki_query_stats", "arguments": json.dumps({
+                "query": f'{{app="{call_id}"}}', "start": "2023-11-14T22:13:20Z", "end": "2023-11-14T22:14:20Z",
+            }),
+        }} for call_id in call_ids]
+        question, report = "请读取 Loki 索引统计。", "已续接原轮次的日志统计观察。"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": calls}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
+        ]
+
+        # Each child may reach each real adapter once, including on failure.
+        # In particular a transport retry cannot use the other child's slot.
+        bounded_worker = ONCE + '''
+import os
+from faultlens import bootstrap
+from faultlens.loki import LokiAdapter
+
+model, loki = bootstrap.complete, LokiAdapter._request
+model_used = loki_used = False
+async def one_model(*args, **kwargs):
+    global model_used
+    if model_used:
+        os._exit(76)
+    model_used = True
+    return await model(*args, **kwargs)
+def one_loki(*args, **kwargs):
+    global loki_used
+    if loki_used:
+        os._exit(76)
+    loki_used = True
+    return loki(*args, **kwargs)
+bootstrap.complete = one_model
+LokiAdapter._request = one_loki
+'''
+        old_attempt_file = app.tmp / "loki-original-attempt"
+        crash = bounded_worker + f'''
+from pathlib import Path
+from faultlens.tool_pipeline import ToolWalEventKind
+from faultlens.tool_registry import ExecutionMode
+
+assemble = worker.assemble_claimed_turn
+def serial_turn(**kwargs):
+    turn = assemble(**kwargs)
+    # Make the crash happen before any sibling can dispatch.
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    return turn
+worker.assemble_claimed_turn = serial_turn
+
+wal = bootstrap.record_tool_wal
+def crash_before_end(pool, event, *, attempt_id):
+    if event.kind is ToolWalEventKind.END and event.identity.call_id == "saved":
+        Path({str(old_attempt_file)!r}).write_text(str(attempt_id), encoding="ascii")
+        os._exit(74)
+    return wal(pool, event, attempt_id=attempt_id)
+bootstrap.record_tool_wal = crash_before_end
+worker.main()
+'''
+        app.start()
+        conversation = app.create()
+        response = app.send(conversation, question)
+        assert response.status_code == 202, response.text
+        turn_id = response.json()["id"]
+        job, = queue_jobs(app)
+        assert job["status"] == "todo"
+
+        assert supervised(app, crash).wait(timeout=25) == 74, app.log_text()
+        queued = app.history(conversation)
+        assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(turn_id, "queued")]
+        assert len(queued["messages"]) == len(app.calls) == len(upstream.calls) == 1
+        assert queue_jobs(app) == [job]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            saved_id, = conn.execute(
+                "SELECT id::text FROM turn_evidence WHERE turn_id=%s AND model_turn=1 "
+                "AND call_id='saved' AND source='loki' AND target='stats' AND connection_id=%s",
+                (turn_id, upstream.url),
+            ).fetchone()
+            assert conn.execute(
+                "SELECT call_id,status,result FROM investigation_tool_calls WHERE turn_id=%s ORDER BY call_index",
+                (turn_id,),
+            ).fetchall() == [("saved", "running", None), ("refresh", "pending", None), ("bounded", "pending", None)]
+            dead, = conn.execute(
+                "SELECT id FROM worker_runs WHERE child_started AND exit_code=74 "
+                "AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL",
+            ).fetchone()
+        old_attempt = UUID(old_attempt_file.read_text(encoding="ascii"))
+        upstream.payload = None  # Distinct contents prove reuse versus fresh acquisition.
+        replacement = bounded_worker + f'''
+from uuid import UUID
+from faultlens.persistence.postgres.tool_wal import ToolWalFenceLost
+from faultlens.tool_pipeline import CallState, ToolWalEvent, ToolWalEventKind, ToolWalIdentity
+
+assemble = worker.assemble_claimed_turn
+def check_old_owner(**kwargs):
+    # Retry the original End while the replacement owns the still-running Turn.
+    stale_end = ToolWalEvent(ToolWalEventKind.END,
+        ToolWalIdentity({conversation!r}, {turn_id!r}, 1, "saved", {str(dead)!r}, 0),
+        "loki_query_stats", CallState.COMPLETED, {{"status": "success"}})
+    try:
+        bootstrap.record_tool_wal(kwargs["pool"], stale_end, attempt_id=UUID({str(old_attempt)!r}))
+    except ToolWalFenceLost:
+        return assemble(**kwargs)
+    os._exit(75)
+worker.assemble_claimed_turn = check_old_owner
+worker.main()
+'''
+        assert supervised(app, replacement).wait(timeout=25) == 0, app.log_text()
+        delivered = app.history(conversation, "handed_off")
+        turn, = delivered["turns"]
+        assert (turn["id"], turn["result_type"]) == (turn_id, "report")
+        assert [(message["role"], message["content"]) for message in delivered["messages"]] == [
+            ("user", question), ("assistant", report),
+        ]
+        assert queue_jobs(app) == [{**job, "status": "succeeded"}]
+        assert len(app.calls) == 2 and not app.reply_overflow
+        assert [(url.path, parse_qs(url.query)) for url in map(urlsplit, upstream.calls)] == [
+            ("/loki/api/v1/index/stats", {"query": [f'{{app="{call_id}"}}'],
+                                         "start": ["1700000000000000000"], "end": ["1700000060000000000"]})
+            for call_id in ("saved", "refresh")
+        ]
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
+        assert tuple(identifier for identifier, _ in results) == call_ids
+        saved, refreshed, bounded = [result for _, result in results]
+        assert saved["status"] == "success" and saved["evidence_ids"] == [saved_id]
+        assert saved["data"]["data"] == retained_stats and "recovery_observation" not in saved
+        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+        assert refreshed["data"]["data"] == {"streams": 1, "entries": 1, "bytes": 7}
+        fresh_id, = refreshed["evidence_ids"]
+        assert fresh_id != saved_id
+        assert bounded == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT call_id,id::text,model_turn FROM turn_evidence WHERE turn_id=%s ORDER BY call_id", (turn_id,),
+            ).fetchall() == [("refresh", fresh_id, 1), ("saved", saved_id, 1)]
+            owner = conn.execute(
+                "SELECT worker_run_id,attempt_id,recovered_run_id,recovery_count,model_turn,recovery_frontier,job_id "
+                "FROM turns WHERE id=%s", (turn_id,),
+            ).fetchone()
+        assert owner is not None and owner[0] != dead and owner[1] != old_attempt
+        assert owner[2:] == (dead, 1, 2, None, job["id"])
+    finally:
+        upstream.close()
+
+
 def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:
     """模型在途进程退出后保留原消息、失败原因并解锁，不重新生成。
 
