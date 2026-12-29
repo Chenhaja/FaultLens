@@ -1566,6 +1566,7 @@ def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winne
 
 @pytest.mark.parametrize("name,arguments,error", [
     ("create_investigation", {"question": "哪项服务？", "scope": "用户陈述"}, "unsupported_tool_call"),
+    ("submit_report", {"conclusion": "未经过正式交付的报告"}, "unsupported_tool_call"),
     ("http_health_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),
     ("tcp_tls_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),
 ])
@@ -1588,9 +1589,12 @@ def test_conversation_turn_rejects_unadmitted_tool_without_extra_model_call(
     assert turn["can_retry"] and turn["assistant_message_id"] is None
     assert history["active_investigation"] is None
     assert len(history["messages"]) == len(app.calls) == 1
+    assert name not in {tool["function"]["name"] for tool in app.calls[0]["body"]["tools"]}
     assert not app.reply_overflow
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
+        assert conn.execute("SELECT count(*) FROM investigations").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM investigation_tool_calls").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("own_source", [True, False], ids=["own-original", "foreign-original"])
