@@ -1,4 +1,4 @@
-"""Short, fenced transactions for the first canonical Supplement window."""
+"""Short, fenced transactions for canonical Supplement windows."""
 from __future__ import annotations
 
 import asyncio
@@ -47,7 +47,8 @@ def accept_supplement(
             or not _lock_selection(conn, conversation_id, investigation_id)):
         return None
     if conn.execute(
-        "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s",
+        "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
+        "AND status IN ('pending', 'in_flight')",
         (conversation_id, turn_id),
     ).fetchone():
         return None
@@ -109,22 +110,21 @@ class PostgresTurnSupplements:
             raise RuntimeError("supplement operation outside model admission")
         return conn
 
-    def open_first_request(self, investigation_id: UUID) -> bool:
+    def open_window(self, investigation_id: UUID) -> bool:
         conn = self._admission()
         if not self._lock(conn, investigation_id):
             return False
+        self._insert_window(conn, investigation_id)
+        return True
+
+    def _insert_window(self, conn: Any, investigation_id: UUID) -> None:
         conn.execute(
             "INSERT INTO turn_supplement_windows(conversation_id,turn_id,investigation_id,attempt_id,worker_run_id) "
             "VALUES (%s,%s,%s,%s,%s)",
             (self.conversation_id, self.turn_id, investigation_id, self.attempt_id, self.worker_run_id),
         )
-        return True
 
     def _delete_window(self, conn: Any, investigation_id: UUID) -> None:
-        if not self._lock(conn, investigation_id):
-            # Cancellation/failure settles admitted input under the Turn
-            # transition. Never treat a lost claim as proof of absence.
-            raise ModelFailure("supplement_claim_unavailable")
         deleted = conn.execute(
             "DELETE FROM turn_supplement_windows WHERE conversation_id=%s AND turn_id=%s AND attempt_id=%s "
             "AND worker_run_id=%s AND investigation_id=%s",
@@ -138,6 +138,9 @@ class PostgresTurnSupplements:
 
     def _close(self, investigation_id: UUID) -> bool:
         with self.pool.connection() as conn:
+            if not self._lock(conn, investigation_id):
+                # A lost claim is not proof that no input was accepted.
+                raise ModelFailure("supplement_claim_unavailable")
             self._delete_window(conn, investigation_id)
             return conn.execute(
                 "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
@@ -145,11 +148,12 @@ class PostgresTurnSupplements:
                 (self.conversation_id, self.turn_id, self.attempt_id, investigation_id),
             ).fetchone() is not None
 
-    def close_and_freeze_next_request(self, investigation_id: UUID) -> FrozenSupplement | None:
+    def freeze_for_request(self, investigation_id: UUID, model_turn: int, *, keep_empty_window: bool) -> FrozenSupplement | None:
         # Serialize against HTTP submission and cancellation in the very same
         # transaction that admits the next normal model request.
         conn = self._admission()
-        self._delete_window(conn, investigation_id)
+        if not self._lock(conn, investigation_id):
+            raise ModelFailure("supplement_claim_unavailable")
         request_id = uuid4()
         row = conn.execute(
             "UPDATE investigation_supplements s SET status='in_flight',request_id=%s FROM messages m "
@@ -158,24 +162,30 @@ class PostgresTurnSupplements:
             "RETURNING s.user_message_id,m.content",
             (request_id, self.conversation_id, self.turn_id, self.attempt_id, investigation_id),
         ).fetchone()
+        if row is not None or not keep_empty_window:
+            self._delete_window(conn, investigation_id)
         if row is None:
             return None
-        return FrozenSupplement(row["user_message_id"], request_id, row["content"])
+        return FrozenSupplement(row["user_message_id"], request_id, row["content"], model_turn)
 
     async def record_response(self, investigation_id: UUID, frozen: FrozenSupplement,
-                              response: dict[str, Any]) -> None:
-        await asyncio.to_thread(self._record, investigation_id, frozen, response)
+                              response: dict[str, Any], *, reopen: bool) -> None:
+        await asyncio.to_thread(self._record, investigation_id, frozen, response, reopen=reopen)
 
-    def _record(self, investigation_id: UUID, frozen: FrozenSupplement, response: dict[str, Any]) -> None:
+    def _record(self, investigation_id: UUID, frozen: FrozenSupplement, response: dict[str, Any], *, reopen: bool) -> None:
         receipt = _response_receipt(response)
         with self.pool.connection() as conn:
             if not self._lock(conn, investigation_id):
                 raise ModelFailure("supplement_claim_unavailable")
             if conn.execute(
-                "UPDATE investigation_supplements SET status='included',inclusion_model_round=2,inclusion_response=%s "
+                "UPDATE investigation_supplements SET status='included',inclusion_model_round=%s,inclusion_response=%s "
                 "WHERE conversation_id=%s AND turn_id=%s AND turn_attempt_id=%s AND investigation_id=%s "
                 "AND user_message_id=%s AND status='in_flight' AND request_id=%s",
-                (Jsonb(receipt), self.conversation_id, self.turn_id, self.attempt_id, investigation_id,
-                 frozen.message_id, frozen.request_id),
+                (frozen.model_turn, Jsonb(receipt), self.conversation_id, self.turn_id, self.attempt_id,
+                 investigation_id, frozen.message_id, frozen.request_id),
             ).rowcount != 1:
                 raise ModelFailure("supplement_request_unavailable")
+            # The next batch can take new input as soon as this receipt is
+            # durable, without exposing a gap between settlement and reopening.
+            if reopen:
+                self._insert_window(conn, investigation_id)

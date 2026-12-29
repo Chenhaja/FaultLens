@@ -7,17 +7,20 @@ from contextlib import suppress
 import json
 import os
 from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import httpx
 from procrastinate import App
+from procrastinate.jobs import Status
 import psycopg
 import pytest
 
-from faultlens import bootstrap, worker
+from faultlens import bootstrap, supervisor, worker
 from faultlens.api import create_app
 from faultlens.config import Settings
+from faultlens.queue import create_queue
 from faultlens.tokens import load_tokenizer
 from test_conversation_http import stream_reply
 from test_investigation_delivery_postgres import ROOT, delivery_db, isolated_delivery_settings
@@ -37,11 +40,13 @@ def _tools(*calls):
 @pytest.mark.parametrize("outcome", [
     "report", "early_answer", "early_question", "cancel_turn", "cancel_investigation", "invalid_response",
     "tools_then_report", "included_before_cancel", "during_batch", "batch_failed", "batch_cancelled",
-    "batch_without_supplement",
+    "late_first_supplement", "late_early_answer", "late_early_question", "successive_supplements", "successive_then_unusable",
+    "exit_before_freeze", "exit_after_inclusion",
 ])
 def test_running_continuation_settles_supplement_at_the_normal_response_boundary(delivery_db, monkeypatch, outcome):
     origin = "http://testserver"
     secret = "fixture-private-region"
+    exit_case = outcome.startswith("exit_")
     thinking = "enabled" if outcome in {"tools_then_report", "included_before_cancel"} else "disabled"
     settings = Settings(
         dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
@@ -57,19 +62,35 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
     monkeypatch.setattr(Settings, "load", lambda: settings)
     monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
     real_worker_loop = App.run_worker_async
+    claimed_jobs = []
 
     async def poll_queue(queue, **kwargs):
-        await real_worker_loop(queue, **(kwargs | {"install_signal_handlers": False, "listen_notify": False,
-                                                  "fetch_job_polling_interval": 0.05, "shutdown_graceful_timeout": 3}))
+        if exit_case:
+            # Use the native queue API in-process, leaving the claimed job
+            # doing across the simulated exit. No native Worker process.
+            queue_worker = await queue.job_manager.register_worker()
+            while True:
+                job = await queue.job_manager.fetch_job(["conversations"], queue_worker)
+                if job is None:
+                    await asyncio.sleep(0.025)
+                    continue
+                claimed_jobs.append(job.id)
+                await queue.tasks[job.task_name].func(SimpleNamespace(job=job), **job.task_kwargs)
+                await queue.job_manager.finish_job(job, Status.SUCCEEDED, delete_job=False)
+        else:
+            await real_worker_loop(queue, **(kwargs | {"install_signal_handlers": False, "listen_notify": False,
+                                                      "fetch_job_polling_interval": 0.05, "shutdown_graceful_timeout": 3}))
 
     monkeypatch.setattr(App, "run_worker_async", poll_queue)
     first_request, after_batch = asyncio.Event(), asyncio.Event()
     return_batch, return_response = asyncio.Event(), asyncio.Event()
     next_request, return_report = asyncio.Event(), asyncio.Event()
     requests, replies = [], []
-    blocked_batch = outcome in {"during_batch", "batch_failed", "batch_cancelled", "batch_without_supplement"}
-    tool_release = [Event(), Event()] if blocked_batch else []
-    tool_started = [Event(), Event()] if blocked_batch else []
+    successive = outcome.startswith("successive_")
+    late_first = outcome.startswith("late_")
+    blocked_batch = exit_case or successive or late_first or outcome in {"during_batch", "batch_failed", "batch_cancelled"}
+    tool_release = [Event() for _ in range(4 if successive else 2)] if blocked_batch else []
+    tool_started = [Event() for _ in tool_release]
     if blocked_batch:
         def read_context_stub(_pool, _conversation_id, _message_id, offset):
             tool_started[offset].set()
@@ -220,18 +241,12 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert await asyncio.to_thread(tool_started[0].wait, 5)
                     assert len(requests) == 2
 
-                if outcome == "batch_without_supplement":
+                if late_first:
                     for release in tool_release:
                         release.set()
                     await after_batch.wait()
-                    assert send("A first supplement after model admission").status_code == 409
                     assert history()["supplements"] == []
-                    replies.append(_reply(report))
-                    return_response.set()
-                    final = await delivered()
-                    assert final["turns"][-1]["result_type"] == "report"
-                    assert len(requests) == 3 and not replies
-                    return
+                    assert not any(message.get("content") == supplement for message in requests[2]["messages"])
 
                 submission = str(uuid4())
                 accepted = send(supplement, submission)
@@ -252,12 +267,58 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 )
                 assert [(item["role"], item["content"]) for item in pending["messages"][-1:]] == [("user", supplement)]
 
-                if outcome in {"early_answer", "early_question"}:
+                if exit_case:
+                    # Without a supported recovery frontier, exit fails rather
+                    # than replaying the in-progress canonical continuation.
+                    if outcome == "exit_after_inclusion":
+                        for release in tool_release:
+                            release.set()
+                        await after_batch.wait()
+                        replies.append(_tools(("after-inclusion", "read_context_message", {
+                            "message_id": first.json()["user_message_id"], "offset": 0,
+                        })))
+                        return_response.set()
+                        await next_request.wait()
+                        assert history()["supplements"][0]["status"] == "included"
+                        late_receipt = send("Included first, but this one never reached another request.")
+                        assert late_receipt.status_code == 202, late_receipt.text
+                    # Stop the in-process job without a business terminal
+                    # write. The only simulated fact is confirmed process exit.
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await consumer
+                    with delivery_db.connection() as conn:
+                        owner = conn.execute("SELECT worker_run_id FROM turns WHERE id=%s", (turn["id"],)).fetchone()
+                        conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=74 WHERE id=%s", (owner["worker_run_id"],))
+                    await supervisor.reconcile(settings, delivery_db, owner["worker_run_id"])
+                    final = history()
+                    assert final["turns"][-1]["error_code"] == "execution_interrupted"
+                    assert final["turns"][-1]["assistant_message_id"] is None
+                    assert final["active_investigation"] == investigation
+                    unresolved = final["supplements"][-1]
+                    assert (unresolved["status"], unresolved["status_reason"], unresolved["inclusion_model_round"]) == (
+                        "not_included", "execution_interrupted", None,
+                    )
+                    if outcome == "exit_after_inclusion":
+                        assert final["supplements"][0]["status"] == "included"
+                        assert len(final["supplements"]) == 2
+                        assert len(requests) == 4
+                    else:
+                        assert len(final["supplements"]) == 1 and len(requests) == 2
+                    assert send(supplement, submission).json() == receipt
+                    queue, _, _ = create_queue(settings)
+                    async with queue.open_async():
+                        assert not await queue.job_manager.list_jobs_async(queue="conversations", status="todo")
+                        failed_job, = await queue.job_manager.list_jobs_async(queue="conversations", status="failed")
+                    assert len(claimed_jobs) == 2 and failed_job.id == claimed_jobs[-1]
+                    return
+
+                if outcome in {"early_answer", "early_question", "late_early_answer", "late_early_question"}:
                     stale = "Stale: this response cannot reflect the newly accepted supplement."
-                    replies.append(_reply(stale) if outcome == "early_answer" else _tools((
+                    replies.append(_reply(stale) if outcome.endswith("answer") else _tools((
                         "stale-question", "ask_user", {"question": stale, "missing_information_significance": "Scope"},
                     )))
-                    return_batch.set()
+                    (return_response if late_first else return_batch).set()
                     final = await delivered()
                     assert final["turns"][-1]["status"] == "failed"
                     assert final["turns"][-1]["error_code"] == "supplement_no_normal_model_turn"
@@ -268,8 +329,26 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert (non_included["status"], non_included["inclusion_model_round"], non_included["status_reason"]) == (
                         "not_included", None, "supplement_no_normal_model_turn",
                     )
-                    assert len(requests) == 2 and not replies
+                    assert len(requests) == (3 if late_first else 2) and not replies
                     assert send(supplement, submission).json() == receipt
+                    return
+
+                if late_first:
+                    replies.append(_tools(("late-read", "read_context_message", {
+                        "message_id": first.json()["user_message_id"], "offset": 0,
+                    })))
+                    return_response.set()
+                    await next_request.wait()
+                    assert requests[3]["messages"][-2]["tool_call_id"] == "late-read"
+                    assert requests[3]["messages"][-1] == {"role": "user", "content": supplement}
+                    assert history()["supplements"] == pending["supplements"]
+                    replies.append(_reply(report))
+                    return_report.set()
+                    final = await delivered()
+                    assert final["turns"][-1]["result_type"] == "report"
+                    included, = final["supplements"]
+                    assert (included["status"], included["inclusion_model_round"]) == ("included", 3)
+                    assert len(requests) == 4 and not replies
                     return
 
                 if blocked_batch:
@@ -308,7 +387,7 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 await after_batch.wait()
                 wire = requests[2]["messages"]
                 assert [message.get("tool_call_id") for message in wire[-3:-1]] == ["first-read", "second-read"]
-                if outcome == "during_batch":
+                if outcome == "during_batch" or successive:
                     assert [json.loads(message["content"])["content"] for message in wire[-3:-1]] == [
                         "Read-only result 0", "Read-only result 1",
                     ]
@@ -319,6 +398,95 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                 frozen = history()
                 assert frozen["supplements"][0]["status"] == "pending_supplement"
                 assert send("A late supplement in the second request").status_code == 409
+                if successive:
+                    later_batch = [
+                        ("later-first", "read_context_message", {"message_id": first.json()["user_message_id"], "offset": 2}),
+                        ("later-last", "read_context_message", {"message_id": first.json()["user_message_id"], "offset": 3}),
+                    ]
+                    replies.append(_tools(*later_batch))
+                    return_response.set()
+                    assert await asyncio.to_thread(tool_started[2].wait, 5)
+                    first_included, = history()["supplements"]
+                    assert (first_included["status"], first_included["inclusion_model_round"]) == ("included", 2)
+                    later = "  Second supplement: only checkout-east was affected.  "
+                    later_submission = str(uuid4())
+                    accepted_later = send(later, later_submission)
+                    assert accepted_later.status_code == 202, accepted_later.text
+                    later_receipt = accepted_later.json()
+                    assert later_receipt == {**receipt, "user_message_id": later_receipt["user_message_id"]}
+                    assert later_receipt["user_message_id"] != receipt["user_message_id"]
+                    assert send(supplement, submission).json() == receipt
+                    assert send(later, later_submission).json() == later_receipt
+                    assert send(later + "!", later_submission).status_code == 409
+                    assert send("No third supplement while the second is pending").status_code == 409
+                    admitted = history()
+                    assert admitted["supplements"][0] == first_included
+                    assert admitted["supplements"][1]["status"] == "pending_supplement"
+                    assert admitted["messages"][-1]["content"] == later
+                    assert len(admitted["turns"]) == 2
+                    assert len(requests) == 3
+                    tool_release[2].set()
+                    assert await asyncio.to_thread(tool_started[3].wait, 5)
+                    assert len(requests) == 3
+                    tool_release[3].set()
+                    await next_request.wait()
+                    wire = requests[3]["messages"]
+                    assert [message.get("tool_call_id") for message in wire[-3:-1]] == ["later-first", "later-last"]
+                    assert wire[-1] == {"role": "user", "content": later}
+                    assert [message["content"] for message in wire if message["role"] == "user"] == [
+                        *[message["content"] for message in requests[2]["messages"] if message["role"] == "user"], later,
+                    ]
+                    assert history()["supplements"] == admitted["supplements"]
+                    if outcome == "successive_then_unusable":
+                        replies.append(_reply(""))
+                        return_report.set()
+                        failed = await delivered()
+                        assert failed["turns"][-1]["status"] == "failed"
+                        assert failed["turns"][-1]["error_code"] == "supplement_response_unusable"
+                        assert failed["turns"][-1]["can_retry"] is False
+                        retry_url = f"{url}/turns/{turn['id']}/retry"
+                        assert client.post(retry_url, json={"submission_id": str(uuid4())}).status_code == 409
+                        assert failed["messages"] == admitted["messages"]
+                        assert failed["active_investigation"] == investigation
+                        first_final, later_final = failed["supplements"]
+                        assert first_final == first_included
+                        assert (later_final["status"], later_final["status_reason"], later_final["inclusion_model_round"]) == (
+                            "not_included", "supplement_response_unusable", None,
+                        )
+                        assert send(supplement, submission).json() == receipt
+                        assert send(later, later_submission).json() == later_receipt
+                        assert len(requests) == 4 and not replies
+
+                        # A new ordinary Turn can see the included dialogue,
+                        # never the unresolved or explicitly excluded input.
+                        replies.append(_reply("A new ordinary answer."))
+                        follow_up = send("Continue with what was actually processed.")
+                        assert follow_up.status_code == 202 and follow_up.json()["status"] == "queued"
+                        continued = await delivered()
+                        assert len(continued["turns"]) == 3
+                        user_dialogue = [message["content"] for message in requests[-1]["messages"] if message["role"] == "user"]
+                        assert user_dialogue.count(supplement) == 1 and later not in user_dialogue
+                        assert len(requests) == 5 and not replies
+                        return
+                    replies.append(provider_reply(_reply(report)))
+                    return_report.set()
+                    final = await delivered()
+                    assert len(final["turns"]) == 2
+                    assert final["turns"][-1]["id"] == turn["id"]
+                    assert final["turns"][-1]["result_type"] == "report"
+                    assert final["active_investigation"] == {**investigation, "status": "completed"}
+                    first_final, later_final = final["supplements"]
+                    assert first_final == first_included
+                    assert (later_final["user_message_id"], later_final["status"], later_final["inclusion_model_round"]) == (
+                        later_receipt["user_message_id"], "included", 3,
+                    )
+                    assert final["messages"][-1]["content"] == report.replace(secret, "[REDACTED]")
+                    assert len(requests) == 4 and not replies
+                    assert_durable_receipt(later_receipt, "stop", {
+                        "role": "assistant", "content": report.replace(secret, "[REDACTED]"),
+                    })
+                    return
+
                 if outcome in {"cancel_turn", "cancel_investigation"}:
                     cancel_path = (f"{url}/turns/{turn['id']}/cancel" if outcome == "cancel_turn" else
                                    f"/api/investigations/{investigation['id']}/cancel")
@@ -374,7 +542,6 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                     assert interim["cursor"] != frozen["cursor"]
                     assert sum(message.get("content") == supplement for message in requests[3]["messages"]) == 1
                     assert json.loads(requests[3]["messages"][-1]["content"])["content"] == supplement
-                    assert send("An out-of-window supplement after inclusion").status_code == 409
                     created_change = await first_supplement_change(before["cursor"], "supplement.created")
                     settled_change = await first_supplement_change(frozen["cursor"], "supplement.updated")
                     for change in (created_change, settled_change):
