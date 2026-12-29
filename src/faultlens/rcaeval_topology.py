@@ -45,7 +45,7 @@ def capture_refresh_artifacts(*, pool: Any, settings: Any,
         with pool.connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM topology_observations o WHERE evidence_id=%s AND source='tempo' "
-                "AND to_jsonb(o)->>'turn_topology_batch_id' IS NULL ORDER BY id",
+                "AND o.turn_topology_batch_id IS NULL ORDER BY id",
                 (evidence_uuid,),
             ).fetchall()
         if len(rows) != 1:

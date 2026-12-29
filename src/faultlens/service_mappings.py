@@ -242,9 +242,9 @@ def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
     rows = conn.execute(
         """SELECT m.id,m.service,m.connection_id,m.scope,m.source,m.query_identifier,m.status,m.evidence_id,
                   m.evidence_source,m.evidence_target,m.evidence_scope,m.evidence_investigation_id,
-                  m.observed_at,m.uncertainty,m.version,m.recorded_at
+                  m.observed_at,m.uncertainty,m.version,m.recorded_at,m.evidence_turn_id
            FROM service_mapping_versions m WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s
-           AND to_jsonb(m)->>'turn_topology_batch_id' IS NULL ORDER BY recorded_at DESC,id LIMIT %s""",
+           AND m.turn_topology_batch_id IS NULL ORDER BY recorded_at DESC,id LIMIT %s""",
         (connection_id, scope, limit),
     ).fetchall()
     return [dict(row) for row in rows]

@@ -49,7 +49,7 @@ def query_observations(conn: Any, *, connection_id: str, scope: str | None, limi
         "(EXISTS(SELECT 1 FROM investigation_evidence e WHERE e.id=o.evidence_id) "
         "OR EXISTS(SELECT 1 FROM topology_refresh_evidence r WHERE r.id=o.evidence_id)) AS evidence_available "
         "FROM topology_observations o WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s "
-        "AND to_jsonb(o)->>'turn_topology_batch_id' IS NULL "
+        "AND o.turn_topology_batch_id IS NULL "
         "ORDER BY recorded_at DESC,id LIMIT %s", (connection_id, scope, limit)).fetchall()
     return [dict(row, absence="unknown") for row in rows]
 

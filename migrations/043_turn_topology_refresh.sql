@@ -1,4 +1,4 @@
--- Pending canonical Turn topology schema. Wire into migration packaging only once #74 is integrated.
+-- Keep canonical background derivation distinct from legacy refresh and Agent mapping history.
 CREATE TABLE turn_topology_batches (
     id uuid PRIMARY KEY,
     conversation_id uuid NOT NULL,
@@ -22,5 +22,5 @@ CREATE INDEX topology_observations_turn_batch ON topology_observations(turn_topo
 ALTER TABLE service_mapping_versions
     ADD COLUMN turn_topology_batch_id uuid REFERENCES turn_topology_batches(id),
     ADD CONSTRAINT service_mapping_turn_candidate CHECK (
-        turn_topology_batch_id IS NULL OR (status='candidate' AND scope IS NULL AND evidence_id IS NOT NULL)
+        turn_topology_batch_id IS NULL OR (status='candidate' AND evidence_turn_id IS NOT NULL)
     );
