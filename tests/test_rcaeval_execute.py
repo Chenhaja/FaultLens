@@ -1,8 +1,12 @@
-"""Evaluator runner seam: migrated PostgreSQL, in-process authenticated reads, no native child."""
+"""Evaluator submission and supervised execution through authenticated status reads."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -12,10 +16,14 @@ import psycopg
 from psycopg import sql
 import pytest
 
+from test_conversation_http import Harness, app
+from test_rcaeval_worker import decision_limit_replies, reply
 from faultlens import investigations, migrate, rcaeval_execute
 from faultlens.api import create_app
 from faultlens.config import Settings
+from faultlens.investigations import SUBMIT_REPORT_TOOL
 from faultlens.queue import create_queue
+from faultlens.rcaeval_reader import BENCHMARK_TOOL_NAMES
 from faultlens.rcaeval_run import EvaluatorRun, record_result
 from faultlens.supervisor import register_worker
 
@@ -107,7 +115,7 @@ def test_runner_creates_and_delivers_case_with_only_authenticated_status_reads(e
         "recovery_status": "unknown", "service_ranking": ["frontend"],
     }
     def child(command, *, env, **_):
-        assert command[-2:] == ["-m", "faultlens.supervisor"]
+        assert command[-2:] == ["-m", "faultlens.rcaeval_supervisor"]
         run = EvaluatorRun.load(env)
         assert run is not None and run.case_id == CASE_ID and run.case_dir == case_dir
         path = f"/api/investigations/{run.investigation_id}"
@@ -216,6 +224,157 @@ def test_runner_does_not_start_when_status_api_cannot_see_the_queued_case(evalua
     with psycopg.connect(settings.dsn) as conn:
         investigation_id, = conn.execute("SELECT id FROM investigations WHERE status='queued'").fetchone()
     assert str(investigation_id) in str(exc.value)
+
+
+def test_native_cli_queues_case_without_post_and_persists_budgeted_report(app: Harness, tmp_path):
+    """One actual CLI invocation with a real status API, queue, and supervised Worker."""
+    exports = tmp_path / "exports"
+    split_path = tmp_path / "split.json"
+    smoke = [CASE_ID, *(f"re2-ob-{index:032x}" for index in range(5))]
+    split_path.write_text(json.dumps({
+        "smoke": smoke, "splits": {"development": smoke, "validation": [], "test": []},
+    }), encoding="utf-8")
+    for index, case_id in enumerate(smoke, 1):
+        case_dir = exports / f"case-{index:02}"
+        case_dir.mkdir(parents=True)
+        (case_dir / "task.json").write_text(json.dumps({
+            "dataset": "re2-ob", "case_id": case_id, "schema_version": 1,
+            "system": "Online Boutique", "inject_time": 1700000000,
+            "standard_window": {"start": 1699999400, "end": 1700000600},
+        }), encoding="utf-8")
+        (case_dir / "metrics.csv").write_text("time,frontend_cpu\n1700000000,1.0\n", encoding="utf-8")
+    app.env.update(
+        FAULTLENS_API_USERNAME=app.env["FAULTLENS_AUTH_USER"],
+        FAULTLENS_API_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"],
+        FAULTLENS_MAX_INPUT_TOKENS="16384", FAULTLENS_MODEL_CONTEXT_TOKENS="16512",
+        FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768",
+        NO_PROXY="127.0.0.1,localhost",
+    )
+    # Fail closed on a wrong tool surface; never give a production Worker
+    # further scripted observations, even in a regression.
+    observations = BENCHMARK_TOOL_NAMES | {"submit_report"}
+    unexpected: list[list[str]] = []
+    report = {
+        "coverage": "stub observation", "certainty": "inconclusive", "conclusion": "stub report",
+        "evidence": [], "alternatives": ["not evaluated"], "gaps": ["synthetic telemetry"],
+        "recommendations": ["recheck"], "risks": ["not a live assessment"],
+        "recovery_status": "unknown", "service_ranking": ["frontend"],
+    }
+    counts = decision_limit_replies(app, reply("submit_report", **report))
+    respond = app.reply
+
+    def bounded_reply(body):
+        tools = [tool["function"]["name"] for tool in body.get("tools", [])]
+        if (set(tools) == observations and counts["observations"] < 30
+                or body.get("tools") == [SUBMIT_REPORT_TOOL] and counts["reports"] == 0
+                and counts["observations"] == 30):
+            return respond(body)
+        unexpected.append(tools)
+        return None
+
+    app.reply = bounded_reply
+    app.start()
+    # Keep real validation and execution. Select one already-validated case at
+    # the CLI's dispatch seam rather than changing the supported six-case CLI.
+    cli_source = """
+import os
+import signal
+import subprocess
+import sys
+from faultlens import rcaeval_execute as runner
+
+processes = []
+class TrackedProcess(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        processes.append(self)
+
+execute = runner.execute_cases
+runner.execute_cases = lambda **kwargs: execute(**(kwargs | {'cases': kwargs['cases'][:1]}))
+runner.subprocess.Popen = TrackedProcess
+try:
+    raise SystemExit(runner.main())
+finally:
+    for child in list(processes):
+        if child.poll() is not None:
+            continue
+        if sys.platform == 'win32':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(child.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        else:
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+        child.wait(timeout=10)
+"""
+    # Launch a separate process group so failure cleanup is restricted to this
+    # CLI and its descendants. No monkeypatch of native Supervisor or Worker.
+    with subprocess.Popen([
+        sys.executable, "-s", "-c", cli_source, "--api-url", app.origin,
+        "--split", str(split_path), "--exports", str(exports), "--run-workers",
+        "--exclusive-worker-confirmed",
+    ], cwd=app.tmp, env=app.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, **(
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32"
+            else {"start_new_session": True}
+        ),
+    ) as cli:
+        try:
+            _, stderr = cli.communicate(timeout=70)
+        finally:
+            if cli.poll() is None:
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(cli.pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                else:
+                    os.killpg(cli.pid, signal.SIGKILL)
+    assert cli.returncode == 0 and not unexpected, {
+        "cli_returncode": cli.returncode, "timed_out_waiting_for_worker": "did not finish cleanly" in stderr,
+        "unexpected_tool_names": unexpected, "model_http_calls": len(app.calls), "stub_counts": counts,
+    }
+    assert counts == {"observations": 30, "summaries": 0, "reports": 1}
+    assert len(app.calls) == 31 and not app.reply_overflow
+    assert app.calls[-1]["body"]["tool_choice"] == {"type": "function", "function": {"name": "submit_report"}}
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        (iid, job_id, status, conversation_id, worker_id), = conn.execute(
+            "SELECT id,job_id,status,conversation_id,worker_run_id FROM investigations",
+        ).fetchall()
+        assert (status, conversation_id) == ("completed_inconclusive", None)
+        assert conn.execute(
+            "SELECT id,queue_name,task_name,status,args FROM procrastinate_jobs",
+        ).fetchall() == [(job_id, "investigations", "faultlens.investigate", "succeeded", {"investigation_id": str(iid)})]
+        assert conn.execute(
+            "SELECT id,supervisor_id IS NOT NULL,child_started,exit_code,exited_at IS NOT NULL,"
+            "reconciled_at IS NOT NULL FROM worker_runs",
+        ).fetchall() == [(worker_id, True, True, 0, True, True)]
+        assert conn.execute("SELECT 1 FROM turns").fetchall() == []
+        assert conn.execute("SELECT investigation_id,case_id,prediction FROM rcaeval_predictions").fetchall() == [
+            (iid, CASE_ID, {"case_id": CASE_ID, "ranks": ["frontend"]}),
+        ]
+        (result_iid, result), = conn.execute("SELECT investigation_id,result FROM rcaeval_case_results").fetchall()
+    assert result_iid == iid and result["case_id"] == CASE_ID
+    assert {key: result[key] for key in (
+        "decision_rounds", "budget_model_calls", "total_api_calls", "compaction_calls", "submit_calls",
+        "budget_trigger", "termination_reason", "delivery_status", "cost_status",
+    )} == {
+        "decision_rounds": 30, "budget_model_calls": 31, "total_api_calls": 31, "compaction_calls": 0,
+        "submit_calls": 1, "budget_trigger": "decision_round_limit", "termination_reason": "report_submitted",
+        "delivery_status": "delivered", "cost_status": "unknown",
+    }
+    assert result["model_call_events"][-1]["final_submission"] is True
+    response = app.client.get(f"/api/investigations/{iid}")
+    assert response.status_code == 200 and response.json()["report"] == report
+    # The real API's safe audit events include the method on every request
+    # (even before auth) and the route template/status on successful replies.
+    events = [json.loads(line) for line in (app.tmp / "api-0.log").read_text(encoding="utf-8").splitlines()]
+    starts = [event for event in events if event["event"] == "http_started"]
+    completed = [(event["path"], event["status_code"]) for event in events if event["event"] == "http_completed"]
+    assert ("/api/investigations/references", 200) in completed
+    assert completed.count(("/api/investigations/{investigation_id}", 200)) >= 3
+    assert starts and all(event["method"] == "GET" for event in starts)
+    print("Native evaluator audit: " + json.dumps({
+        "api_gets": len(starts), "api_posts": 0, "loopback_model_requests": len(app.calls),
+        "decision_rounds": result["decision_rounds"], "submit_calls": result["submit_calls"],
+        "compaction_calls": result["compaction_calls"], "worker_exit_code": 0,
+    }, sort_keys=True))
 
 
 def _assert_no_submission(settings):

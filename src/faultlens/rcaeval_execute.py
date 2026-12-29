@@ -181,7 +181,7 @@ def execute_cases(*, api_url: str, cases: list[tuple[str, Path]], split_path: Pa
                    if topology_artifact is not None else {}),
             })
             process = subprocess.Popen(
-                [sys.executable, "-s", "-m", "faultlens.supervisor"],
+                [sys.executable, "-s", "-m", "faultlens.rcaeval_supervisor"],
                 cwd=Path(__file__).resolve().parents[2], env=worker_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
