@@ -220,11 +220,16 @@ def plan_recovery(
         probe = call.tool_name in _ACTIVE_PROBES
         if frontier.proof_id is not None:
             wal_receipt = wal.get(call.call_id)
-            if (wal_receipt is not None and wal_receipt.state == "completed"
-                    and isinstance(wal_receipt.result, dict) and wal_receipt.result.get("status") == "success"
-                    and call.call_id not in domain):
-                # A dangling WAL result must not supply a retained observation.
-                raise RecoveryRefused
+            if wal_receipt is not None and isinstance(wal_receipt.result, dict):
+                if (wal_receipt.state == "failed" and wal_receipt.result ==
+                        {"status": "failed", "error_code": "tool_execution_failed"}):
+                    # The execution path aborts the Turn on this infrastructure
+                    # failure; it is not a domain error the model can act on.
+                    raise RecoveryRefused
+                if (wal_receipt.state == "completed" and wal_receipt.result.get("status") == "success"
+                        and call.call_id not in domain):
+                    # A dangling WAL result must not supply a retained observation.
+                    raise RecoveryRefused
         terminal = [receipt for table in (domain, wal)
                     if (receipt := table.get(call.call_id)) is not None
                     and receipt.state in {"completed", "failed", "unknown"}
