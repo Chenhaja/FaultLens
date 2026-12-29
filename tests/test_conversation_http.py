@@ -1957,6 +1957,54 @@ def test_conversation_turn_rejects_tool_returned_on_final_round_without_compensa
     ]
 
 
+def test_legacy_model_admission_commit_failure_never_sends_request(app: Harness) -> None:
+    """A failed real admission commit must not leave an outbound model task."""
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768")
+    app.replies = []
+    app.start()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("CREATE TABLE legacy_admission_parent (id integer PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE legacy_admission_fail (parent_id integer REFERENCES legacy_admission_parent(id) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+    accepted = app.client.post("/api/investigations", json={"question": "Review scope", "submission_id": str(uuid4())})
+    assert accepted.status_code == 202, accepted.text
+    investigation = accepted.json()["id"]
+
+    app.worker('''
+import psycopg
+from procrastinate import App
+from faultlens import worker
+
+original_execute = psycopg.Connection.execute
+run_worker = App.run_worker_async
+armed = True
+
+def execute(self, query, params=None, **kwargs):
+    global armed
+    result = original_execute(self, query, params, **kwargs)
+    if armed and query == "SELECT status FROM investigations WHERE id=%s AND job_id=%s AND worker_run_id=%s FOR UPDATE":
+        armed = False
+        original_execute(self, "INSERT INTO legacy_admission_fail VALUES (1)")
+    return result
+
+async def drain(self, **kwargs):
+    return await run_worker(self, **dict(kwargs, wait=False))
+
+psycopg.Connection.execute = execute
+App.run_worker_async = drain
+worker.main()
+''')
+    assert app.processes[-1].wait(timeout=35) == 0, app.log_text()
+    detail = app.independent_detail(investigation)
+    assert (detail["status"], detail["failure_code"]) == ("failed", "investigation_execution_failed")
+    assert '"exception_type": "ForeignKeyViolation"' in app.log_text()
+    assert detail["report_id"] is None and not detail["tool_calls"] and not detail["evidence"]
+    assert app.calls == [] and not app.reply_overflow
+
+
 @pytest.mark.parametrize(("name", "arguments", "failure"), [
     ("read_context_message", {"message_id": "archived-original", "offset": 8}, None),
     ("read_context_message", {"message_id": "archived-original", "offset": -1}, "invalid_context_read_arguments"),

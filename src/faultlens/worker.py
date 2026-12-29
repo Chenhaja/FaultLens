@@ -1,7 +1,6 @@
 """独立原生 Worker；执行身份围栏与本机监督退出证明配合。"""
 from __future__ import annotations
 
-from contextlib import suppress
 import asyncio
 import json
 import logging
@@ -16,8 +15,9 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from faultlens import investigations, tcp_tls, http_health
 from faultlens.refresh import LegacyObservationBatch, Source
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
-from faultlens.context import READ_CONTEXT_TOOL, identify_context, protocol_messages
+from faultlens.context import READ_CONTEXT_TOOL, identify_context
 from faultlens.context.legacy_investigation import prepare_historical_topology, prepare_legacy_investigation_request
+from faultlens.legacy_investigation_model import LegacyInvestigationModel
 from faultlens.persistence.postgres.legacy_investigation_history import (
     checkpoint_legacy_investigation_context, load_legacy_investigation_history,
 )
@@ -30,7 +30,7 @@ from faultlens.harness import run_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.config import Settings
 from faultlens.db import create_pool
-from faultlens.model import complete, ModelFailure, validate_response
+from faultlens.model import ModelFailure, complete, validate_response
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.prompt import missing_report_event, request_context_message, runtime_item, split_investigation_context
 from faultlens.tool_pipeline import CallState, ToolCall, execute_batch, execute_call, user_progress
@@ -353,38 +353,7 @@ async def run() -> None:
                 reads = {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}
                 return [tool for tool in toolset if tool["function"]["name"] not in observations - reads]
 
-            async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-                """Admit under the cancellation gate; stop the local HTTP task promptly."""
-                calling: asyncio.Task[dict[str, Any]] | None = None
-                try:
-                    with pool.connection() as conn:
-                        state = conn.execute(
-                            "SELECT status FROM investigations WHERE id=%s AND job_id=%s AND worker_run_id=%s FOR UPDATE",
-                            (identifier, job_id, worker_run_id),
-                        ).fetchone()
-                        if state is None or state["status"] != "running":
-                            raise ModelFailure("investigation_not_running")
-                        calling = asyncio.create_task(complete(settings, candidate, tools=tools))
-                    while True:
-                        done, _ = await asyncio.wait({calling}, timeout=0.05)
-                        if investigations.is_cancelled(pool, identifier):
-                            raise ModelFailure("investigation_cancelled")
-                        if done:
-                            return await calling
-                finally:
-                    if calling is not None:
-                        if not calling.done():
-                            calling.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await calling
-
-            async def summarize_investigation(prompt: list[dict[str, Any]]) -> dict[str, Any]:
-                try:
-                    response = await call_investigation_model(protocol_messages(prompt))
-                    response, _ = policy.process(response)
-                    return validate_response(response)
-                except SensitiveFailure as exc:
-                    raise ModelFailure("sensitive_processing_failed") from exc
+            model = LegacyInvestigationModel(pool, identifier, job_id, worker_run_id, settings, policy, complete)
 
             while True:
                 if investigations.is_cancelled(pool, identifier):
@@ -400,7 +369,7 @@ async def run() -> None:
                         _http_health_authorization_message(pool, identifier, policy),
                     ]
                     prepared_context = await prepare_legacy_investigation_request(
-                        messages, settings=settings, generate=summarize_investigation,
+                        messages, settings=settings, generate=model.summarize,
                         tools=toolset, anchor_message_id=anchor_message_id,
                         request_data=[*snapshots, *topology_data],
                     )
@@ -424,7 +393,7 @@ async def run() -> None:
                         investigations.freeze_supplements, pool, identifier, job_id,
                         supplement_message_ids, supplement_seq, messages,
                     )
-                    response = await call_investigation_model(request_view, tools=toolset)
+                    response = await model.request(request_view, tools=toolset)
                     normal_model_turns += 1
                     if normal_model_turns == 30:
                         toolset = []
