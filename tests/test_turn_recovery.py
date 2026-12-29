@@ -14,10 +14,10 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from faultlens.bootstrap import assemble_claimed_turn
-from faultlens.conversations import history
+from faultlens.conversations import cancel_turn, history
 from faultlens.harness import TurnInput, recover_turn, run_turn
 from faultlens.investigation_view import investigation_view
-from faultlens.investigations import cancel, cleanup_evidence
+from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports
 from faultlens.persistence.postgres.conversation_repository import (
     PostgresConversationRepository, deliver_turn, running_investigation_context,
 )
@@ -310,7 +310,7 @@ def test_later_unrecorded_model_invocation_clears_an_older_proven_batch(delivery
 
 @pytest.mark.parametrize("conflict", [
     "arguments", "order", "selection", "recovery-selection", "deleted-with-end", "deleted-without-end", "expired", "owner",
-    "recovery-connection", "egress-denied", "evidence-connection", "evidence-duration",
+    "recovery-connection", "egress-denied", "evidence-connection", "evidence-duration", "expired-after-load",
     "retired-before-load", "retired-during-requery",
 ])
 def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monkeypatch, _local_tokenizer, conflict):
@@ -377,6 +377,17 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
             conn.execute("UPDATE turn_evidence SET query_duration_ms=query_duration_ms+1 WHERE turn_id=%s", (original[1],))
     elif conflict == "retired-before-load":
         cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+    elif conflict == "expired-after-load":
+        load = PostgresTurnRecovery.load
+
+        async def expire_after_load(self):
+            snapshot = await load(self)
+            assert snapshot.frontier is not None
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE turn_evidence SET executed_at=now()-interval '31 days' WHERE turn_id=%s", (original[1],))
+            return snapshot
+
+        monkeypatch.setattr(PostgresTurnRecovery, "load", expire_after_load)
 
     rereads = []
 
@@ -399,6 +410,94 @@ def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monk
     after = history(delivery_db, original[0])["turns"][-1]
     assert after["id"] == original[1] and after["assistant_message_id"] is None
     assert after["status"] == ("running" if conflict == "owner" else "failed")
+
+
+@pytest.mark.parametrize("imported", ["formal", "reference", "summary"])
+def test_recovery_refuses_a_batch_that_saw_independently_retained_context(delivery_db, monkeypatch, _local_tokenizer, imported):
+    report = "A retained report not safe to reuse without checking availability."
+    conversation, _, seed = _seed_turn(delivery_db)
+    source = deliver_turn(delivery_db, conversation, seed, [], AgentRunResult(AgentRunStatus.REPORT, report=report))
+    original = _claimed_turn(delivery_db, None, model_turn=0, conversation_id=conversation if imported == "formal" else None)
+    with delivery_db.connection() as conn:
+        if imported == "reference":
+            conn.execute(
+                "INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) "
+                "SELECT user_message_id,conversation_id,%s FROM turns WHERE id=%s", (source, original[1]),
+            )
+        elif imported == "summary":
+            conn.execute("UPDATE conversations SET context_summary=%s WHERE id=%s", (Jsonb({"content": report}), original[0]))
+    _metric_transport(monkeypatch, lambda request: httpx.Response(200, json={"status": "success", "data": []}))
+
+    async def initial(_settings, messages, *, tools):
+        assert report in json.dumps(messages)
+        return _tool_response(_request("retained", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    wal = turn.tool_wal
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            assert event.result["status"] == "success"
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    cleanup_reports(delivery_db, 31_536_000, 0)
+    replacement = _replace_owner(delivery_db, original)
+
+    async def forbidden(*args):
+        pytest.fail("recovery from this batch could replay retired report material")
+
+    result, _ = _recover(delivery_db, replacement, forbidden, replay_read_only={"prometheus_query": forbidden})
+    assert result.error_code == "turn_recovery_unproven"
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "failed"])
+def test_turn_settlement_discards_partial_frontier_not_the_committed_observation(
+    delivery_db, monkeypatch, _local_tokenizer, terminal,
+):
+    _metric_transport(monkeypatch, lambda request: httpx.Response(200, json={"status": "success", "data": []}))
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+    conversation, turn_id, _, worker = original
+
+    # The fresh claim must not depend on a timed frontier write/read before the
+    # first model invocation; after proof exists, that write can no longer run.
+    async def unexpected_initial_invalidate(self):
+        pytest.fail("a claim with no stored frontier should not invalidate before its first request")
+
+    monkeypatch.setattr(PostgresTurnRecovery, "invalidate", unexpected_initial_invalidate)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("committed", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    wal = turn.tool_wal
+
+    async def settle(event):
+        if event.kind is ToolWalEventKind.END:
+            assert event.result["status"] == "success"
+            if terminal == "cancelled":
+                assert cancel_turn(delivery_db, conversation, turn_id)["status"] == "cancelling"
+            # Simulate final Worker/supervisor settlement via the SQL both use,
+            # without starting a Worker, supervisor, or native API.
+            with delivery_db.connection() as conn:
+                if terminal == "failed":
+                    conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',"
+                                 "error_message='stub interrupted' WHERE id=%s AND worker_run_id=%s", (turn_id, worker))
+                else:
+                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND worker_run_id=%s", (turn_id, worker))
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = settle
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    assert _row(delivery_db, "SELECT status,recovery_frontier,turn_checkpoint FROM turns WHERE id=%s", (turn_id,)) == {
+        "status": terminal, "recovery_frontier": None, "turn_checkpoint": None,
+    }
+    assert _row(delivery_db, "SELECT count(*) AS n FROM turn_evidence WHERE turn_id=%s", (turn_id,))["n"] == 1
 
 
 def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(delivery_db):

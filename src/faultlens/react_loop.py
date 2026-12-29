@@ -150,7 +150,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             if finish == "tool_calls":
                 raw_calls = message.get("tool_calls")
-                if not isinstance(raw_calls, list) or runtime.execute_tool is None:
+                execute_tool = runtime.execute_tool
+                if not isinstance(raw_calls, list) or execute_tool is None:
                     return run_result(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
                 parsed_calls: list[ToolCall] = []
                 for raw_call in raw_calls:
@@ -175,7 +176,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     if runtime.worker_run_id is not None:
                         spec["identity"] = call.identity
                     try:
-                        result = await runtime.execute_tool(spec)
+                        result = await execute_tool(spec)
                     except Exception:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
