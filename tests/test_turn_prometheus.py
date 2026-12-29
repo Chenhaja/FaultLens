@@ -14,6 +14,7 @@ import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
 
 from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
@@ -22,7 +23,8 @@ from faultlens.conversations import cancel_turn, history
 from faultlens.harness import run_turn
 from faultlens.investigation_view import canonical_investigation_detail
 from faultlens.model import ModelFailure
-from faultlens.react_loop import AgentRunStatus
+from faultlens.persistence.postgres.conversation_repository import deliver_turn
+from faultlens.react_loop import AgentRunResult, AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
 from faultlens.tool_pipeline import ToolWalEventKind
@@ -271,6 +273,115 @@ def _reject_evidence_insert(pool):
         """)
 
 
+def test_authenticated_investigation_evidence_only_reads_retained_linked_snapshots(
+    delivery_db, prometheus, evidence_tokenizer, monkeypatch,
+):
+    prometheus.payload = {"status": "success", "data": {"resultType": "matrix", "result": [
+        {"metric": {"job": "api", "private_field": "capture-secret", "label": "read-secret"},
+         "values": [[1700000000, "42"]]},
+    ]}, "warnings": ["read-secret"]}
+    selector = 'up{job="selector-marker"}'
+    turn, result, requests = _run_batch(
+        delivery_db, _batch(("observe", "prometheus_query", {**QUERY, "query": selector})),
+        prometheus_url=prometheus.url, token_counter=evidence_tokenizer, model_name="deepseek-flash",
+    )
+    assert result.status is AgentRunStatus.REPORT
+    observed = dict(_tool_results(requests[1][0]))["observe"]
+    evidence_id, = observed["evidence_ids"]
+    delivered, = history(delivery_db, UUID(turn.conversation_id))["turns"]
+    investigation_id = delivered["investigation_id"]
+    conversation = UUID(turn.conversation_id)
+    _, unlinked_message, unlinked = _seed_turn(delivery_db, conversation)
+    deliver_turn(delivery_db, conversation, unlinked, [], AgentRunResult(AgentRunStatus.NONE, report="Ordinary answer"))
+    foreign_conversation, _, foreign = _seed_turn(delivery_db)
+    # Even a public report in another Investigation does not authorize the same ID here.
+    foreign_investigation = deliver_turn(delivery_db, foreign_conversation, foreign, [],
+                                         AgentRunResult(AgentRunStatus.REPORT, report="Other report"))
+    _, _, legacy_followup = _seed_turn(delivery_db, conversation)
+    legacy, legacy_call, legacy_id = uuid4(), uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO investigations(id,turn_id,conversation_id,source_message_id,source_turn_id,status,model_context) "
+                     "VALUES (%s,%s,%s,%s,%s,'running','[]')",
+                     (legacy, unlinked, turn.conversation_id, unlinked_message, unlinked))
+        # A later link does not make a legacy Investigation's origin canonical.
+        conn.execute("INSERT INTO investigation_turns(investigation_id,conversation_id,turn_id,result_type) "
+                     "VALUES (%s,%s,%s,'failed')", (legacy, turn.conversation_id, legacy_followup))
+        conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                     "VALUES (%s,%s,'legacy','query','{}','succeeded','{}')", (legacy_call, legacy))
+        conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,query,completeness,value) "
+                     "VALUES (%s,%s,%s,'prometheus','legacy-target','legacy-query','complete',%s)",
+                     (legacy_id, legacy, legacy_call, Jsonb({"legacy": "unchanged"})))
+        other_ids = [uuid4() for _ in range(5)]
+        for other_id, owner, source, target in zip(
+            other_ids, (unlinked, foreign, legacy_followup, UUID(turn.turn_id), UUID(turn.turn_id)),
+            ("prometheus", "prometheus", "prometheus", "http_health", "prometheus"),
+            ("query", "query", "query", "health", "internal-record"), strict=True,
+        ):
+            conn.execute("INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,completeness,value) "
+                         "SELECT %s,conversation_id,id,1,'internal',%s,%s,'complete',%s FROM turns WHERE id=%s",
+                         (other_id, source, target, Jsonb({"status": "success", "data": ["other evidence"]}), owner))
+
+    settings = SimpleNamespace(
+        dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture", origins=("http://testserver",),
+        model_key="", sensitive_secrets=("read-secret",), sensitive_fields=("private_field",), sensitive_patterns=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
+    )
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    root = f"/api/investigations/{investigation_id}"
+    endpoint = f"{root}/evidence/{evidence_id}"
+    with TestClient(create_app()) as client:
+        assert [client.get(path).status_code for path in (root, f"{root}/evidence", endpoint)] == [401, 401, 401]
+        client.auth = (settings.auth_user, settings.auth_password)
+        response = client.get(root)
+        assert response.status_code == 200
+        index = client.get(f"{root}/evidence")
+        assert index.status_code == 200
+        assert response.json()["evidence"] == index.json()["evidence"]
+        card, = index.json()["evidence"]
+        assert card["id"] == evidence_id and card["source"] == "prometheus" and card["target"] == "query"
+        assert card["available"] is True and card["unavailable_reason"] is None
+        assert card["query"] is None and card["warnings"] == ["[REDACTED]"] and "value" not in card
+
+        snapshot = client.get(endpoint)
+        assert snapshot.status_code == 200
+        body = snapshot.json()
+        assert set(body) == set(card) - {"available", "unavailable_reason"} | {"investigation_id", "value"}
+        assert body["value"]["data"]["result"] == [{
+            "metric": {"job": "api", "private_field": "[REDACTED]", "label": "[REDACTED]"},
+            "values": [[1700000000, "42"]],
+        }]
+        for forbidden in (selector, "selector-marker", "capture-secret", "read-secret", prometheus.url,
+                          "connection_id", "recovery_receipt", "call_id"):
+            assert forbidden not in snapshot.text
+        for other_id in other_ids:
+            assert client.get(f"{root}/evidence/{other_id}").status_code == 404
+        assert client.get(f"/api/investigations/{foreign_investigation}/evidence/{evidence_id}").status_code == 404
+        legacy_path = f"/api/investigations/{legacy}/evidence"
+        assert [item["id"] for item in client.get(legacy_path).json()["evidence"]] == [str(legacy_id)]
+        assert client.get(f"{legacy_path}/{other_ids[2]}").status_code == 404
+        old = client.get(f"{legacy_path}/{legacy_id}").json()
+        assert old["query"] == "legacy-query" and old["value"] == {"legacy": "unchanged"}
+
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET executed_at=now()-interval '2 hours' WHERE id=%s", (evidence_id,))
+        expired = client.get(endpoint)
+        assert expired.status_code == 410 and expired.json() == {"detail": "证据已清理：超过配置保留期限"}
+        with delivery_db.connection() as conn:
+            # The durable retirement still applies if the configured age limit grows.
+            conn.execute("UPDATE turn_evidence SET executed_at=now() WHERE id=%s", (evidence_id,))
+            conn.execute("INSERT INTO turn_evidence_retired(id,reason) VALUES (%s,'capacity') "
+                         "ON CONFLICT (id) DO UPDATE SET reason=excluded.reason", (evidence_id,))
+        retired = client.get(endpoint)
+        assert retired.status_code == 410 and retired.json() == {"detail": "证据已清理：超过配置保留容量"}
+        tombstone, = client.get(root).json()["evidence"]
+        assert tombstone["id"] == evidence_id and tombstone["source"] is None and tombstone["warnings"] == []
+        assert tombstone["available"] is False and tombstone["unavailable_reason"] == "capacity"
+        assert client.get(f"/api/investigations/{foreign_investigation}/evidence/{evidence_id}").status_code == 404
+        assert body["value"]["data"]["result"][0]["values"][0][1] not in retired.text
+    assert len(prometheus.calls) == 1 and len(requests) == 2
+
+
 def test_claimed_snapshot_write_failure_is_live_only_and_preserves_sibling_report(
     delivery_db, prometheus, evidence_tokenizer, monkeypatch,
 ):
@@ -348,7 +459,9 @@ def test_claimed_snapshot_write_failure_is_live_only_and_preserves_sibling_repor
         assert response.status_code == 200
         investigation = response.json()
     assert investigation["report"] == past["messages"][-1]["content"] == report
-    assert investigation["evidence"] == [] and checkpoint["recovery_frontier"] is None
+    retained, = investigation["evidence"]
+    assert retained["id"] == retained_id and retained["target"] == "label_names" and retained["available"]
+    assert checkpoint["recovery_frontier"] is None
     assert marker not in json.dumps([wal, checkpoint, past, investigation], default=str)
 
 
@@ -560,7 +673,8 @@ def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(de
     delivered, = history(delivery_db, UUID(turn.conversation_id))["turns"]
     detail = canonical_investigation_detail(delivery_db, delivered["investigation_id"])
     assert detail["report"] == REPORT["choices"][0]["message"]["content"]
-    assert detail["evidence"] == []
+    card, = detail["evidence"]
+    assert str(card["id"]) == evidence_id and card["target"] == "series" and card["available"]
     call, = detail["tool_calls"]
     assert isinstance(call["id"], UUID)
     assert call == {"id": call["id"], "tool_name": "prometheus_discover", "model_turn": 1,
