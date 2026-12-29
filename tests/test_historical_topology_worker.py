@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import psycopg
 from psycopg.rows import dict_row
+import pytest
 
 from faultlens.service_mappings import append_mapping
 from faultlens.topology import append_trace_observation
@@ -28,7 +29,6 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
             FAULTLENS_MAX_RESPONSE_BYTES="32768",
         )
         app.replies = [
-            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "Why is checkout slow? CURRENT_ANSWER_SENTINEL", "scope": "checkout only"})}}]}}]},
             {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({"coverage": "historical context only", "certainty": "inconclusive", "conclusion": "Current relationship not yet verified", "evidence": [], "alternatives": ["other causes"], "gaps": ["need current trace"], "recommendations": ["read current trace within checkout scope"], "risks": ["historical topology is not current evidence"], "recovery_status": "not verified"})}}]}}]},
         ]
         app.start()
@@ -53,11 +53,12 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
             assert any(row["status"] == "verified" and row["query_identifier"] == "trace-1"
                        and row["connection_id"] == fixture.url and row["scope"] is None
                        and row["evidence_id"] == evidence_id for row in saved_mappings), saved_mappings
+        accepted = app.client.post("/api/investigations", json={
+            "submission_id": str(uuid4()), "question": "Why is checkout slow? CURRENT_ANSWER_SENTINEL", "reference_ids": [],
+        })
+        assert accepted.status_code == 202, accepted.text
+        investigation_id = accepted.json()["id"]
         app.worker()
-        conversation = app.create()
-        assert app.send(conversation, "Why is checkout slow? CURRENT_ANSWER_SENTINEL").status_code == 202
-        history = app.history(conversation, "handed_off")
-        investigation_id = history["turns"][0]["investigation_id"]
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -65,7 +66,8 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
                 break
             threading.Event().wait(0.05)
         assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\n" + app.log_text()
-        snapshots = runtime_items(app.calls[1]["body"], "historical_topology")
+        request, = app.calls
+        snapshots = runtime_items(request["body"], "historical_topology")
         assert len(snapshots) == 1
         snapshot = snapshots[0]
         assert snapshot["source"] == "topology_observations_and_service_mappings"
@@ -79,6 +81,73 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
         assert "CURRENT_ANSWER_SENTINEL" not in json.dumps(snapshot)
         assert fixture.calls == []
         assert not app.reply_overflow
+    finally:
+        fixture.close()
+        app.close()
+
+
+@pytest.mark.parametrize("limit", [None, "bytes", "tokens"], ids=["included", "byte-limit", "token-limit"])
+def test_conversation_turn_uses_verified_service_mappings_as_context_only(tmp_path: Any, limit: str | None) -> None:
+    app = Harness(tmp_path)
+    fixture = TempoFixture()
+    try:
+        app.env.update(
+            FAULTLENS_TEMPO_URL=fixture.url,
+            FAULTLENS_MAX_INPUT_TOKENS="4096",
+            FAULTLENS_MODEL_CONTEXT_TOKENS="4224",
+            FAULTLENS_MAX_CONTEXT_BYTES="16384",
+        )
+        if limit == "bytes":
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "4096"
+        elif limit == "tokens":
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1024"
+        uncertainty = "historical <snapshot> PRIVATE-789" if limit is None else "unfit-mapping " * 650
+        app.start()
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
+            evidence_id = save_evidence(conn, trace_payload())
+            for service, connection, scope in (
+                ("checkout", fixture.url, None),
+                ("different-scope-sentinel", fixture.url, "production"),
+                ("unconfigured-connection-sentinel", "http://other-tempo.test", None),
+            ):
+                append_mapping(
+                    conn, service=service, connection_id=connection, scope=scope,
+                    source="tempo", query_identifier="trace-1", status="verified",
+                    evidence_id=evidence_id, uncertainty=uncertainty,
+                )
+            append_mapping(
+                conn, service="candidate-only-sentinel", connection_id=fixture.url, scope=None,
+                source="tempo", query_identifier="not verified", status="candidate",
+                evidence_id=None, uncertainty="unverified",
+            )
+        conversation = app.create()
+        assert app.send(conversation, "What is the historical identifier for checkout?").status_code == 202
+        app.worker()
+        history = app.history(conversation, "succeeded")
+        assert history["active_investigation"] is None
+        request, = app.calls
+        body = request["body"]
+        items = runtime_items(body, "verified_service_mappings")
+        if limit is None:
+            item, = items
+            mapping, = item["data"]
+            assert mapping == {
+                "service": "checkout", "connection_id": fixture.url, "scope": None,
+                "source": "tempo", "query_identifier": "trace-1", "status": "verified",
+                "evidence_id": str(evidence_id), "recorded_at": mapping["recorded_at"],
+                "uncertainty": "historical <snapshot> [REDACTED]",
+            }
+        else:
+            assert items == []
+            assert body["messages"][-1]["content"] == "What is the historical identifier for checkout?"
+        prompt = json.dumps(body, ensure_ascii=False)
+        for excluded in ("different-scope-sentinel", "unconfigured-connection-sentinel",
+                         "candidate-only-sentinel", "PRIVATE-789", "<snapshot>"):
+            assert excluded not in prompt
+        assert not any("trace-1" in msg["content"] for msg in body["messages"] if msg["role"] == "system")
+        assert not runtime_items(body, "tcp_tls_authorizations")
+        assert not runtime_items(body, "http_health_authorizations")
+        assert fixture.calls == [] and not app.reply_overflow
     finally:
         fixture.close()
         app.close()

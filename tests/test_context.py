@@ -12,6 +12,36 @@ import pytest
 from faultlens.context import compact_messages, identify_context, prepare_context, protocol_messages
 
 
+def test_service_mappings_yield_budget_to_current_tool_results() -> None:
+    from faultlens.context.request import fit_optional_service_mappings
+    from faultlens.prompt import request_context_message, runtime_item
+
+    settings = SimpleNamespace(
+        model_name="fixture-model", thinking="disabled", max_output_tokens=128,
+        max_context=4096, max_input_tokens=100, token_reserve=10,
+        token_counter=SimpleNamespace(estimate=lambda payload: 95 if any(
+            "verified_service_mappings" in message["content"] for message in payload["messages"]
+        ) else 70),
+    )
+    reference = runtime_item("referenced_reports", "explicit_reference", ["Historical report"])
+    mapping = runtime_item("verified_service_mappings", "service_mapping_history", [{"service": "checkout"}])
+    current_observation = {"role": "tool", "tool_call_id": "current", "content": "Fresh material"}
+    messages = [
+        {"role": "system", "content": "Write a report."},
+        request_context_message([reference, mapping]),
+        {"role": "user", "content": "What changed?"},
+        current_observation,
+    ]
+    original = deepcopy(messages)
+
+    projected = fit_optional_service_mappings(settings, messages, [])
+
+    assert projected[0] == messages[0]
+    assert projected[1] == request_context_message([reference])
+    assert projected[2:] == [messages[2], current_observation]
+    assert messages == original
+
+
 def test_request_local_authority_counts_toward_limit_without_entering_history() -> None:
     from faultlens.model import ModelFailure
 

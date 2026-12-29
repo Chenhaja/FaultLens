@@ -299,13 +299,19 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, 
         raise _invalid_response(reason) from None
 
 
+def build_request_payload(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the exact request shape used for budgeting and transport."""
+    payload = {"model": settings.model_name, "messages": messages, "tools": tools, "stream": True, "thinking": {"type": settings.thinking}, "max_tokens": settings.max_output_tokens}
+    if tools:
+        payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+    return payload
+
+
 async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None, response_limit: int | None = None, response_capture_path: Path | None = None, allow_truncated: bool = False) -> dict[str, Any]:
     """执行一次受本地 token、字节限额和总 deadline 保护的外部 HTTP 调用。"""
     if not settings.allow_egress:
         raise ModelFailure("egress_denied")
-    payload = {"model": settings.model_name, "messages": messages, "tools": tools, "stream": True, "thinking": {"type": settings.thinking}, "max_tokens": settings.max_output_tokens}
-    if tools:
-        payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+    payload = build_request_payload(settings, messages, tools, tool_choice=tool_choice)
     try:
         estimated_input_tokens = settings.token_counter.estimate(payload)
     except ValueError as exc:

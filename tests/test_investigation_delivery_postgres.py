@@ -582,6 +582,35 @@ def test_context_source_reads_reference_for_its_explicit_turn_only(delivery_db) 
     assert load(source, selected["id"]).referenced_reports == []
 
 
+def test_chat_can_reference_legacy_and_canonical_reports_together(delivery_db) -> None:
+    source, _, turn = _seed_turn(delivery_db)
+    prose = "Formal report from an earlier conversation."
+    canonical = deliver_turn(delivery_db, source, turn, [], AgentRunResult(AgentRunStatus.REPORT, report=prose))
+    canonical_report_id = history(delivery_db, source)["turns"][0]["assistant_message_id"]
+    legacy, legacy_report_id = uuid4(), uuid4()
+    structured = {"conclusion": "A legacy structured report", "evidence": []}
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_conclusive','[]')",
+                     (legacy, legacy))
+        conn.execute("INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)",
+                     (legacy_report_id, legacy, Jsonb(structured)))
+
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    accepted = submit(delivery_db, task, receiver, "Explain both historical results", uuid4(), "mixed",
+                      reference_ids=[legacy, canonical])
+    receiving_history = history(delivery_db, receiver)
+    message, = receiving_history["messages"]
+    expected = {str(legacy): (str(legacy_report_id), structured), str(canonical): (str(canonical_report_id), prose)}
+    assert {item["investigation_id"]: (item["report_id"], item["report"]) for item in message["references"]} == expected
+    assert receiving_history["active_investigation"] is None
+    store = PostgresConversationRepository(delivery_db, receiver, accepted["id"], uuid4(), uuid4())
+    model_history = asyncio.run(store.load())
+    assert {item["investigation_id"]: (item["report_id"], item["report"]) for item in model_history.referenced_reports} == expected
+    assert all(item["message_id"] == str(message["id"]) for item in model_history.referenced_reports)
+    assert model_history.running_investigation is None
+
+
 def test_legacy_reference_contract_survives_report_and_evidence_retirement(delivery_db) -> None:
     legacy, report_id, call_id, evidence_id = (uuid4() for _ in range(4))
     report = {"conclusion": "Legacy conclusion", "evidence": [str(evidence_id)]}

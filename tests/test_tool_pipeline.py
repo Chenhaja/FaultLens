@@ -8,6 +8,7 @@ import pytest
 from faultlens.investigations import _lifecycle_from_messages
 from faultlens.tool_pipeline import (
     AgentToolContext,
+    BoundToolPipeline,
     CallState,
     ExecutionMode,
     ToolCall,
@@ -18,6 +19,35 @@ from faultlens.tool_pipeline import (
     validate_arguments,
 )
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
+
+
+def test_bound_selection_denies_unbound_protected_calls_even_if_registered_and_in_scope():
+    def unexpected_registry_executor(*args):
+        pytest.fail("a registry declaration alone must not dispatch a tool")
+
+    async def read(call: ToolCall):
+        return {"content": "scoped original"}
+
+    async def exercise():
+        registry = ToolRegistry([
+            AgentTool(name, {"function": {"name": name, "parameters": {"type": "object"}}},
+                      unexpected_registry_executor)
+            for name in ("read_context_message", "http_health_check", "tcp_tls_check", "outside_scope")
+        ])
+        pipeline = BoundToolPipeline(
+            registry, ToolSet("test", frozenset({"read_context_message", "http_health_check", "tcp_tls_check"})),
+            {"read_context_message": read, "outside_scope": read},
+        )
+        assert [schema["function"]["name"] for schema in pipeline.schemas()] == ["read_context_message"]
+        for name in ("http_health_check", "tcp_tls_check", "outside_scope"):
+            denied = await pipeline.execute(ToolCall("rejected", name, {"authorization_id": "historical"}))
+            assert denied.state is CallState.FAILED
+            assert denied.result == {"status": "failed", "error_code": "invalid_arguments"}
+        allowed = await pipeline.execute(ToolCall("read", "read_context_message", {}))
+        assert allowed.state is CallState.COMPLETED
+        assert allowed.result == {"content": "scoped original"}
+
+    asyncio.run(exercise())
 
 
 def test_tool_context_isolated_per_call_and_contains_only_tool_capabilities():

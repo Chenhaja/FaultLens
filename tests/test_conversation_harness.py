@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
+from uuid import UUID, uuid4
 
+import pytest
+
+from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.context.request import PreparedConversation
 from faultlens.harness import ClaimedTurnInput, run_turn
+from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory
 from faultlens.react_loop import AgentRunStatus
+from faultlens.safety import SensitivePolicy
+from faultlens.tool_registry import build_default_registry
 
 
 @dataclass
@@ -74,3 +83,124 @@ def test_harness_assembles_one_turn_from_narrow_capabilities_and_delivers() -> N
     assert result.report == "hello back"
     assert len(delivery.calls) == 1
     assert delivery.calls[0][0][-1] == {"role": "assistant", "content": "hello back"}
+
+
+def _claimed_turn(registry, pool=None):
+    settings = SimpleNamespace(
+        dsn="dbname=stub", auth_password="", model_key="", sensitive_secrets=("fixture-secret",),
+        sensitive_fields=(), sensitive_patterns=(), model_name="fixture-model", thinking="disabled",
+        max_output_tokens=128, max_input_tokens=2000, token_reserve=0,
+        token_counter=SimpleNamespace(estimate=lambda _: 100),
+        tempo_url=None, prometheus_url=None, loki_url=None,
+    )
+    return assemble_claimed_turn(
+        pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=registry,
+        conversation_id=uuid4(), turn_id=str(uuid4()), attempt_id=uuid4(), worker_run_id=uuid4(),
+        complete=FakeModel().complete, owned=lambda *_: None, settle_cancel=lambda *_: None,
+        publish_validated=lambda _: None,
+    )
+
+
+def test_claimed_tool_adapter_returns_the_shared_safe_failure_for_a_read_error():
+    class FailingPool:
+        def connection(self):
+            raise RuntimeError("private persistence detail")
+
+    turn = _claimed_turn(build_default_registry(), FailingPool())
+    with pytest.raises(ModelFailure, match="^turn_execution_failed$"):
+        asyncio.run(turn.execute_tool({
+            "name": "read_context_message", "id": "read", "arguments": {"message_id": str(uuid4()), "offset": 0},
+        }))
+
+
+def _tool_reply(*calls):
+    return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+        for call_id, name, arguments in calls
+    ]}}]}
+
+
+def _run_claimed_tool_turn(turn, *replies):
+    requests = []
+    delivery = FakeDelivery()
+
+    async def model(messages, tools):
+        requests.append((list(messages), {schema["function"]["name"] for schema in tools}))
+        assert len(requests) <= len(replies), "unexpected model request"
+        return replies[len(requests) - 1]
+
+    result = asyncio.run(run_turn(replace(
+        turn, context=FakeContext(), gate=FakeGate(), model=model, delivery=delivery,
+    )))
+    return result, requests, delivery.calls[0][0]
+
+
+@pytest.mark.parametrize(("name", "arguments", "error"), [
+    ("create_investigation", {}, "unsupported_tool_call"),
+    ("http_health_check", {"authorization_id": "retained", "fingerprint": "old"}, "unsupported_tool_call"),
+    ("tcp_tls_check", {"authorization_id": "retained"}, "unsupported_tool_call"),
+    ("ask_user", {"question": "Which region?", "missing_information_significance": "Limits scope"},
+     "invalid_tool_arguments"),
+    ("read_context_message", {"message_id": "bad sibling", "offset": "0"}, "invalid_tool_arguments"),
+])
+def test_claimed_turn_rejects_the_whole_unadmitted_batch(name, arguments, error):
+    class UnusedPool:
+        def connection(self):
+            pytest.fail("a rejected batch must not even run the first read")
+
+    turn = _claimed_turn(build_default_registry(), UnusedPool())
+    result, requests, delivered = _run_claimed_tool_turn(turn, _tool_reply(
+        ("read-first", "read_context_message", {"message_id": str(uuid4()), "offset": 0}),
+        ("rejected", name, arguments),
+    ))
+    assert [tools for _, tools in requests] == [{"ask_user", "read_context_message"}]
+    assert result.status is AgentRunStatus.FAILED and result.error_code == error
+    assert all(message["role"] != "tool" for message in delivered)
+
+
+def test_claimed_turn_delivers_question_receipt_without_a_second_model_request():
+    turn = _claimed_turn(build_default_registry())
+    question = "Which region?"
+    result, requests, delivered = _run_claimed_tool_turn(turn, _tool_reply((
+        "question", "ask_user", {"question": question, "missing_information_significance": "Limits scope"},
+    )))
+    assert len(requests) == 1
+    assert result.status is AgentRunStatus.HANDOFF
+    receipt = result.question_receipt
+    assert receipt["status"] == "question" and receipt["call_id"] == "question" and receipt["question"] == question
+    assert UUID(receipt["question_id"])
+    assert delivered[-2] == {"role": "tool", "tool_call_id": "question", "content": json.dumps(receipt)}
+    assert delivered[-1] == {"role": "assistant", "content": question}
+
+
+def test_claimed_turn_delivers_scoped_read_results_in_model_order_and_redacts():
+    own_id, foreign_id = uuid4(), uuid4()
+
+    class InMemoryPool:
+        @contextmanager
+        def connection(self):
+            yield self
+
+        def execute(self, statement, parameters):
+            message_id, conversation_id = parameters
+            assert conversation_id == UUID(turn.conversation_id)
+            row = {"role": "user", "content": "original fixture-secret"} if message_id == own_id else None
+            return SimpleNamespace(fetchone=lambda: row)
+
+    turn = _claimed_turn(build_default_registry(), InMemoryPool())
+    result, requests, delivered = _run_claimed_tool_turn(turn, _tool_reply(
+        ("foreign", "read_context_message", {"message_id": str(foreign_id), "offset": 0}),
+        ("own", "read_context_message", {"message_id": str(own_id), "offset": 0}),
+        ("invalid-id", "read_context_message", {"message_id": "not a UUID", "offset": 0}),
+        ("invalid-offset", "read_context_message", {"message_id": str(own_id), "offset": 2**63}),
+    ), {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Scoped report"}}]})
+    assert result.status is AgentRunStatus.REPORT and len(requests) == 2
+    expected = [
+        ("foreign", {"message_id": str(foreign_id), "status": "unavailable"}),
+        ("own", {"message_id": str(own_id), "source": "user", "content": "original [REDACTED]", "offset": 0,
+                 "next_offset": None, "complete": True, "kind": "original_message"}),
+        ("invalid-id", {"message_id": "not a UUID", "status": "unavailable"}),
+        ("invalid-offset", {"status": "rejected", "error_code": "invalid_message_offset"}),
+    ]
+    for messages in (requests[-1][0], delivered):
+        assert [(item["tool_call_id"], json.loads(item["content"])) for item in messages if item["role"] == "tool"] == expected

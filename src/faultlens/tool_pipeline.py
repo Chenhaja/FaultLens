@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from faultlens.tool_registry import ExecutionMode, ToolRegistry, ToolSet, validate_tool_call
+from faultlens.tool_registry import AgentTool, ExecutionMode, ToolRegistry, ToolSet, validate_tool_call
 
 
 logger = logging.getLogger("faultlens.tool_pipeline")
@@ -289,7 +289,7 @@ def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
     return True
 
 
-def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any):
+def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any) -> AgentTool:
     tool = validate_tool_call(registry, toolset, name, arguments)
     if not tool.schema_validation:
         return tool
@@ -297,6 +297,35 @@ def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, argu
     if not _valid(arguments, parameters):
         raise ValueError("invalid tool arguments")
     return tool
+
+
+class BoundToolPipeline:
+    """Select only in-scope, explicitly bound capabilities for new calls.
+
+    A registry declaration is not a runtime binding or a grant. Bind only
+    executors that are safe for the invocation scope; a protected executor
+    would still need its own current authorization and last-use fences.
+    """
+
+    def __init__(self, registry: ToolRegistry, toolset: ToolSet, executors: Mapping[str, Executor]) -> None:
+        self._registry = registry
+        self._executors = dict(executors)
+        self._selected = ToolSet(toolset.name, toolset.tool_names.intersection(self._executors))
+
+    def schemas(self) -> list[Mapping[str, Any]]:
+        return self._selected.schemas(self._registry)
+
+    def contains(self, name: str) -> bool:
+        return self._selected.contains(name)
+
+    def validate(self, name: str, arguments: Any) -> None:
+        validate_arguments(self._registry, self._selected, name, arguments)
+
+    async def execute(self, call: ToolCall) -> ToolCall:
+        async def dispatch(admitted: ToolCall) -> Any:
+            return await self._executors[admitted.name](admitted)
+
+        return await execute_call(call, self._registry, self._selected, dispatch)
 
 
 def _record(call: ToolCall, recorder: Recorder | None) -> None:
