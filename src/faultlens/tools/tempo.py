@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from faultlens.config import Settings
-from faultlens.tempo import MAX_SEARCH_TRACES, TempoAdapter, TempoFailure, search_parameters
+from faultlens.tempo import MAX_SEARCH_TRACES, TempoAdapter, TempoFailure, search_parameters, validate_trace_id
 from faultlens.tool_pipeline import (
     AgentToolContext, NormalizedToolResult, ToolCall, normalize_tool_result, validate_arguments,
 )
@@ -102,6 +102,53 @@ def restore_tempo_search(arguments: dict[str, Any], row: Mapping[str, Any]) -> d
         # precisely how the original observation was scoped and wrapped.
         return None
     completeness = _completeness(warnings, expected_raw, expected_raw == "no_match")
+    duration = value["duration_ms"]
+    if (warnings, completeness, duration) != (row["warnings"], row["completeness"], row["query_duration_ms"]):
+        return None
+    return {"status": "success", "evidence_ids": [str(row["id"])], "data": value, "warnings": warnings,
+            "query_duration_ms": duration, "completeness": completeness, "requeried": True}
+
+
+def tempo_trace_argument_rejection(registry: ToolRegistry, arguments: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        validate_arguments(registry, CONVERSATION_TOOLSET, "tempo_read_trace", arguments)
+        validate_trace_id(arguments["trace_id"])
+    except TempoFailure as exc:
+        return _failure_value(exc.code)
+    except (KeyError, ValueError, TypeError):
+        return _failure_value("invalid_observation_arguments")
+    return None
+
+
+def restore_tempo_trace(arguments: dict[str, Any], row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Restore only a proven trace-by-ID acquisition, never infer missing content."""
+    if set(arguments) != {"trace_id"}:
+        return None
+    trace_id = arguments["trace_id"]
+    try:
+        validate_trace_id(trace_id)
+    except TempoFailure:
+        return None
+    if (row["target"] != "trace:" + trace_id or row["acquisition_succeeded"] is not True
+            or any(row[key] is not None for key in ("query", "observed_start", "observed_end", "observed_at", "step_seconds"))):
+        return None
+    value = row["value"]
+    if (not isinstance(value, dict)
+            or set(value) != {"status", "data", "source", "warnings", "completeness", "duration_ms"}
+            or value["status"] != "success" or value["source"] != row["connection_id"].rstrip("/")
+            or not isinstance(value["data"], dict) or not isinstance(value["data"].get("batches"), list)
+            or type(value["duration_ms"]) not in (int, float) or value["duration_ms"] < 0):
+        return None
+    warnings = value["warnings"]
+    if warnings not in ([], ["tempo_partial_response"]):
+        return None
+    raw = "partial" if warnings else "complete"
+    if value["completeness"] != raw:
+        return None
+    # The original wrapper computed emptiness from the pre-redaction list.
+    # The persisted redacted list plus independently stored completeness must
+    # still support that classification; masked or ambiguous shapes fail closed.
+    completeness = _completeness(warnings, raw, not value["data"]["batches"])
     duration = value["duration_ms"]
     if (warnings, completeness, duration) != (row["warnings"], row["completeness"], row["query_duration_ms"]):
         return None
@@ -208,5 +255,5 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
     }
     return observation.finish(identity, ObservationSnapshot(
         evidence_id, "tempo", target, connection_id, query, start, end, result, safe.redaction_count > 0,
-        recovery_arguments=arguments if target == "search" else None,
+        recovery_arguments=arguments if call.name in {"tempo_search", "tempo_read_trace"} else None,
     ), safe.redaction_count)

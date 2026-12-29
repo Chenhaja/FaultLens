@@ -24,7 +24,7 @@ from faultlens.recovery import (
 )
 from faultlens.tool_pipeline import ToolWalIdentity
 from faultlens.tools.loki import restore_loki_stats
-from faultlens.tools.tempo import restore_tempo_search
+from faultlens.tools.tempo import restore_tempo_search, restore_tempo_trace
 
 
 logger = logging.getLogger(__name__)
@@ -34,10 +34,12 @@ _MAX_OBSERVATION_BYTES = 1024 * 1024
 _MAX_ARGUMENT_BYTES = 8 * 1024
 # The only first-round proof scopes. A batch is homogeneous, even when
 # multiple origins are configured. Keep the existing persisted keys intact.
+# A None target is validated against the receipt's exact trace ID by the restorer.
 _PROOF_SCOPES = {
     "prometheus_query": ("prometheus", "query", "prometheus_connection_id"),
     "loki_query_stats": ("loki", "stats", "loki_stats_connection_id"),
     "tempo_search": ("tempo", "search", "tempo_search_connection_id"),
+    "tempo_read_trace": ("tempo", None, "tempo_trace_connection_id"),
 }
 _EMPTY_REQUEST_CONTEXT = request_context_message([])
 
@@ -188,11 +190,14 @@ class PostgresTurnRecovery:
     loki_stats_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
     tempo_search_connection_id: str | None = None
     tempo_search_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    tempo_trace_connection_id: str | None = None
+    tempo_trace_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
 
     def _reject_replay(self, call: RecoveryCall) -> dict[str, Any] | None:
         rejection = (self.prometheus_argument_rejection if call.tool_name == "prometheus_query"
                      else self.loki_stats_argument_rejection if call.tool_name == "loki_query_stats"
-                     else self.tempo_search_argument_rejection if call.tool_name == "tempo_search" else None)
+                     else self.tempo_search_argument_rejection if call.tool_name == "tempo_search"
+                     else self.tempo_trace_argument_rejection if call.tool_name == "tempo_read_trace" else None)
         return rejection(call.arguments) if rejection is not None else None
 
     def _lock_claim(self, conn: Any, *, recovered: bool = True) -> Any:
@@ -386,11 +391,17 @@ class PostgresTurnRecovery:
             # Missing committed evidence is not an unexecuted or unknown call,
             # even if WAL Start/End are entirely absent.
             raise RecoveryRefused
+        restore = {
+            "prometheus_query": _restore_prometheus,
+            "loki_query_stats": restore_loki_stats,
+            "tempo_search": restore_tempo_search,
+            "tempo_read_trace": restore_tempo_trace,
+        }[tool]
         receipts = []
         for row in rows:
             proof = row["recovery_receipt"]
             if (row["expired"] or row["retired"] or row["model_turn"] != frontier.model_turn
-                    or (row["source"], row["target"]) != (source, target)
+                    or row["source"] != source or (target is not None and row["target"] != target)
                     or row["connection_id"] != connection_id
                     or not isinstance(proof, dict) or proof["proof_id"] != str(frontier.proof_id)
                     or type(proof["call_index"]) is not int or proof["call_index"] < 0):
@@ -398,9 +409,7 @@ class PostgresTurnRecovery:
             arguments = json.loads(proof["arguments"])
             if not isinstance(arguments, dict) or not _bounded_json(arguments, _MAX_ARGUMENT_BYTES):
                 raise RecoveryRefused
-            result = (_restore_prometheus(arguments, row) if tool == "prometheus_query"
-                      else restore_loki_stats(arguments, row) if tool == "loki_query_stats"
-                      else restore_tempo_search(arguments, row))
+            result = restore(arguments, row)
             if result is None or not _bounded_json(result, _MAX_OBSERVATION_BYTES):
                 raise RecoveryRefused
             call = RecoveryCall(str(self.conversation_id), str(self.turn_id), row["model_turn"], row["call_id"],
@@ -448,20 +457,23 @@ class PostgresTurnRecovery:
             tool = snapshot.domain_receipts[0].call.tool_name
             source, target, connection_key = _PROOF_SCOPES[tool]
             connection_id = getattr(self, connection_key)
-            ids = [UUID(receipt.result["evidence_ids"][0]) for receipt in snapshot.domain_receipts]
+            targets = {
+                UUID(receipt.result["evidence_ids"][0]): (
+                    "trace:" + receipt.call.arguments["trace_id"] if tool == "tempo_read_trace" else target
+                ) for receipt in snapshot.domain_receipts
+            }
             lock_turn_evidence_availability(conn)
             # Prometheus already checked its target at proof consumption. Keep
-            # that admission contract unchanged; Loki and Tempo recheck target.
+            # that contract; Loki and Tempo recheck each retained target.
             live = conn.execute("""
-                SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
+                SELECT e.id,e.target FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
                 WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s
                   AND e.source=%s AND e.connection_id=%s AND retired.id IS NULL
                   AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
-                  AND (%s='prometheus' OR e.target=%s)
                 FOR SHARE OF e
-            """, (ids, self.conversation_id, self.turn_id, source, connection_id,
-                  self.evidence_retention_seconds, source, target)).fetchall()
-            if {row["id"] for row in live} != set(ids):
+            """, (list(targets), self.conversation_id, self.turn_id, source, connection_id,
+                  self.evidence_retention_seconds)).fetchall()
+            if {row["id"] for row in live if source == "prometheus" or row["target"] == targets[row["id"]]} != targets.keys():
                 raise RecoveryRefused
 
     @contextmanager

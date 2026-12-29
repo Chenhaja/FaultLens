@@ -43,7 +43,9 @@ from faultlens.tools.prometheus import PrometheusToolConfig, prometheus_argument
 from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tempo import MAX_SEARCH_TRACES
-from faultlens.tools.tempo import TempoToolConfig, observe_tempo, tempo_search_argument_rejection
+from faultlens.tools.tempo import (
+    TempoToolConfig, observe_tempo, tempo_search_argument_rejection, tempo_trace_argument_rejection,
+)
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
 
@@ -226,12 +228,20 @@ def assemble_claimed_turn(
             raise RecoveryRefused
         return rejection
 
+    def reject_tempo_trace_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = tempo_trace_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
     loki_stats_admitted = (loki is not None and settings.allow_egress
                            and CONVERSATION_TOOLSET.contains("loki_query_stats")
                            and "loki_query_stats" in registry.names())
-    tempo_search_admitted = (tempo is not None and settings.allow_egress
-                             and 1 <= settings.tempo_max_traces <= MAX_SEARCH_TRACES
-                             and CONVERSATION_TOOLSET.contains("tempo_search") and "tempo_search" in registry.names())
+    tempo_available = tempo is not None and settings.allow_egress and 1 <= settings.tempo_max_traces <= MAX_SEARCH_TRACES
+    tempo_search_admitted = (tempo_available and CONVERSATION_TOOLSET.contains("tempo_search")
+                             and "tempo_search" in registry.names())
+    tempo_trace_admitted = (tempo_available and CONVERSATION_TOOLSET.contains("tempo_read_trace")
+                            and "tempo_read_trace" in registry.names())
     recovery = PostgresTurnRecovery(
         pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
         prometheus_connection_id=(settings.prometheus_url
@@ -241,6 +251,8 @@ def assemble_claimed_turn(
         loki_stats_argument_rejection=reject_loki_stats_arguments if recovering and loki_stats_admitted else None,
         tempo_search_connection_id=settings.tempo_url if tempo_search_admitted else None,
         tempo_search_argument_rejection=reject_tempo_search_arguments if recovering and tempo_search_admitted else None,
+        tempo_trace_connection_id=settings.tempo_url if tempo_trace_admitted else None,
+        tempo_trace_argument_rejection=reject_tempo_trace_arguments if recovering and tempo_trace_admitted else None,
     )
 
     async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
@@ -259,11 +271,13 @@ def assemble_claimed_turn(
         return await execute_tool({"id": call.call_id, "name": "loki_query_stats", "arguments": call.arguments,
                                    "identity": call.identity, "context": context})
 
-    async def replay_tempo_search(call: ToolCall) -> tuple[Any, int]:
-        if call.name != "tempo_search" or not tempo_search_admitted or tempo is None or observation is None:
+    async def replay_tempo(call: ToolCall) -> tuple[Any, int]:
+        admitted = ((call.name == "tempo_search" and tempo_search_admitted)
+                    or (call.name == "tempo_read_trace" and tempo_trace_admitted))
+        if not admitted or tempo is None or observation is None:
             raise RecoveryRefused
         context = tempo.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
-        return await execute_tool({"id": call.call_id, "name": "tempo_search", "arguments": call.arguments,
+        return await execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments,
                                    "identity": call.identity, "context": context})
 
     replays = {}
@@ -273,7 +287,9 @@ def assemble_claimed_turn(
         if loki_stats_admitted:
             replays["loki_query_stats"] = replay_loki_stats
         if tempo_search_admitted:
-            replays["tempo_search"] = replay_tempo_search
+            replays["tempo_search"] = replay_tempo
+        if tempo_trace_admitted:
+            replays["tempo_read_trace"] = replay_tempo
 
     def check_recovered_material(snapshot: RecoverySnapshot) -> bool:
         # Refuse proofs whose saved model-visible material is no longer safe
@@ -289,7 +305,9 @@ def assemble_claimed_turn(
             raise RecoveryRefused
         recovery.check_model_admission(conn, snapshot)
 
-    record_recovery = not recovering and ("prometheus_query" in observation_tools or loki_stats_admitted or tempo_search_admitted)
+    record_recovery = not recovering and (
+        "prometheus_query" in observation_tools or loki_stats_admitted or tempo_search_admitted or tempo_trace_admitted
+    )
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
