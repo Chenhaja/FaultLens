@@ -21,6 +21,9 @@ from faultlens.context.legacy_investigation import prepare_historical_topology, 
 from faultlens.persistence.postgres.legacy_investigation_history import (
     checkpoint_legacy_investigation_context, load_legacy_investigation_history,
 )
+from faultlens.persistence.postgres.turn_gate import (
+    claim_queued_turn, read_owned_turn, settle_turn_cancel, settle_turn_failure,
+)
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.harness import run_turn
@@ -182,27 +185,12 @@ async def run() -> None:
         raise
 
     def owned(conn: Any, turn_id: str, attempt_id: UUID) -> dict[str, Any] | None:
-        """在每个调用和写入边界检查 attempt 与未退出 worker 身份。"""
-        row = conn.execute("SELECT t.id,t.status FROM turns t JOIN worker_runs w ON w.id=t.worker_run_id WHERE t.id=%s AND t.attempt_id=%s AND t.worker_run_id=%s AND w.exited_at IS NULL AND w.reconciled_at IS NULL", (turn_id, attempt_id, worker_run_id)).fetchone()
-        return dict(row) if row is not None else None
-
-    def fail(turn_id: str, attempt_id: UUID, code: str) -> None:
-        """仅在成功事务回滚后给当前领取持久化固定安全失败原因。"""
-        with pool.connection() as conn:
-            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-            if owned(conn, turn_id, attempt_id) is None:
-                return
-            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
-            conn.execute("UPDATE turns SET status='failed',error_code=%s,error_message=%s WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'", (code, "处理失败，未保存助手回答（" + code + "）", turn_id, attempt_id, worker_run_id))
+        return read_owned_turn(conn, turn_id, attempt_id, worker_run_id)
 
     def settle_cancel(turn_id: str, attempt_id: UUID) -> None:
         """仅在本地调用已退出且仍持有当前身份时收敛取消。"""
-        with pool.connection() as conn:
-            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-            if owned(conn, turn_id, attempt_id) is None:
-                return
-            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
-        logger.info("会话处理已停止", extra={"event": "turn_cancelled", "turn_id": turn_id})
+        if settle_turn_cancel(pool, turn_id, attempt_id, worker_run_id):
+            logger.info("会话处理已停止", extra={"event": "turn_cancelled", "turn_id": turn_id})
 
     def log_turn_outcome(turn_id: str, attempt_id: UUID, started: float, context: dict[str, Any],
                          *, error_code: str | None = None) -> None:
@@ -230,22 +218,10 @@ async def run() -> None:
         context = {"turn_id": turn_id, "worker_run_id": str(worker_run_id), "job_id": job_id}
         attempt_id = uuid4()
         try:
-            with pool.connection() as conn:
-                conn.execute(
-                    "SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id "
-                    "WHERE t.id=%s FOR UPDATE OF c", (turn_id,),
-                ).fetchone()
-                turn = conn.execute(
-                    "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
-                    "WHERE id=%s AND job_id=%s AND status='queued' "
-                    "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL "
-                    "AND reconciled_at IS NULL) RETURNING conversation_id,recovery_count,"
-                    "recovery_frontier IS NOT NULL AS recovering",
-                    (attempt_id, worker_run_id, turn_id, job_id, worker_run_id),
-                ).fetchone()
-                if turn is None:
-                    return
-                conversation_id = turn["conversation_id"]
+            turn = claim_queued_turn(pool, turn_id, job_id, attempt_id, worker_run_id)
+            if turn is None:
+                return
+            conversation_id = turn["conversation_id"]
 
             logger.info("会话处理开始", extra={"event": "turn_started", **context})
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
@@ -267,23 +243,23 @@ async def run() -> None:
                     settle_cancel(turn_id, attempt_id)
                     return
                 if result.error_code == "turn_recovery_owner_lost" and current["status"] == "running":
-                    fail(turn_id, attempt_id, result.error_code)
+                    settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, result.error_code)
             log_turn_outcome(turn_id, attempt_id, started, context, error_code=result.error_code)
         except ModelFailure as exc:
             if exc.code == "context_cancelled":
                 settle_cancel(turn_id, attempt_id)
                 return
-            fail(turn_id, attempt_id, exc.code)
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, exc.code)
             log_turn_outcome(turn_id, attempt_id, started, context, error_code=exc.code)
         except SensitiveFailure:
-            fail(turn_id, attempt_id, "sensitive_processing_failed")
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "sensitive_processing_failed")
             log_turn_outcome(turn_id, attempt_id, started, context, error_code="sensitive_processing_failed")
         except Exception:
             logger.exception(
                 "会话处理发生非预期错误",
                 extra={"event": "turn_failed", "error_code": "internal_error", **context},
             )
-            fail(turn_id, attempt_id, "internal_error")
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "internal_error")
             raise
 
     async def execute_investigation_attempt(investigation_id: str, job_id: int) -> None:
