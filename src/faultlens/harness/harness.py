@@ -227,10 +227,7 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
 
 async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = False) -> AgentRunResult:
     result = await react_loop(turn.run)
-    if result.status is AgentRunStatus.FAILED:
-        assistant_content = None if result.preserve_checkpoint else result.failure_assistant_content
-    else:
-        assistant_content = result.assistant_content
+    assistant_content = result.failure_notice if result.status is AgentRunStatus.FAILED else result.assistant_content
     if assistant_content:
         turn.run.messages.append({"role": "assistant", "content": assistant_content})
     try:
