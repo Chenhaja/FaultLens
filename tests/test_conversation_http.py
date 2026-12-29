@@ -837,6 +837,20 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     assert history["turns"][0]["investigation_id"] is None
     assert history["active_investigation"] is None
     assert "不应展示的推理" not in json.dumps(history, ensure_ascii=False)
+    turn_id = history["turns"][0]["id"]
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        checkpoint, model_turn = conn.execute(
+            "SELECT turn_checkpoint,model_turn FROM turns WHERE id=%s", (turn_id,),
+        ).fetchone()
+        assert model_turn == 1
+        assert checkpoint[-2:] == [
+            {"role": "user", "content": "第一问"},
+            {"role": "assistant", "content": "模型审计回答"},
+        ]
+        assert conn.execute("SELECT id FROM investigations").fetchall() == []
+        assert conn.execute("SELECT task_name,args FROM procrastinate_jobs").fetchall() == [
+            ("faultlens.answer", {"turn_id": turn_id}),
+        ]
     assert len(app.calls) == 1
     call = app.calls[0]
     assert call["path"] == "/v1/chat/completions"
