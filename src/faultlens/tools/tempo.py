@@ -57,9 +57,9 @@ def tempo_search_argument_rejection(
         validate_arguments(registry, CONVERSATION_TOOLSET, "tempo_search", arguments)
         search_parameters(*_search_scope(arguments), limit=arguments["limit"], max_traces=max_traces)
     except TempoFailure as exc:
-        return _failure(exc.code).value
+        return _failure_value(exc.code)
     except (ValueError, TypeError, OverflowError):
-        return _failure("invalid_observation_arguments").value
+        return _failure_value("invalid_observation_arguments")
     return None
 
 
@@ -126,8 +126,12 @@ def _timestamp(value: str) -> datetime:
     return parsed
 
 
+def _failure_value(code: str) -> dict[str, Any]:
+    return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
+
+
 def _failure(code: str) -> NormalizedToolResult:
-    return NormalizedToolResult({"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}, 0)
+    return NormalizedToolResult(_failure_value(code), 0)
 
 
 def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> NormalizedToolResult:
