@@ -137,6 +137,8 @@ def _run_claimed_tool_turn(turn, *replies):
 
 @pytest.mark.parametrize(("name", "arguments", "error"), [
     ("create_investigation", {}, "unsupported_tool_call"),
+    pytest.param("create_investigation", {"question": "Which service is slow?", "scope": "Checkout"},
+                 "unsupported_tool_call", id="retired-create-investigation-valid-arguments"),
     ("submit_service_mapping", {"service": "checkout", "source": "tempo", "query_identifier": "trace-1",
                                 "status": "verified", "evidence_id": "historical", "uncertainty": "retained only"},
      "unsupported_tool_call"),

@@ -155,7 +155,7 @@ def deliver_turn(
             if conversation is None:
                 raise ValueError("conversation not found")
             turn = conn.execute(
-                "SELECT id,user_message_id,status,investigation_id,attempt_id,worker_run_id FROM turns "
+                "SELECT id,user_message_id,status,attempt_id,worker_run_id FROM turns "
                 "WHERE id=%s AND conversation_id=%s FOR UPDATE",
                 (turn_id, conversation_id),
             ).fetchone()
@@ -191,26 +191,6 @@ def deliver_turn(
                     (Jsonb(late_payload), result.error_code,
                      "Turn result arrived after cancellation", turn_id, conversation_id),
                 )
-                return None
-
-            # create_investigation is a domain handoff: its executor atomically
-            # creates the queued Investigation and fences the Turn before the
-            # Harness delivery callback runs.  Persist the ReAct checkpoint here
-            # without materializing a second Investigation.
-            if result.handoff is not None and result.handoff.get("investigation_id") is not None:
-                handed_off_id = UUID(str(result.handoff["investigation_id"]))
-                if turn["status"] == "handed_off" and turn["investigation_id"] == handed_off_id:
-                    if summary is not None:
-                        conn.execute(
-                            "UPDATE conversations SET context_summary=%s WHERE id=%s",
-                            (Jsonb(summary), conversation_id),
-                        )
-                    conn.execute(
-                        "UPDATE turns SET turn_checkpoint=%s,model_turn=%s "
-                        "WHERE id=%s AND conversation_id=%s AND status='handed_off'",
-                        (Jsonb(messages), result.model_turn, turn_id, conversation_id),
-                    )
-                    return handed_off_id
                 return None
 
             if turn["status"] != ("running" if owner is not None else "queued"):
