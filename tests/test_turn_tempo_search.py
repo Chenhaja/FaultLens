@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime
+from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -14,8 +17,9 @@ from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.harness import run_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
+from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
-from test_conversation_http import Harness, app
+from test_conversation_http import Harness, app, runtime_items
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_tempo_http import TempoFixture
 
@@ -91,6 +95,252 @@ def test_claimed_tempo_trace_delivers_sanitized_span_lineage_after_snapshot_comm
     assert tempo.calls == [("/api/traces/trace-1", {})]
 
 
+@pytest.fixture(scope="module")
+def topology_tokenizer():
+    path = Path(__file__).resolve().parents[1] / ".local" / "deepseek-v41"
+    return load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(path)))
+
+
+def test_claimed_batch_callback_failure_keeps_ordered_committed_results_and_report(
+    delivery_db, tempo, caplog, topology_tokenizer,
+):
+    observed_at_handoff = []
+    requests = []
+
+    def reject_schedule(identity, batch):
+        observed_at_handoff.append((identity.model_turn, tuple(call.call_id for call in batch.calls)))
+        raise RuntimeError("synthetic sensitive scheduler diagnostics")
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(list(messages))
+        if len(requests) == 1:
+            return _search_reply(("good", SEARCH), ("bad", {**SEARCH, "end": SEARCH["start"]}))
+        assert observed_at_handoff == [(1, ("good", "bad"))]
+        (good_id, good), (bad_id, bad) = _observations((messages, None))
+        assert (good_id, good["status"], bad_id, bad["status"]) == ("good", "success", "bad", "failed")
+        assert _row(delivery_db, "SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) == {
+            "id": good["evidence_ids"][0],
+        }
+        return _report_reply()
+
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, token_counter=topology_tokenizer,
+                           model_name="deepseek-flash", after_batch=lambda _: reject_schedule,
+                           max_context=65536, max_input_tokens=8192)
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    assert tempo.calls == [SEARCH_REQUEST]
+    failures = [record for record in caplog.records if getattr(record, "event", None) == "after_tool_batch_failed"]
+    assert len(failures) == 1 and failures[0].turn_id == turn.turn_id and failures[0].model_round == 1
+    assert "synthetic sensitive scheduler diagnostics" not in caplog.text
+
+
+def test_claimed_turn_derives_topology_from_committed_trace_without_wal(delivery_db, tempo, topology_tokenizer):
+    from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+
+    tempo.trace_payload = _trace_with_two_services()
+    requests = []
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(list(messages))
+        if len(requests) == 1:
+            return _tempo_reply(("sample", "tempo_read_trace", {"trace_id": "trace-1"}))
+        (_, observation), = _observations((messages, None))
+        assert observation["status"] == "success"
+        return _report_reply()
+
+    background = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, topology_refresh=background,
+                           token_counter=topology_tokenizer, model_name="deepseek-flash", max_context=65536)
+    turn.tool_wal = None
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    assert tempo.calls == [("/api/traces/trace-1", {})] and len(requests) == 2
+    (_, observation), = _observations((requests[1], None))
+    evidence_id = observation["evidence_ids"][0]
+    deadline = monotonic() + 5
+    derived = None
+    while monotonic() < deadline:
+        derived = _row(delivery_db, "SELECT edges,scope FROM topology_observations WHERE evidence_id=%s", (evidence_id,))
+        if derived is not None:
+            break
+        sleep(0.025)
+    assert derived is not None
+    assert derived["scope"] is None
+    assert [(edge["caller"], edge["callee"]) for edge in derived["edges"]] == [("checkout", "payments")]
+    assert _row(delivery_db, "SELECT count(*) AS n FROM topology_refresh_evidence") == {"n": 0}
+    assert _row(delivery_db, "SELECT array_agg(service ORDER BY service) AS candidates FROM service_mapping_versions "
+                "WHERE status='candidate' AND evidence_id=%s", (evidence_id,)) == {"candidates": ["checkout", "payments"]}
+
+    from faultlens.investigations import cleanup_evidence
+    from faultlens.service_mappings import list_mappings
+    from faultlens.topology import query_observations
+
+    cleanup_evidence(delivery_db, retention_seconds=0, max_bytes=1)
+    with delivery_db.connection() as conn:
+        assert query_observations(conn, connection_id=tempo.url, scope=None) == []
+        assert list_mappings(conn, connection_id=tempo.url, scope=None) == []
+
+    async def follow_up(_settings, messages, *, tools):
+        items = runtime_items({"messages": messages}, "historical_topology")
+        expected = [{"caller": "checkout", "callee": "payments"}]
+        if reused_history:
+            item, = items
+            assert item["source"] == "derived_turn_topology"
+            relationship, = item["data"]
+            assert relationship["edges"] == expected and relationship["scope"] == "unknown"
+            assert evidence_id not in json.dumps(items) and "trace-1" not in json.dumps(items)
+        else:
+            assert items == []
+        return _report_reply()
+
+    worker_id = UUID(turn.worker_run_id)
+    for conversation_id, tempo_url, reused_history in (
+        (UUID(turn.conversation_id), tempo.url, True),
+        (UUID(turn.conversation_id), "http://127.0.0.1:1", False),
+        (None, tempo.url, False),
+    ):
+        next_turn = _claimed_search(delivery_db, follow_up, conversation_id=conversation_id, worker_id=worker_id,
+                                    tempo_url=tempo_url, token_counter=topology_tokenizer,
+                                    model_name="deepseek-flash", max_context=65536)
+        assert asyncio.run(run_turn(next_turn)).status is AgentRunStatus.NONE
+        saved = _row(delivery_db, "SELECT turn_checkpoint FROM turns WHERE id=%s", (next_turn.turn_id,))
+        assert "derived_turn_topology" not in json.dumps(saved)
+
+
+@pytest.mark.parametrize("at", [None, "2023-11-14T22:13:20Z"])
+def test_claimed_prometheus_instant_topology_uses_only_explicit_observation_time(
+    delivery_db, topology_tokenizer, at,
+):
+    from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+    from test_prometheus_http import PrometheusFixture
+
+    upstream = PrometheusFixture()
+    try:
+        upstream.payload = {"status": "success", "data": {"resultType": "vector", "result": [
+            {"metric": {"service_name": "checkout"}, "value": [1700000000, "1"]},
+        ]}}
+        argument = {"query": 'up{service_name="checkout"}', "mode": "instant"}
+        if at is not None:
+            argument["at"] = at
+        requests = []
+
+        async def complete(_settings, messages, *, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return _tempo_reply(("metric", "prometheus_query", argument))
+            return _report_reply()
+
+        dispatcher = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+        turn = _claimed_search(delivery_db, complete, topology_refresh=dispatcher,
+                               token_counter=topology_tokenizer, model_name="deepseek-flash", max_context=65536,
+                               prometheus_url=upstream.url, prometheus_timeout=1, prometheus_max_response=2048,
+                               prometheus_username=None, prometheus_bearer_token=None,
+                               prometheus_password=None, prometheus_max_points=10)
+        assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+        assert len(upstream.calls) == 1
+        (_, result), = _observations((requests[1], None))
+        evidence_id, = result["evidence_ids"]
+        _await_topology_dispatch(dispatcher)
+        assert _row(delivery_db, "SELECT service,source FROM service_mapping_versions WHERE evidence_id=%s",
+                    (evidence_id,)) == (None if at is None else {"service": "checkout", "source": "prometheus"})
+    finally:
+        upstream.close()
+
+
+def _await_topology_dispatch(dispatcher):
+    # A completion barrier for best-effort work; there is no production drain.
+    assert dispatcher._slot.acquire(timeout=5)
+    dispatcher._slot.release()
+
+
+@pytest.mark.parametrize("disposition", ["report", "handoff", "retired", "expired", "cancelled", "failed", "stale", "rebound"])
+def test_deferred_topology_requires_live_evidence_and_the_original_formal_turn_link(
+    delivery_db, tempo, topology_tokenizer, disposition,
+):
+    from faultlens.conversations import cancel_turn
+    from faultlens.investigations import cleanup_evidence
+    from faultlens.model import ModelFailure
+    from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+
+    tempo.trace_payload = _trace_with_two_services()
+    dispatcher = BackgroundTopologyRefresh(SimpleNamespace(dsn=delivery_db.conninfo))
+    scheduled = []
+    model_calls = 0
+
+    def defer(selected):
+        assert selected is None
+
+        def capture(identity, batch):
+            observer = dispatcher.turn_observer(
+                selected, attempt_id=turn.context.attempt_id, worker_run_id=UUID(turn.worker_run_id),
+                connections={"tempo": tempo.url},
+            )
+            scheduled.append((observer, identity, batch))
+        return capture
+
+    async def complete(_settings, messages, *, tools):
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            return _tempo_reply(("sample", "tempo_read_trace", {"trace_id": "trace-1"}))
+        if disposition == "cancelled":
+            cancel_turn(delivery_db, UUID(turn.conversation_id), UUID(turn.turn_id))
+        if disposition == "failed":
+            raise ModelFailure("fixture_error")
+        if disposition == "handoff" and model_calls == 2:
+            raise ModelFailure("invalid_model_response", diagnostics={"parse_reason": "empty_prose"})
+        return _report_reply()
+
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, after_batch=defer,
+                           token_counter=topology_tokenizer, model_name="deepseek-flash", max_context=65536)
+    if disposition == "cancelled":
+        with pytest.raises(ModelFailure, match="context_cancelled"):
+            asyncio.run(run_turn(turn))
+    else:
+        expected = {"failed": AgentRunStatus.FAILED, "handoff": AgentRunStatus.HANDOFF}.get(disposition, AgentRunStatus.REPORT)
+        assert asyncio.run(run_turn(turn)).status is expected
+    observer, identity, batch = scheduled[0]
+    assert len(scheduled) == 1 and tempo.calls == [("/api/traces/trace-1", {})]
+    if disposition == "retired":
+        cleanup_evidence(delivery_db, retention_seconds=0, max_bytes=1)
+    if disposition in {"expired", "stale", "rebound"}:
+        with delivery_db.connection() as conn:
+            if disposition == "expired":
+                conn.execute("UPDATE turn_evidence SET executed_at=now()-interval '366 days' WHERE turn_id=%s", (turn.turn_id,))
+            elif disposition == "stale":
+                conn.execute("UPDATE turns SET attempt_id=%s WHERE id=%s", (uuid4(), turn.turn_id))
+            else:
+                # Repoint the formal link at a different valid canonical origin.
+                from faultlens.persistence.postgres.conversation_repository import deliver_turn
+                from faultlens.react_loop import AgentRunResult
+
+                conversation = UUID(turn.conversation_id)
+                _, _, unrelated_origin = _seed_turn(delivery_db, conversation)
+                unrelated = deliver_turn(delivery_db, conversation, unrelated_origin, [],
+                                         AgentRunResult(AgentRunStatus.REPORT, report="Separate origin", model_turn=2))
+                assert unrelated is not None
+                conn.execute("UPDATE investigation_turns SET investigation_id=%s WHERE turn_id=%s", (unrelated, turn.turn_id))
+    observer(identity, batch)
+    _await_topology_dispatch(dispatcher)
+    observer(identity, batch)
+    _await_topology_dispatch(dispatcher)
+    assert _row(delivery_db, "SELECT count(*) AS n FROM turn_topology_batches WHERE turn_id=%s", (turn.turn_id,)) == {
+        "n": int(disposition in {"report", "handoff"}),
+    }
+
+
+def _trace_with_two_services():
+    def resource(service, start, stop, **lineage):
+        return {
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+            "scopeSpans": [{"spans": [{"traceId": "trace-1", "startTimeUnixNano": str(start),
+                                       "endTimeUnixNano": str(stop), **lineage}]}],
+        }
+
+    return {"batches": [
+        resource("checkout", 1700000000000000000, 1700000003000000000, spanId="root"),
+        resource("payments", 1700000001000000000, 1700000002000000000, spanId="child", parentSpanId="root"),
+    ]}
+
+
 def _report_reply():
     return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": REPORT}}]}
 
@@ -104,11 +354,12 @@ def tempo():
         fixture.close()
 
 
-def _claimed_search(pool, complete, **settings):
-    conversation, _, turn = _seed_turn(pool)
-    attempt, worker = uuid4(), uuid4()
+def _claimed_search(pool, complete, *, conversation_id=None, worker_id=None, after_batch=None, topology_refresh=None, **settings):
+    conversation, _, turn = _seed_turn(pool, conversation_id)
+    attempt, worker = uuid4(), worker_id or uuid4()
     with pool.connection() as conn:
-        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        if worker_id is None:
+            conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
         conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s",
                      (attempt, worker, turn))
 
@@ -130,6 +381,8 @@ def _claimed_search(pool, complete, **settings):
         pool=pool, settings=config, policy=SensitivePolicy(config), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        **({"after_batch": after_batch} if after_batch is not None else {}),
+        **({"topology_refresh": topology_refresh} if topology_refresh is not None else {}),
     )
 
 
@@ -385,6 +638,57 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
     assert tempo.calls == [SEARCH_REQUEST] and len(app.calls) == 2
+
+
+def test_native_worker_topology_write_failure_does_not_interrupt_committed_observation(app: Harness, tempo):
+    app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
+                   FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768",
+                   FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    tempo.trace_payload = _trace_with_two_services()
+    private = "SYNTHETIC-TOPOLOGY-DB-DETAIL"
+    app.replies = [_tempo_reply(
+        ("invalid", "tempo_read_trace", {"trace_id": "../not-a-trace"}),
+        ("sample", "tempo_read_trace", {"trace_id": "trace-1"}),
+    ), _report_reply()]
+    app.start()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(f"""
+            CREATE FUNCTION fail_turn_topology() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION '{private}'; END $$;
+            CREATE TRIGGER fail_turn_topology BEFORE INSERT ON turn_topology_batches
+            FOR EACH ROW EXECUTE FUNCTION fail_turn_topology();
+        """)
+    app.worker()
+    app.wait_for_worker_startup(timeout=30)
+    conversation = app.create()
+    accepted = app.send(conversation, "Inspect the known checkout trace")
+    assert accepted.status_code == 202
+    turn_id = accepted.json()["id"]
+    turn, = app.history(conversation, "handed_off")["turns"]
+    assert turn["id"] == turn_id and turn["result_type"] == "report"
+    assert len(app.calls) == 2 and not app.reply_overflow
+    invalid, sample = _observations((app.calls[1]["body"]["messages"], None))
+    assert invalid[0] == "invalid" and invalid[1]["error_code"] == "invalid_trace_id"
+    assert sample[0] == "sample" and sample[1]["status"] == "success"
+    evidence_id, = sample[1]["evidence_ids"]
+    assert tempo.calls == [("/api/traces/trace-1", {})]
+
+    deadline = monotonic() + 5
+    failures = []
+    while monotonic() < deadline and not failures:
+        failures = [json.loads(line) for line in app.log_text().splitlines()
+                    if '"background_topology_refresh_failed"' in line]
+        if not failures:
+            sleep(0.025)
+    failure, = failures
+    assert (failure["turn_id"], failure["model_round"], failure["error_code"]) == (turn_id, 1, "refresh_failed")
+    assert private not in app.log_text()
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == [(evidence_id,)]
+        assert conn.execute("SELECT count(*) FROM turn_topology_batches").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM topology_refresh_evidence").fetchone() == (0,)
+    detail = app.client.get(f"/api/investigations/{turn['investigation_id']}").json()
+    assert detail["report"] == REPORT and detail["evidence"] == [] and detail["tool_calls"] == []
 
 
 def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_history(app: Harness, tempo):

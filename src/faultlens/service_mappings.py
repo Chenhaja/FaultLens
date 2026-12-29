@@ -144,26 +144,30 @@ def insert_mapping_version(
     conn: Any, *, service: str, connection_id: str, scope: str | None,
     source: str, query_identifier: str, status: str, evidence_id: UUID | None,
     uncertainty: str, evidence_fields: tuple[Any, ...],
-    evidence_turn_id: UUID | None = None,
+    evidence_turn_id: UUID | None = None, turn_topology_batch_id: UUID | None = None,
 ) -> UUID:
     """Allocate and insert a version with already validated provenance."""
-    # Serialize version allocation for each service/connection/scope identity.
+    if turn_topology_batch_id is not None and (status != "candidate" or evidence_turn_id is None):
+        raise ValueError("Turn topology requires candidate provenance")
+    # Serialize each service/connection/scope using the established lock key.
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                  (f"{connection_id}:{scope or ''}:{service}",))
     row = conn.execute(
         "SELECT COALESCE(MAX(version),0)+1 AS next_version FROM service_mapping_versions "
-        "WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s AND service=%s",
-        (connection_id, scope, service),
+        "WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s AND service=%s "
+        "AND (turn_topology_batch_id IS NOT NULL)=%s",
+        (connection_id, scope, service, turn_topology_batch_id is not None),
     ).fetchone()
     next_version = row["next_version"] if hasattr(row, "keys") else row[0]
     identifier = uuid4()
     conn.execute(
         """INSERT INTO service_mapping_versions
            (id,service,connection_id,scope,source,query_identifier,status,evidence_id,
-            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version,evidence_turn_id)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version,
+            evidence_turn_id,turn_topology_batch_id)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (identifier, service, connection_id, scope, source, query_identifier, status,
-         evidence_id, *evidence_fields, uncertainty, next_version, evidence_turn_id),
+         evidence_id, *evidence_fields, uncertainty, next_version, evidence_turn_id, turn_topology_batch_id),
     )
     return identifier
 
@@ -236,8 +240,11 @@ def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
     if not 1 <= limit <= 1000:
         raise ValueError("invalid mapping limit")
     rows = conn.execute(
-        """SELECT * FROM service_mapping_versions WHERE connection_id=%s
-           AND scope IS NOT DISTINCT FROM %s ORDER BY recorded_at DESC,id LIMIT %s""",
+        """SELECT m.id,m.service,m.connection_id,m.scope,m.source,m.query_identifier,m.status,m.evidence_id,
+                  m.evidence_source,m.evidence_target,m.evidence_scope,m.evidence_investigation_id,
+                  m.observed_at,m.uncertainty,m.version,m.recorded_at,m.evidence_turn_id
+           FROM service_mapping_versions m WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s
+           AND m.turn_topology_batch_id IS NULL ORDER BY recorded_at DESC,id LIMIT %s""",
         (connection_id, scope, limit),
     ).fetchall()
     return [dict(row) for row in rows]

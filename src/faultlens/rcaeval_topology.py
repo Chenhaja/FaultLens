@@ -44,7 +44,8 @@ def capture_refresh_artifacts(*, pool: Any, settings: Any,
             raise ValueError("refresh Tempo evidence is unavailable")
         with pool.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM topology_observations WHERE evidence_id=%s AND source='tempo' ORDER BY id",
+                "SELECT * FROM topology_observations o WHERE evidence_id=%s AND source='tempo' "
+                "AND o.turn_topology_batch_id IS NULL ORDER BY id",
                 (evidence_uuid,),
             ).fetchall()
         if len(rows) != 1:

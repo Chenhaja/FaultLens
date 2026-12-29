@@ -44,9 +44,12 @@ def query_observations(conn: Any, *, connection_id: str, scope: str | None, limi
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise ValueError("invalid topology query limit")
     rows = conn.execute(
-        "SELECT o.*, (EXISTS(SELECT 1 FROM investigation_evidence e WHERE e.id=o.evidence_id) "
+        "SELECT o.id,o.evidence_id,o.investigation_id,o.connection_id,o.scope,o.source,o.trace_id,"
+        "o.observed_start,o.observed_end,o.completeness,o.trigger,o.reason,o.edges,o.limitations,o.recorded_at, "
+        "(EXISTS(SELECT 1 FROM investigation_evidence e WHERE e.id=o.evidence_id) "
         "OR EXISTS(SELECT 1 FROM topology_refresh_evidence r WHERE r.id=o.evidence_id)) AS evidence_available "
         "FROM topology_observations o WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s "
+        "AND o.turn_topology_batch_id IS NULL "
         "ORDER BY recorded_at DESC,id LIMIT %s", (connection_id, scope, limit)).fetchall()
     return [dict(row, absence="unknown") for row in rows]
 

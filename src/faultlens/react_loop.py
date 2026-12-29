@@ -9,13 +9,16 @@ from typing import Any, Awaitable, Callable
 
 from faultlens.model import ModelFailure
 from faultlens.tool_pipeline import (
+    AfterBatch,
     CallState,
+    ToolBatchIdentity,
     ToolCall,
     ToolContextFactory,
     ToolWalIdentity,
     ToolWalRecorder,
     encode_tool_result,
     execute_batch,
+    notify_after_batch,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -103,6 +106,7 @@ class AgentRunInput:
     tool_concurrency: int = 4
     before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
     non_investigative_tools: frozenset[str] = frozenset()
+    after_batch: AfterBatch | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -211,16 +215,18 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
                     for call in batch.calls
                 )
+                handoff = None
                 for call in batch.calls:
                     if call.name == "create_investigation" and isinstance(call.result, dict):
                         # The domain handoff is already persisted by its executor;
                         # delivery only records the ReAct checkpoint for this Turn.
                         if call.result.get("investigation_id") is not None:
-                            return AgentRunResult(
+                            handoff = AgentRunResult(
                                 AgentRunStatus.HANDOFF,
                                 handoff=dict(call.result),
                                 model_turn=model_turn,
                             )
+                            break
                     if call.name == "ask_user":
                         receipt = call.result
                         question = receipt.get("question") if isinstance(receipt, dict) else None
@@ -230,7 +236,11 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                                 or receipt.get("call_id", call.call_id) != call.call_id
                                 or not isinstance(question, str) or not question.strip()):
                             return run_result(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
-                        return run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
+                        handoff = run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
+                        break
+                notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
+                if handoff is not None:
+                    return handoff
                 has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)
                 ran_non_investigative_tool |= any(call.name in runtime.non_investigative_tools for call in batch.calls)
                 continue

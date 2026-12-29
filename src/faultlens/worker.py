@@ -313,6 +313,7 @@ async def run() -> None:
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
                 worker_run_id=worker_run_id,
                 complete=complete_conversation, owned=owned, settle_cancel=settle_cancel,
+                topology_refresh=topology_refresh,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
             if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":

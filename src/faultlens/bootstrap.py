@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Coroutine
 from functools import partial
 from typing import Any
 from uuid import UUID
 
-from psycopg_pool import ConnectionPool
+from psycopg import Error as PostgresError
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.evidence_request import EvidenceRef, project_available_evidence
@@ -25,10 +27,11 @@ from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
+from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
 from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
-from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
+from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
@@ -36,6 +39,7 @@ from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
+from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
 
 async def complete_conversation(
@@ -54,6 +58,8 @@ def assemble_claimed_turn(
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
     recovering: bool = False,
+    after_batch: Callable[[UUID | None], AfterBatch] | None = None,
+    topology_refresh: BackgroundTopologyRefresh | None = None,
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
@@ -110,6 +116,21 @@ def assemble_claimed_turn(
     async def service_mappings() -> list[dict[str, Any]]:
         return await asyncio.to_thread(load_verified_service_mappings, pool, connections)
 
+    async def historical_topology() -> list[dict[str, Any]]:
+        try:
+            return await asyncio.to_thread(load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"])
+        except (PostgresError, PoolTimeout):
+            logging.getLogger(__name__).warning("Historical topology unavailable", extra={
+                "event": "historical_turn_topology_unavailable", "turn_id": turn_id,
+            })
+            return []
+
+    preparer = ConversationContextPreparerAdapter(
+        settings, policy, capability.schemas,
+        load_service_mappings=service_mappings if connections else None,
+        load_historical_topology=historical_topology if "tempo" in connections and settings.allow_egress else None,
+    )
+
     async def execute_tool(call: dict[str, Any]) -> tuple[Any, int]:
         try:
             return await capability.execute(call)
@@ -145,7 +166,11 @@ def assemble_claimed_turn(
             request = project_no_tool_request(request)
         if connections:
             request = fit_optional_service_mappings(settings, request, tools)
-        return complete(settings, request, tools=tools)
+        return complete(settings, preparer.project_historical_topology(request, tools), tools=tools)
+
+    if topology_refresh is not None and connections and settings.allow_egress and after_batch is None:
+        after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
+                              connections=connections)
 
     recovery = PostgresTurnRecovery(
         pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
@@ -177,10 +202,7 @@ def assemble_claimed_turn(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
         context=store,
-        preparer=ConversationContextPreparerAdapter(
-            settings, policy, capability.schemas,
-            load_service_mappings=service_mappings if connections else None,
-        ),
+        preparer=preparer,
         model=model_request,
         prepare_response=prepare_response,
         gate=gate,
@@ -198,4 +220,5 @@ def assemble_claimed_turn(
         recovery_source=recovery if recovering else None,
         replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
         check_recovered_material=check_recovered_material if recovering else None,
+        bind_after_batch=after_batch,
     )

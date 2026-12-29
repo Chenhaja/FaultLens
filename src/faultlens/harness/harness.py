@@ -16,7 +16,7 @@ from faultlens.recovery import (
 )
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.safety import SensitiveFailure
-from faultlens.tool_pipeline import ToolCall, ToolContextFactory, ToolWalIdentity, ToolWalRecorder
+from faultlens.tool_pipeline import AfterBatch, ToolCall, ToolContextFactory, ToolWalIdentity, ToolWalRecorder
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
@@ -70,6 +70,7 @@ class ClaimedTurnInput:
     recovery_source: RecoverySource | None = None
     replay_read_only: Mapping[str, RecoveryToolExecutor] | None = None
     check_recovered_material: Callable[[RecoverySnapshot], bool] | None = None
+    bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
@@ -184,6 +185,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
             before_tool_batch=record_frontier if frontier is not None else None,
             non_investigative_tools=turn.non_investigative_tools,
+            after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
         selected_investigation_id=selected_investigation_id,
