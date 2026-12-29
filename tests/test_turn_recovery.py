@@ -8,8 +8,13 @@ from uuid import uuid4
 import pytest
 from psycopg.types.json import Jsonb
 
+from faultlens.conversations import history
 from faultlens.harness import TurnInput, recover_turn
-from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn
+from faultlens.investigation_view import investigation_view
+from faultlens.investigations import cancel
+from faultlens.persistence.postgres.conversation_repository import (
+    PostgresConversationRepository, deliver_turn, running_investigation_context,
+)
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
@@ -98,7 +103,7 @@ class _FixtureRecoverySource:
         return self.postgres.admit(claim)
 
 
-def _recover(pool, claim, model, *, fixture_proof=None, **kwargs):
+def _recover(pool, claim, model, *, fixture_proof=None, selected_investigation_id=None, **kwargs):
     conversation, turn, _, worker = map(str, claim)
     repository = PostgresConversationRepository(pool, *claim)
     recovery = PostgresTurnRecovery(pool, *claim)
@@ -106,7 +111,10 @@ def _recover(pool, claim, model, *, fixture_proof=None, **kwargs):
         recovery = _FixtureRecoverySource(recovery, *fixture_proof)
 
     async def deliver(messages, result):
-        await repository.deliver(messages, result, summary=None, sensitive_processed=False)
+        await repository.deliver(
+            messages, result, summary=None, sensitive_processed=False,
+            selected_investigation_id=selected_investigation_id,
+        )
 
     input_ = TurnInput(AgentRunInput([], model, conversation_id=conversation), deliver, turn_id=turn, worker_run_id=worker)
     result = asyncio.run(recover_turn(input_, recovery, **kwargs))
@@ -148,6 +156,62 @@ def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncerta
     assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
     history = asyncio.run(PostgresConversationRepository(delivery_db, *replacement).load())
     assert history.messages[-1]["content"] == "Continued"
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "cancelled"])
+def test_recovered_report_cannot_change_a_terminal_selected_investigation(delivery_db, terminal_status):
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more evidence"),
+    )
+    selected = running_investigation_context(delivery_db, conversation)
+    assert selected is not None and selected == investigation
+
+    # The recovery caller carries the earlier selection, not a fresh selection
+    # at delivery time. Terminalize it without creating two active Turns.
+    if terminal_status == "completed":
+        _, _, final_turn = _seed_turn(delivery_db, conversation)
+        assert deliver_turn(
+            delivery_db, conversation, final_turn, [],
+            AgentRunResult(AgentRunStatus.REPORT, report="Original report"),
+            selected_investigation_id=selected,
+        ) == selected
+    else:
+        assert cancel(delivery_db, selected)["status"] == "cancelled"
+    terminal_view = investigation_view(delivery_db, selected)
+    assert terminal_view["status"] == terminal_status
+    assert terminal_view["report"] == ("Original report" if terminal_status == "completed" else None)
+
+    call = _request("query")
+    messages = [{"role": "user", "content": "why is the service down?"}, _assistant(call)]
+    original = _claimed_turn(delivery_db, messages, conversation_id=conversation)
+    saved = {"status": "success", "sample": 41}
+    _start(delivery_db, original, 1, call)
+    _event(delivery_db, original, 1, call, ToolWalEventKind.END, saved)
+    replacement = _replace_owner(delivery_db, original)
+    before = history(delivery_db, conversation)
+
+    async def model(messages, tools):
+        assert messages[-1]["tool_call_id"] == "query"
+        assert json.loads(messages[-1]["content"]) == saved
+        return _response()
+
+    result, _ = _recover(
+        delivery_db, replacement, model, fixture_proof=(1, messages), selected_investigation_id=selected,
+    )
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+
+    # A report was produced, but ordinary Turn delivery must reject it.
+    after = history(delivery_db, conversation)
+    assert after["messages"] == before["messages"]
+    assert after["active_investigation"] == before["active_investigation"]
+    assert len(after["turns"]) == len(before["turns"])
+    recovered = after["turns"][-1]
+    assert recovered["id"] == original[1]
+    assert recovered["status"] == "failed" and recovered["error_code"] == "investigation_context_stale"
+    assert recovered["investigation_id"] is None and recovered["assistant_message_id"] is None
+    assert investigation_view(delivery_db, selected) == terminal_view
 
 
 @pytest.mark.parametrize("missing_start", ["all", "interior", "trailing"])
