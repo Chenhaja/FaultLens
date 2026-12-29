@@ -172,9 +172,6 @@ export default function App() {
   const waitingQuestionIdentity = useRef<string | null>(null);
   const [referenceCandidates, setReferenceCandidates] = useState<ReferenceCandidate[]>([]);
   const [referenceIds, setReferenceIds] = useState<string[]>([]);
-  const [directInvestigation, setDirectInvestigation] = useState(false);
-  const [investigationQuestion, setInvestigationQuestion] = useState('');
-  const independentSubmission = useRef<{ question: string; submission_id: string } | null>(null);
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [inspectorInvestigation, setInspectorInvestigation] = useState<Investigation | null>(null);
   const pending = useRef<Record<string, PendingSubmission>>(readPending());
@@ -486,7 +483,7 @@ export default function App() {
 
   useEffect(() => {
     /** 浏览器前进／后退只改变读取范围，不产生消息。 */
-    function onPopState() { setSelected(initialSelection()); setInvestigationId(initialInvestigation()); setDirectInvestigation(false); setError(''); }
+    function onPopState() { setSelected(initialSelection()); setInvestigationId(initialInvestigation()); setError(''); }
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -498,8 +495,6 @@ export default function App() {
     url.searchParams.delete('investigation');
     window.history.pushState(null, '', url);
     setInvestigationId(null);
-    setDirectInvestigation(false);
-    independentSubmission.current = null;
     pinned.current = true;
     setSelected(id);
     setError('');
@@ -511,49 +506,8 @@ export default function App() {
     url.searchParams.set('investigation', id);
     window.history.pushState(null, '', url);
     setSelected(null);
-    setDirectInvestigation(false);
     setInvestigationId(id);
     setError('');
-  }
-
-  function startIndependentInvestigation() {
-    const url = new URL(window.location.href);
-    url.searchParams.delete('conversation');
-    url.searchParams.delete('investigation');
-    window.history.pushState(null, '', url);
-    setSelected(null);
-    setInvestigationId(null);
-    setInvestigation(null);
-    setDirectInvestigation(true);
-    setInvestigationQuestion('');
-    independentSubmission.current = null;
-    setError('');
-  }
-
-  /** 显式入口复用自然语言问题，不创建虚构会话消息。 */
-  async function submitIndependentInvestigation(event: FormEvent) {
-    event.preventDefault();
-    const question = investigationQuestion;
-    if (!question.trim() || busy || loading) return;
-    setBusy(true);
-    setError('');
-    try {
-      if (independentSubmission.current && independentSubmission.current.question !== question) {
-        throw new Error('存在结果不明的调查提交。请重新输入原问题后沿用原提交身份；当前问题未发送。');
-      }
-      const submission = independentSubmission.current ?? { question, submission_id: crypto.randomUUID() };
-      independentSubmission.current = submission;
-      const result = await request<{ id: string; status: string }>('/api/investigations', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question, submission_id: submission.submission_id }),
-      });
-      independentSubmission.current = null;
-      setInvestigationQuestion('');
-      openInvestigation(result.id);
-    } catch (cause) {
-      if (cause instanceof RequestError && [400, 403, 409, 413, 422].includes(cause.status)) independentSubmission.current = null;
-      setError(cause instanceof Error ? cause.message : '调查提交失败，问题已保留。');
-    } finally { setBusy(false); }
   }
 
   async function answerWaitingQuestion(event: FormEvent) {
@@ -734,7 +688,7 @@ export default function App() {
     <aside className="sidebar" aria-label="会话导航">
       <a className="brand" href="/">FaultLens<span>故障调查工作区</span></a>
       <button className="new-session" disabled={busy} onClick={() => void create()}>新建会话</button>
-      <button className="subtle" disabled={busy} onClick={startIndependentInvestigation}>新建独立调查</button>
+      <button className="subtle" disabled={busy} onClick={() => void create()}>新建独立调查</button>
       <nav aria-label="会话列表">
         {sessions.map((session, index) => <button key={session.id} aria-current={selected === session.id ? 'page' : undefined}
           onClick={() => select(session.id)} disabled={busy}>
@@ -759,7 +713,7 @@ export default function App() {
       <p className="sidebar-note">共享运维工作区<br />普通会话 · 首期切片</p>
     </aside>
     <main>
-      <header><div><span className="eyebrow">{investigationId ? 'INVESTIGATION' : 'CONVERSATION'}</span><h1>{investigationId ? '调查详情' : directInvestigation ? '新建独立调查' : selected ? '普通会话' : '开始一次交流'}</h1></div>
+      <header><div><span className="eyebrow">{investigationId ? 'INVESTIGATION' : 'CONVERSATION'}</span><h1>{investigationId ? '调查详情' : selected ? '普通会话' : '开始一次交流'}</h1></div>
         {investigationId && investigation?.conversation_id && <button className="subtle" onClick={() => select(investigation.conversation_id!)}>返回发起会话</button>}
         {investigationId && investigation && ['queued', 'running', 'recovering'].includes(investigation.status) && <button className="subtle" disabled={busy} onClick={() => void cancelInvestigation()}>取消调查</button>}
         {selected && currentTurn && <button className="subtle" disabled={busy} onClick={() => void act('cancel_turn', currentTurn)}>取消本轮</button>}
@@ -911,16 +865,7 @@ export default function App() {
         pinned.current = true; setNewMessages(false);
         if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
       }}>有新消息，回到底部</button>}
-      {!investigationId && directInvestigation && <form onSubmit={event => void submitIndependentInvestigation(event)} className="composer">
-        <label htmlFor="investigation-question">调查问题</label>
-        <textarea id="investigation-question" ref={input} value={investigationQuestion} disabled={busy} rows={3}
-          placeholder="用自然语言描述需要调查的问题；没有现场观测时报告会明确说明限制"
-          onChange={event => setInvestigationQuestion(event.target.value)} />
-        <div className="composer-actions"><span>独立调查不会创建虚构会话消息；调查由后台执行并保存正式报告</span>
-          <button type="submit" disabled={!investigationQuestion.trim() || busy || loading}>发起调查</button>
-        </div>
-      </form>}
-      {!investigationId && !directInvestigation && <form onSubmit={event => void send(event)} className="composer">
+      {!investigationId && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
         {referenceCandidates.length > 0 && <label htmlFor="investigation-references">引用已完成调查报告（可多选，不会重跑或读取底层材料）</label>}
         {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={pendingSubmission?.metadata?.reference_ids ?? referenceIds} disabled={busy || (active && supplementTurnId === null) || loading || !!pendingSubmission?.metadata} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}

@@ -123,6 +123,55 @@ def run_conversation_handoff(app: Harness, env: dict[str, str], cli: Path, confi
     )
 
 
+def run_shared_entry(app: Harness, env: dict[str, str], cli: Path, config: Path) -> None:
+    """Verify that an ordinary reply through the shared entry sends one unmodified message."""
+    calls_before = len(app.calls)
+    app.replies = [{"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "延迟分位数表示给定比例的请求在多长时间内完成。",
+    }}]}]
+    subprocess.run(["node", str(cli), "test", "--config", str(config),
+                    "--grep", "独立入口使用共享输入框原样发送普通消息且不关联调查$"],
+                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+    assert len(app.calls) == calls_before + 1 and not app.reply_overflow
+    assert app.calls[-1]["body"]["messages"][-1] == {
+        "role": "user", "content": "  请解释什么是延迟分位数。\n只需概念说明。  ",
+    }
+
+
+def run_legacy_details(app: Harness, prometheus: PrometheusFixture, env: dict[str, str], cli: Path, config: Path) -> None:
+    """Keep structured-report and evidence coverage on the legacy API and Worker."""
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+        "id": "browser-independent-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+            "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
+            "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
+            "risks": ["不构成根因确认"], "recovery_status": "未验证",
+        })},
+    }]}}]}]
+    calls_before = len(app.calls)
+    subprocess.run(["node", str(cli), "test", "--config", str(config),
+                    "--grep", "旧版独立调查详情可刷新读取报告且不生成会话消息$"],
+                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+    assert len(app.calls) == calls_before + 1 and not app.reply_overflow
+    assert not prometheus.calls
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "browser-prom-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
+        }]}}]},
+        lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "browser-prom-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
+                "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断", "evidence": [json.loads(body["messages"][-1]["content"])["evidence_ids"][0]],
+                "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
+            })},
+        }]}}]},
+    ]
+    calls_before = len(app.calls)
+    subprocess.run(["node", str(cli), "test", "--config", str(config),
+                    "--grep", "Prometheus证据报告提供可点击历史快照$"],
+                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+    assert len(app.calls) == calls_before + 2 and not app.reply_overflow
+    assert prometheus.calls == ["/api/v1/query?query=up"]
+
+
 def run() -> None:
     """启动隔离产品环境，逐个外部模型场景执行浏览器验收。
 
@@ -136,13 +185,15 @@ def run() -> None:
         prometheus = PrometheusFixture()
         try:
             context_only = os.environ.get("FAULTLENS_BROWSER_CONTEXT_ONLY") == "1"
+            shared_composer_only = os.environ.get("FAULTLENS_BROWSER_SHARED_COMPOSER_ONLY") == "1"
             app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "262144"
             app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1800" if context_only else "8192"
             app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "2400" if context_only else "8320"
             app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "100000" if context_only else "32768"
             if not context_only:
                 app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
-                app.env["FAULTLENS_LOKI_URL"] = prometheus.url
+                if not shared_composer_only:
+                    app.env["FAULTLENS_LOKI_URL"] = prometheus.url
             if context_only:
                 app.env.pop("FAULTLENS_PROMETHEUS_URL", None)
                 app.env.pop("FAULTLENS_LOKI_URL", None)
@@ -159,6 +210,15 @@ def run() -> None:
                        FAULTLENS_AUTH_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"])
             cli = ROOT / "frontend/node_modules/@playwright/test/cli.js"
             config = ROOT / "frontend/playwright.config.ts"
+            if shared_composer_only:
+                run_shared_entry(app, env, cli, config)
+                run_conversation_handoff(app, env, cli, config)
+                run_legacy_details(app, prometheus, env, cli, config)
+                assert len(app.calls) == 7 and not app.reply_overflow
+                print(json.dumps({"event": "shared_composer_browser_completed", "scenarios": 4,
+                                  "model_stub_calls": len(app.calls), "prometheus_stub_calls": len(prometheus.calls),
+                                  "paid_model_calls": 0}), flush=True)
+                return
             if os.environ.get("FAULTLENS_BROWSER_HANDOFF_ONLY") == "1":
                 run_conversation_handoff(app, env, cli, config)
                 assert not prometheus.calls
@@ -246,51 +306,25 @@ def run() -> None:
                             "--grep", "敏感正文不残留"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == before, "拒收或结果不明后出现自动补发"
             issue21_calls = len(app.calls)
-            app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-                "id": "browser-independent-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-                    "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
-                    "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
-                    "risks": ["不构成根因确认"], "recovery_status": "未验证",
-                })},
-            }]}}]}]
-            investigation_calls_before = len(app.calls)
-            subprocess.run(["node", str(cli), "test", "--config", str(config),
-                            "--grep", "用户可直接创建独立调查"], cwd=ROOT / "frontend", env=env, check=True)
-            assert len(app.calls) == investigation_calls_before + 1
-            app.env["FAULTLENS_PROMETHEUS_URL"] = prometheus.url
-            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
-            app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
-            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
-            app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
-            app.replies = [
-                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "browser-prom-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
-                }]}}]},
-                lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "browser-prom-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-                        "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断", "evidence": [json.loads(body["messages"][-1]["content"])["evidence_ids"][0]],
-                        "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
-                    })},
-                }]}}]},
-            ]
-            prometheus_calls_before = len(app.calls)
-            subprocess.run(["node", str(cli), "test", "--config", str(config),
-                            "--grep", "Prometheus证据报告"], cwd=ROOT / "frontend", env=env, check=True)
-            assert len(app.calls) == prometheus_calls_before + 2
-            assert len(prometheus.calls) == 1
+            run_legacy_details(app, prometheus, env, cli, config)
             run_conversation_handoff(app, env, cli, config)
             assert len(prometheus.calls) == 1, "普通会话调查续接只读取原文，不查询 Prometheus"
             loki_calls_before = len(app.calls)
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "Loki connection capabilities"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == loki_calls_before, "Loki capability UI must not trigger model calls"
+            shared_composer_calls_before = len(app.calls)
+            run_shared_entry(app, env, cli, config)
+            assert len(prometheus.calls) == 1, "A plain conversation must not query Prometheus"
             assert not app.reply_overflow
-            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 40,
+            print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 41,
                               "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "issue24_scenarios": 1, "issue25_scenarios": 3, "shared_scenarios": 4,
+                              "issue76_candidate_scenarios": 1,
                               "model_stub_calls": len(app.calls), "shared_baseline_stub_calls": 3,
                               "issue20_additional_stub_calls": realtime_calls - 3,
                               "issue21_additional_stub_calls": issue21_calls - realtime_calls,
-                              "issue23_additional_stub_calls": len(app.calls) - issue21_calls,
+                              "issue23_additional_stub_calls": shared_composer_calls_before - issue21_calls,
+                              "issue76_candidate_stub_calls": len(app.calls) - shared_composer_calls_before,
                               "paid_model_calls": 0}, ensure_ascii=False), flush=True)
         finally:
             prometheus.close()
