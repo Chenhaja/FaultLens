@@ -29,6 +29,10 @@ _REPORT_REQUEST = (
     "Tools are unavailable. Write the final investigation report in the assistant response using only available "
     "material. State the scope, impact, evidence and conclusions, alternatives, unknowns, risks, and next steps."
 )
+_CONTROL_FINAL_REQUEST = (
+    "Tools are unavailable. Give a final answer in the assistant response based on the available material. "
+    "State any limits on what was verified."
+)
 _HANDOFF_REQUEST = (
     "The final investigation report could not be delivered. Tools are unavailable. Write a brief handoff "
     "summarizing the available evidence, remaining uncertainties, and the next useful steps."
@@ -139,7 +143,10 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             # A standalone control-only Turn may answer but never escalate to
             # a report or compensating Investigation handoff by iteration alone.
             allow_handoff = has_investigation_material or not ran_non_investigative_tool
-            request_messages = _with_instruction(runtime.messages, _REPORT_REQUEST) if final_round and allow_handoff else runtime.messages
+            request_messages = runtime.messages
+            if final_round:
+                instruction = _REPORT_REQUEST if allow_handoff else _CONTROL_FINAL_REQUEST
+                request_messages = _with_instruction(request_messages, instruction)
             try:
                 response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
@@ -277,7 +284,7 @@ def _assistant_response(response: Any) -> tuple[dict[str, Any] | None, Any]:
 
 
 def _returns_tools(message: dict[str, Any] | None, finish: Any) -> bool:
-    return finish == "tool_calls" or bool(message and (message.get("tool_calls") or message.get("function_call")))
+    return finish in ("tool_calls", "function_call") or bool(message and (message.get("tool_calls") or message.get("function_call")))
 
 
 def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
