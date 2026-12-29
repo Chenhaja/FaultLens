@@ -52,6 +52,7 @@ def assemble_claimed_turn(
         "tempo_discover": (tempo, observe_tempo),
         "tempo_search": (tempo, observe_tempo),
         "tempo_read_trace": (tempo, observe_tempo),
+        "loki_discover": (loki, query_loki),
         "loki_query_logs": (loki, query_loki),
         "loki_query_stats": (loki, query_loki),
     }

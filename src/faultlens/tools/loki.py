@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -86,22 +87,36 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
         return _failure("observation_not_allowed")
 
     arguments = call.arguments
-    target = "logs" if call.name == "loki_query_logs" else "stats"
+    discover = call.name == "loki_discover"
+    query = None if discover else arguments["query"]
     try:
-        start, end = _timestamp(arguments["start"]), _timestamp(arguments["end"])
-        query = arguments["query"]
+        start = _timestamp(arguments["start"]) if "start" in arguments else None
+        end = _timestamp(arguments["end"]) if "end" in arguments else None
         connection_id = connection["url"]
         adapter = LokiAdapter(
             connection_id, username=connection.get("username"), password=connection.get("password"),
             bearer_token=connection.get("bearer_token"), **context.integration_config, admit=observation.admit,
         )
-        limit = arguments.get("limit", adapter.max_entries)
-
-        def request() -> dict[str, Any]:
-            if target == "stats":
-                return adapter.query_stats(query, start, end)
-            raw = adapter.query_logs(query, start, end, limit=limit, direction=arguments.get("direction", "backward"))
-            return _bounded_logs(raw, limit)
+        if discover:
+            if arguments["operation"] == "labels":
+                target = "labels"
+                request = partial(adapter.labels, start=start, end=end)
+            else:
+                label = arguments.get("label")
+                if label is None:
+                    raise LokiFailure("invalid_label")
+                target = "label_values:" + label
+                request = partial(adapter.label_values, label, start=start, end=end)
+        elif query is None or start is None or end is None:
+            return _failure("invalid_observation_arguments")
+        elif call.name == "loki_query_stats":
+            target = "stats"
+            request = partial(adapter.query_stats, query, start, end)
+        else:
+            target = "logs"
+            limit = arguments.get("limit", adapter.max_entries)
+            request = partial(adapter.query_logs, query, start, end, limit=limit,
+                              direction=arguments.get("direction", "backward"))
 
         try:
             raw = request()
@@ -110,6 +125,10 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
                 raise
             # The second request must pass the same last-use Turn fence.
             raw = request()
+        if target == "logs":
+            raw = _bounded_logs(raw, limit)
+        if discover and (not isinstance(raw["data"], list) or any(not isinstance(item, str) for item in raw["data"])):
+            raise LokiFailure("invalid_response")
     except ObservationDenied:
         return _failure("observation_not_allowed")
     except LokiFailure as exc:

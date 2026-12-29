@@ -175,12 +175,85 @@ def test_claimed_loki_masks_echoed_connection_credentials_before_evidence_and_eg
     assert _calls(loki) == [LOG_REQUEST]
 
 
+@pytest.mark.parametrize(("arguments", "expected_request", "target", "data", "warnings", "completeness"), [
+    pytest.param({"operation": "labels"}, ("/loki/api/v1/labels", {}), "labels", ["app", "level"], [],
+                 "complete", id="labels-without-range"),
+    pytest.param({"operation": "labels"}, ("/loki/api/v1/labels", {}), "labels", [], [],
+                 "empty", id="empty"),
+    pytest.param({"operation": "label_values", "label": "app", "start": RANGE["start"], "end": RANGE["end"]},
+                 ("/loki/api/v1/label/app/values", {"start": ["1700000000000000000"], "end": ["1700000060000000000"]}),
+                 "label_values:app", ["fixture-private", "api"], ["partial fixture-private"], "partial", id="label-values"),
+])
+def test_claimed_loki_discovery_commits_scoped_sanitized_metadata_before_model(
+    delivery_db, loki, arguments, expected_request, target, data, warnings, completeness,
+):
+    loki.payload = {"status": "success", "data": data, "warnings": warnings}
+    requests = []
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(messages)
+        if len(requests) == 1:
+            assert "loki_discover" in {schema["function"]["name"] for schema in tools}
+            return _tool_reply(("discover", "loki_discover", arguments))
+        (call_id, observed), = _observations(messages)
+        assert call_id == "discover" and observed["status"] == "success" and observed["requeried"] is True
+        expected_data = ["[REDACTED]", "api"] if warnings else data
+        expected_warnings = ["partial [REDACTED]"] if warnings else []
+        assert observed["data"]["data"] == expected_data and observed["warnings"] == expected_warnings
+        assert observed["completeness"] == completeness
+        assert _row(delivery_db, "SELECT id::text,source,target,connection_id,query,observed_start,observed_end,"
+                                "model_turn,call_id,completeness,value,warnings,sensitive_processed "
+                                "FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) == {
+            "id": observed["evidence_ids"][0], "source": "loki", "target": target, "connection_id": loki.url,
+            "query": None, "model_turn": 1, "call_id": "discover", "completeness": completeness,
+            "observed_start": datetime.fromisoformat(arguments["start"]) if "start" in arguments else None,
+            "observed_end": datetime.fromisoformat(arguments["end"]) if "end" in arguments else None,
+            "value": observed["data"], "warnings": expected_warnings, "sensitive_processed": bool(warnings),
+        }
+        return _report_reply()
+
+    turn = _claimed_turn(delivery_db, complete, loki_url=loki.url, loki_bearer_token="fixture-private")
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    assert len(requests) == 2 and _calls(loki) == [expected_request]
+
+
+@pytest.mark.parametrize(("arguments", "payload", "code", "count"), [
+    pytest.param({"operation": "label_values"}, None, "invalid_label", 0, id="label-required"),
+    pytest.param({"operation": "labels", "start": RANGE["start"]}, None, "invalid_range", 0, id="incomplete-range"),
+    pytest.param({"operation": "label_values", "label": "invalid/label"}, None, "invalid_label", 0, id="invalid-label"),
+    pytest.param({"operation": "labels"}, {"status": "success", "data": {"bad": "shape"}},
+                 "invalid_response", 1, id="not-label-list"),
+])
+def test_claimed_loki_discovery_rejects_bad_arguments_or_response_without_retry(delivery_db, loki, arguments, payload, code, count):
+    loki.payload = payload
+    turn, result, requests = _run_query(delivery_db, _tool_reply(("discover", "loki_discover", arguments)), loki_url=loki.url)
+    assert result.status is AgentRunStatus.REPORT and len(loki.calls) == count
+    assert _observations(requests[1][0]) == [("discover", {
+        "status": "failed", "error_code": code, "evidence_ids": [], "requeried": False,
+    })]
+    assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
+
+
+def test_claimed_loki_discovery_retries_a_transient_failure_once(delivery_db, loki):
+    events = iter([None, (200, {"status": "success", "data": ["api"]})])
+    loki.reply = lambda *_: next(events)
+    turn, result, requests = _run_query(delivery_db, _tool_reply(("discover", "loki_discover", {
+        "operation": "label_values", "label": "app",
+    })), loki_url=loki.url)
+    assert result.status is AgentRunStatus.REPORT and _calls(loki) == [("/loki/api/v1/label/app/values", {})] * 2
+    (_, observed), = _observations(requests[1][0])
+    assert observed["status"] == "success" and observed["data"]["data"] == ["api"]
+    assert _row(delivery_db, "SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) == {
+        "id": observed["evidence_ids"][0],
+    }
+
+
 @pytest.mark.parametrize("entries", [0, 1], ids=["empty", "complete"])
 def test_claimed_loki_stats_uses_the_same_scoped_snapshot_seam(delivery_db, loki, entries):
     loki.payload = {"status": "success", "data": {"entries": entries, "streams": entries, "bytes": 7 * entries}}
     turn, result, requests = _run_query(delivery_db, _tool_reply(("stats", "loki_query_stats", RANGE)), loki_url=loki.url)
     assert result.status is AgentRunStatus.REPORT
-    assert requests[0][1] == {"ask_user", "read_context_message", "loki_query_logs", "loki_query_stats"}
+    assert requests[0][1] == {"ask_user", "read_context_message", "loki_discover", "loki_query_logs", "loki_query_stats"}
     assert _calls(loki) == [STATS_REQUEST]
     (call_id, observed), = _observations(requests[1][0])
     assert call_id == "stats" and observed["status"] == "success"
@@ -253,15 +326,21 @@ def test_claimed_loki_rejects_unavailable_or_unbounded_dispatch_without_network(
     assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
 
 
+@pytest.mark.parametrize(("name", "arguments", "expected_request"), [
+    pytest.param("loki_query_logs", LOGS, LOG_REQUEST, id="logs"),
+    pytest.param("loki_discover", {"operation": "labels"}, ("/loki/api/v1/labels", {}), id="discovery"),
+])
 @pytest.mark.parametrize("loss", ["cancelling", "stale-owner"])
 @pytest.mark.parametrize("disconnect", [True, False], ids=["before-retry", "before-save"])
-def test_claimed_loki_rechecks_the_turn_fence_before_retry_or_saving_evidence(delivery_db, loki, loss, disconnect):
+def test_claimed_loki_rechecks_the_turn_fence_before_retry_or_saving_evidence(
+    delivery_db, loki, loss, disconnect, name, arguments, expected_request,
+):
     requests = []
 
     async def complete(_settings, messages, *, tools):
         requests.append(messages)
         assert len(requests) == 1, "lost Turn tried to resume the model"
-        return _tool_reply(("logs", "loki_query_logs", LOGS))
+        return _tool_reply(("observed", name, arguments))
 
     turn = _claimed_turn(delivery_db, complete, loki_url=loki.url)
 
@@ -275,7 +354,7 @@ def test_claimed_loki_rechecks_the_turn_fence_before_retry_or_saving_evidence(de
 
     loki.reply = lose_fence
     assert asyncio.run(run_turn(turn)).status is AgentRunStatus.FAILED
-    assert _calls(loki) == [LOG_REQUEST]
+    assert _calls(loki) == [expected_request]
     assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
 
 
@@ -297,7 +376,8 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
 
     loki.reply = loki_reply
     app.replies = [
-        _tool_reply(("rejected", "loki_query_logs", {**LOGS, "url": "http://127.0.0.1:1"}),
+        _tool_reply(("rejected", "loki_discover", {"operation": "labels", "url": "http://127.0.0.1:1"}),
+                    ("discover", "loki_discover", {"operation": "labels"}),
                     ("logs", "loki_query_logs", LOGS), ("stats", "loki_query_stats", RANGE)),
         _report_reply(),
     ]
@@ -320,14 +400,15 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
     assert turn["id"] == response.json()["id"] and turn["result_type"] == "report"
     assert len(app.calls) == 2 and not app.reply_overflow
     assert {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]} == {
-        "ask_user", "read_context_message", "loki_query_logs", "loki_query_stats",
+        "ask_user", "read_context_message", "loki_discover", "loki_query_logs", "loki_query_stats",
     }
     observed = _observations(app.calls[1]["body"]["messages"])
-    assert [call_id for call_id, _ in observed] == ["rejected", "logs", "stats"]
-    rejected, logs, stats = [result for _, result in observed]
+    assert [call_id for call_id, _ in observed] == ["rejected", "discover", "logs", "stats"]
+    rejected, discovery, logs, stats = [result for _, result in observed]
     assert rejected == {"status": "failed", "error_code": "invalid_observation_arguments",
                         "evidence_ids": [], "requeried": False}
-    assert logs["status"] == stats["status"] == "success"
+    assert discovery["status"] == logs["status"] == stats["status"] == "success"
+    assert discovery["data"]["data"] == ["app", "level"]
     assert json.loads(logs["data"]["data"]["result"][0]["values"][0][1]) == {
         "private_field": "[REDACTED]", "event": "timeout",
     }
@@ -335,13 +416,15 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT id::text,call_id,target,value,sensitive_processed FROM turn_evidence "
                             "WHERE turn_id=%s ORDER BY call_id", (turn["id"],)).fetchall() == [
+            (discovery["evidence_ids"][0], "discover", "labels", discovery["data"], False),
             (logs["evidence_ids"][0], "logs", "logs", logs["data"], True),
             (stats["evidence_ids"][0], "stats", "stats", stats["data"], False),
         ]
         receipts = conn.execute("SELECT call_id,status,result FROM investigation_tool_calls "
                                 "WHERE turn_id=%s ORDER BY call_index", (turn["id"],)).fetchall()
     assert receipts == ([] if wal_failure else [
-        ("rejected", "failed", rejected), ("logs", "completed", logs), ("stats", "completed", stats),
+        ("rejected", "failed", rejected), ("discover", "completed", discovery),
+        ("logs", "completed", logs), ("stats", "completed", stats),
     ])
     if wal_failure:
         assert "tool WAL event persistence failed (start)" in app.log_text()
@@ -351,5 +434,6 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
     assert app.history(conversation) == history
     assert app.client.get(detail_url).json() == detail.json()
     calls = _calls(loki)
-    assert len(calls) == 3 and calls.count(LOG_REQUEST) == 2 and calls.count(STATS_REQUEST) == 1
+    assert len(calls) == 4 and calls.count(LOG_REQUEST) == 2 and calls.count(STATS_REQUEST) == 1
+    assert calls.count(("/loki/api/v1/labels", {})) == 1
     assert len(app.calls) == 2
