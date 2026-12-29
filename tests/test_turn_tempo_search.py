@@ -29,13 +29,66 @@ SEARCH = {
 SEARCH_REQUEST = ("/api/search", {"query": [SEARCH["query"]], "start": ["1700000000"],
                                  "end": ["1700000060"], "limit": ["2"]})
 REPORT = "Reviewed the bounded Tempo search snapshot."
+TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace"}
+
+
+def _tempo_reply(*calls):
+    return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+        for call_id, name, arguments in calls
+    ]}}]}
 
 
 def _search_reply(*calls):
-    return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
-        {"id": call_id, "type": "function", "function": {"name": "tempo_search", "arguments": json.dumps(arguments)}}
-        for call_id, arguments in calls
-    ]}}]}
+    return _tempo_reply(*((call_id, "tempo_search", arguments) for call_id, arguments in calls))
+
+
+@pytest.mark.parametrize(("args", "path", "target", "key", "value"), [
+    ({"operation": "tags"}, "/api/search/tags", "tags", "tagNames", ["service.name"]),
+    ({"operation": "tag_values", "tag": "service.name"}, "/api/search/tag/service.name/values",
+     "tag_values:service.name", "values", ["checkout"]),
+])
+def test_claimed_tempo_discovery_persists_the_configured_metadata_read(delivery_db, tempo, args, path, target, key, value):
+    turn, result, requests = _run_search(delivery_db, [_tempo_reply(("discover", "tempo_discover", args)), _report_reply()],
+                                         tempo_url=tempo.url)
+    assert result.status is AgentRunStatus.REPORT
+    assert "tempo_discover" in requests[0][1] and "tempo_read_evidence" not in requests[0][1]
+    assert tempo.calls == [(path, {})]
+    (_, observed), = _observations(requests[1])
+    assert observed["status"] == "success" and observed["data"]["data"][key] == value
+    assert _row(delivery_db, "SELECT id::text,source,target,query,connection_id,value FROM turn_evidence WHERE turn_id=%s",
+                (turn.turn_id,)) == {"id": observed["evidence_ids"][0], "source": "tempo", "target": target,
+                                      "query": None, "connection_id": tempo.url, "value": observed["data"]}
+
+
+def test_claimed_tempo_trace_delivers_sanitized_span_lineage_after_snapshot_commit(delivery_db, tempo):
+    tempo.trace_payload = {"batches": [{"scopeSpans": [{"spans": [
+        {"traceId": "trace-1", "spanId": "root"},
+        {"traceId": "trace-1", "spanId": "child", "parentSpanId": "root", "private_field": "synthetic detail"},
+    ]}]}]}
+    replies = iter([_tempo_reply(("trace", "tempo_read_trace", {"trace_id": "trace-1"}))])
+
+    async def complete(_settings, messages, *, tools):
+        first = next(replies, None)
+        if first is not None:
+            assert "tempo_read_trace" in {schema["function"]["name"] for schema in tools}
+            return first
+        (call_id, observed), = _observations((messages, None))
+        assert call_id == "trace" and observed["status"] == "success"
+        spans = observed["data"]["data"]["batches"][0]["scopeSpans"][0]["spans"]
+        assert spans[1]["parentSpanId"] == spans[0]["spanId"] == "root"
+        assert spans[1]["private_field"] == "[REDACTED]"
+        assert _row(delivery_db, "SELECT id::text,source,target,query,connection_id,value,sensitive_processed "
+                                "FROM turn_evidence WHERE turn_id=%s AND call_id='trace'", (turn.turn_id,)) == {
+            "id": observed["evidence_ids"][0], "source": "tempo", "target": "trace:trace-1", "query": None,
+            "connection_id": tempo.url, "value": observed["data"], "sensitive_processed": True,
+        }
+        return _report_reply()
+
+    turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url, sensitive_fields=("private_field",))
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.REPORT
+    assert tempo.calls == [("/api/traces/trace-1", {})]
 
 
 def _report_reply():
@@ -115,7 +168,7 @@ def test_claimed_turn_commits_tempo_search_before_delivering_the_normalized_resu
     result = asyncio.run(run_turn(turn))
 
     assert result.status is AgentRunStatus.REPORT
-    assert requests[0][1] == {"ask_user", "read_context_message", "tempo_search"}
+    assert requests[0][1] == {"ask_user", "read_context_message"} | TEMPO_TOOLS
     assert tempo.calls == [SEARCH_REQUEST]
     (call_id, observed), = _observations(requests[1])
     assert call_id == "search" and observed["status"] == "success" and observed["requeried"] is True
@@ -148,7 +201,7 @@ def test_claimed_turn_commits_tempo_search_before_delivering_the_normalized_resu
 def test_claimed_search_only_retries_transient_transport_failures(delivery_db, tempo, reply, expected_calls,
                                                                status, code_or_completeness):
     events = iter(reply)
-    tempo.search_reply = lambda: next(events)
+    tempo.replies["/api/search"] = lambda: next(events)
     # A whole-second range keeps the empty/truncated classification independent of rounding warnings.
     exact = {**SEARCH, "start": "2023-11-14T22:13:20Z"}
     turn, result, requests = _run_search(delivery_db, [_search_reply(("search", exact)), _report_reply()],
@@ -170,7 +223,7 @@ def test_claimed_search_only_retries_transient_transport_failures(delivery_db, t
 
 def test_claimed_tempo_search_does_not_deliver_echoed_connection_secrets(delivery_db, tempo):
     simulated_secret = uuid4().hex
-    tempo.search_reply = lambda: (200, {"traces": [{"traceID": "trace-1", "upstream_echo": simulated_secret}]})
+    tempo.replies["/api/search"] = lambda: (200, {"traces": [{"traceID": "trace-1", "upstream_echo": simulated_secret}]})
     turn, result, requests = _run_search(delivery_db, [_search_reply(("search", SEARCH)), _report_reply()],
                                          tempo_url=tempo.url, tempo_bearer_token=simulated_secret)
     assert result.status is AgentRunStatus.REPORT
@@ -202,9 +255,14 @@ def test_claimed_search_without_egress_returns_a_per_call_denial(delivery_db, te
 
 
 @pytest.mark.parametrize("loss", ["cancelling", "stale-owner"])
-def test_claimed_search_rechecks_ownership_and_cancellation_before_retry_or_evidence(delivery_db, tempo, loss):
+@pytest.mark.parametrize(("name", "arguments", "expected_request"), [
+    ("tempo_search", SEARCH, SEARCH_REQUEST),
+    ("tempo_read_trace", {"trace_id": "trace-1"}, ("/api/traces/trace-1", {})),
+])
+def test_claimed_tempo_rechecks_ownership_and_cancellation_before_retry(delivery_db, tempo, loss, name, arguments,
+                                                                        expected_request):
     async def complete(_settings, messages, *, tools):
-        return _search_reply(("search", SEARCH))
+        return _tempo_reply(("read", name, arguments))
 
     turn = _claimed_search(delivery_db, complete, tempo_url=tempo.url)
 
@@ -216,12 +274,57 @@ def test_claimed_search_rechecks_ownership_and_cancellation_before_retry_or_evid
                 conn.execute("UPDATE turns SET attempt_id=%s WHERE id=%s", (uuid4(), turn.turn_id))
         return None
 
-    tempo.search_reply = lose_fence_then_disconnect
+    tempo.replies[expected_request[0]] = lose_fence_then_disconnect
     # An interrupted attempt must not admit a second transport request, even
     # though the first failure qualifies for retry.
     result = asyncio.run(run_turn(turn))
     assert result.status is AgentRunStatus.FAILED
-    assert tempo.calls == [SEARCH_REQUEST]
+    assert tempo.calls == [expected_request]
+    assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
+
+
+@pytest.mark.parametrize(("name", "arguments", "path", "data"), [
+    pytest.param("tempo_discover", {"operation": "tags"}, "/api/search/tags", {"tagNames": []}, id="tags"),
+    pytest.param("tempo_discover", {"operation": "tag_values", "tag": "service.name"},
+                 "/api/search/tag/service.name/values", {"tagValues": []}, id="tag-values"),
+    pytest.param("tempo_read_trace", {"trace_id": "trace-1"}, "/api/traces/trace-1", {"batches": []}, id="trace"),
+])
+@pytest.mark.parametrize(("case", "status", "calls"), [
+    ("transient", "success", 2), ("empty", "success", 1), ("auth", "failed", 1), ("oversized", "failed", 1),
+])
+def test_claimed_tempo_reads_retry_only_transient_errors_and_keep_bounds(delivery_db, tempo, name, arguments,
+                                                                       path, data, case, status, calls):
+    replies = {
+        "transient": [None, (200, data)], "empty": [(200, data)], "auth": [(401, {})],
+        "oversized": [(200, {**data, "padding": "x" * 3000})],
+    }
+    events = iter(replies[case])
+    tempo.replies[path] = lambda: next(events)
+    turn, result, requests = _run_search(delivery_db, [_tempo_reply(("read", name, arguments)), _report_reply()],
+                                        tempo_url=tempo.url)
+    assert result.status is AgentRunStatus.REPORT and tempo.calls == [(path, {})] * calls
+    (_, observed), = _observations(requests[1])
+    assert observed["status"] == status
+    row = _row(delivery_db, "SELECT id::text,completeness FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,))
+    if status == "success":
+        assert observed["completeness"] == "empty"
+        assert row == {"id": observed["evidence_ids"][0], "completeness": "empty"}
+    else:
+        assert observed["error_code"] == {"auth": "tempo_unauthorized", "oversized": "response_limit"}[case]
+        assert row is None and not observed["evidence_ids"]
+
+
+@pytest.mark.parametrize(("name", "arguments", "code"), [
+    ("tempo_discover", {"operation": "tag_values"}, "invalid_observation_arguments"),
+    ("tempo_discover", {"operation": "tag_values", "tag": "a" * 256}, "invalid_attribute"),
+    ("tempo_read_trace", {"trace_id": "a" * 129}, "invalid_trace_id"),
+])
+def test_claimed_tempo_rejects_invalid_metadata_or_trace_arguments_without_io(delivery_db, tempo, name, arguments, code):
+    turn, result, requests = _run_search(delivery_db, [_tempo_reply(("read", name, arguments)), _report_reply()],
+                                        tempo_url=tempo.url)
+    assert result.status is AgentRunStatus.REPORT and tempo.calls == []
+    assert _observations(requests[1]) == [("read", {"status": "failed", "error_code": code,
+                                                   "evidence_ids": [], "requeried": False})]
     assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
 
 
@@ -230,7 +333,7 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
                    FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768",
                    FAULTLENS_MAX_RESPONSE_BYTES="32768")
-    tempo.search_reply = lambda: (200, {"traces": [{"traceID": "trace-1", "rootServiceName": "checkout",
+    tempo.replies["/api/search"] = lambda: (200, {"traces": [{"traceID": "trace-1", "rootServiceName": "checkout",
                                                    "private_field": "synthetic field value"}]})
     # The first call is model-admitted but violates the tool's argument schema.
     # Its arbitrary target must never be used; its sibling still gets evidence.
@@ -256,7 +359,7 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert turn["id"] == turn_id and turn["result_type"] == "report"
     assert len(app.calls) == 2 and not app.reply_overflow
     tools = {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]}
-    assert tools == {"ask_user", "read_context_message", "tempo_search"}
+    assert tools == {"ask_user", "read_context_message"} | TEMPO_TOOLS
     tool_messages = [message for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
     assert [message["tool_call_id"] for message in tool_messages] == ["invalid", "search"]
     failed, observed = [json.loads(message["content"]) for message in tool_messages]
@@ -282,3 +385,55 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
     assert tempo.calls == [SEARCH_REQUEST] and len(app.calls) == 2
+
+
+def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_history(app: Harness, tempo):
+    app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
+                   FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768",
+                   FAULTLENS_MAX_RESPONSE_BYTES="32768")
+    discover_path = "/api/search/tag/service.name/values"
+    discover_replies = iter([None, (200, {"values": ["checkout"]})])
+    tempo.replies[discover_path] = lambda: next(discover_replies)
+    app.replies = [_tempo_reply(
+        ("invalid", "tempo_read_trace", {"trace_id": "../not-a-trace"}),
+        ("discovery", "tempo_discover", {"operation": "tag_values", "tag": "service.name"}),
+        ("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
+    ), _report_reply()]
+    app.start(worker=True)
+    app.wait_for_worker_startup(timeout=30)
+    conversation = app.create()
+    accepted = app.send(conversation, "Read Tempo service names and the known checkout trace")
+    assert accepted.status_code == 202
+    history = app.history(conversation, "handed_off")
+    turn, = history["turns"]
+    assert turn["id"] == accepted.json()["id"] and turn["result_type"] == "report"
+    assert {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]} == {
+        "ask_user", "read_context_message",
+    } | TEMPO_TOOLS
+    results = _observations((app.calls[1]["body"]["messages"], None))
+    assert [call_id for call_id, _ in results] == ["invalid", "discovery", "trace"]
+    failed, discovery, trace = (result for _, result in results)
+    assert failed["error_code"] == "invalid_trace_id" and failed["evidence_ids"] == []
+    assert discovery["data"]["data"]["values"] == ["checkout"]
+    spans = trace["data"]["data"]["batches"][0]["scopeSpans"][0]["spans"]
+    assert spans[1]["parentSpanId"] == spans[0]["spanId"] == "span-root"
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT target,id::text,value FROM turn_evidence WHERE turn_id=%s ORDER BY target",
+                            (turn["id"],)).fetchall() == [
+            ("tag_values:service.name", discovery["evidence_ids"][0], discovery["data"]),
+            ("trace:trace-1", trace["evidence_ids"][0], trace["data"]),
+        ]
+        assert conn.execute("SELECT call_id,status,result FROM investigation_tool_calls WHERE turn_id=%s ORDER BY call_index",
+                            (turn["id"],)).fetchall() == [
+            (call_id, "failed" if call_id == "invalid" else "completed", result) for call_id, result in results
+        ]
+    detail_url = f"/api/investigations/{turn['investigation_id']}"
+    detail = app.client.get(detail_url)
+    assert detail.status_code == 200 and detail.json()["report"] == REPORT
+    assert detail.json()["evidence"] == [] and detail.json()["tool_calls"] == []
+    assert app.history(conversation) == history
+    assert app.client.get(detail_url).json() == detail.json()
+    assert len(app.calls) == 2 and not app.reply_overflow
+    assert tempo.calls.count((discover_path, {})) == 2
+    assert tempo.calls.count(("/api/traces/trace-1", {})) == 1
+    assert len(tempo.calls) == 3

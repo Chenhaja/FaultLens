@@ -25,10 +25,11 @@ from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
+from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.prometheus_discovery import discover_prometheus
-from faultlens.tools.tempo import TempoSearchConfig, search_tempo
+from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 
 
 def assemble_claimed_turn(
@@ -42,11 +43,17 @@ def assemble_claimed_turn(
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
-    prometheus_config = PrometheusToolConfig.configured(settings)
+    prometheus = PrometheusToolConfig.configured(settings)
+    tempo = TempoToolConfig.configured(settings)
+    loki = LokiToolConfig.configured(settings)
     observation_bindings = {
-        "prometheus_discover": (prometheus_config, discover_prometheus),
-        "prometheus_query": (prometheus_config, query_prometheus),
-        "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+        "prometheus_discover": (prometheus, discover_prometheus),
+        "prometheus_query": (prometheus, query_prometheus),
+        "tempo_discover": (tempo, observe_tempo),
+        "tempo_search": (tempo, observe_tempo),
+        "tempo_read_trace": (tempo, observe_tempo),
+        "loki_query_logs": (loki, query_loki),
+        "loki_query_stats": (loki, query_loki),
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}

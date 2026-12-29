@@ -1,6 +1,7 @@
 """受控 Loki HTTP API adapter；地址与凭证只来自部署配置。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 import json
 import math
@@ -14,9 +15,10 @@ import httpx
 class LokiFailure(RuntimeError):
     """Loki 查询或响应未满足受控协议。"""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
         super().__init__(code)
         self.code = code
+        self.retryable = retryable
 
 
 class LokiAdapter:
@@ -36,6 +38,7 @@ class LokiAdapter:
         allow_egress: bool = True,
         allow_insecure_monitoring_http: bool = False,
         transport: httpx.BaseTransport | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> None:
         parts = urlsplit(base_url)
         if (
@@ -62,6 +65,7 @@ class LokiAdapter:
         self.headers = {"Authorization": "Bearer " + bearer_token} if bearer_token else {}
         self.allow_egress = allow_egress
         self.transport = transport
+        self.admit = admit
 
     def _request(self, endpoint: str, params: dict[str, str] | list[tuple[str, str]]) -> dict[str, Any]:
         if not self.allow_egress:
@@ -69,6 +73,9 @@ class LokiAdapter:
         started = time.monotonic()
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds, transport=self.transport) as client:
+                # The Turn admission transaction must exit before network I/O.
+                if self.admit is not None:
+                    self.admit()
                 with client.stream("GET", self.base_url + "/loki/api/v1/" + endpoint, params=cast(Any, params), headers=self.headers, auth=self.auth) as response:
                     if response.status_code in {401, 403}:
                         raise LokiFailure("loki_unauthorized")
@@ -88,7 +95,10 @@ class LokiAdapter:
         except LokiFailure:
             raise
         except (httpx.HTTPError, TimeoutError) as exc:
-            raise LokiFailure("loki_http_error") from exc
+            raise LokiFailure("loki_http_error", retryable=isinstance(exc, (
+                httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError,
+                httpx.ConnectTimeout, httpx.ReadTimeout,
+            ))) from exc
         try:
             value = json.loads(body)
         except (ValueError, UnicodeError) as exc:
