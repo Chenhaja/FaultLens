@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
@@ -13,8 +14,9 @@ import httpx
 import pytest
 from psycopg.types.json import Jsonb
 
+from faultlens import supervisor
 from faultlens.bootstrap import assemble_claimed_turn
-from faultlens.conversations import cancel_turn, history
+from faultlens.conversations import cancel_turn, create_conversation, history, submit
 from faultlens.harness import TurnInput, recover_turn, run_turn
 from faultlens.investigation_view import investigation_view
 from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports
@@ -24,6 +26,7 @@ from faultlens.persistence.postgres.conversation_repository import (
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
 from faultlens.prometheus import PrometheusAdapter
+from faultlens.queue import create_queue
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
@@ -176,7 +179,7 @@ def _local_tokenizer():
     ))
 
 
-def _assembled(pool, claim, tokenizer, complete):
+def _assembled(pool, claim, tokenizer, complete, *, recovering=False, **overrides):
     conversation, turn, attempt, worker = claim
     settings = SimpleNamespace(
         dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(), sensitive_fields=(), sensitive_patterns=(),
@@ -194,10 +197,14 @@ def _assembled(pool, claim, tokenizer, complete):
             (turn_id, attempt_id, worker),
         ).fetchone()
 
+    for name, value in overrides.items():
+        setattr(settings, name, value)
+    recovery = {"recovering": True} if recovering else {}
     return assemble_claimed_turn(
         pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        **recovery,
     )
 
 
@@ -273,6 +280,217 @@ def test_claimed_turn_recovers_retained_prometheus_result_without_wal_end(delive
     delivered_history = history(delivery_db, original[0])
     assert [record["id"] for record in delivered_history["turns"]] == [original[1]]
     assert delivered_history["messages"][-1]["content"] == "Continued"
+
+
+def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_prometheus_call(
+    delivery_db, monkeypatch, _local_tokenizer,
+):
+    queries = []
+    sample = {"resultType": "vector", "result": [{"metric": {}, "value": [1700000000, "42"]}]}
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"status": "success", "data": sample})
+
+    _metric_transport(monkeypatch, upstream)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(*(_request(call, args={"mode": "instant", "query": call})
+                                for call in ("saved", "refresh", "unknown")))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    # Keep the test crash ahead of all sibling dispatch, not merely behind a semaphore.
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    wal = turn.tool_wal
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    saved_id = str(_row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (original[1],))["id"])
+    assert queries == ["saved"]
+
+    replacement = _replace_owner(delivery_db, original)
+    requests = []
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        assert tools and all(tool["function"]["name"] not in {"tcp_tls_check", "http_health_check"} for tool in tools)
+        return _response()
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, model, recovering=True)))
+    assert (result.status, result.model_turn) == (AgentRunStatus.REPORT, 2)
+    assert queries == ["saved", "refresh"]
+    messages, = requests
+    results = [(message["tool_call_id"], json.loads(message["content"]))
+               for message in messages if message["role"] == "tool"]
+    assert [call_id for call_id, _ in results] == ["saved", "refresh", "unknown"]
+    saved, refreshed, unknown = [result for _, result in results]
+    assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
+    assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+    assert len(refreshed["evidence_ids"]) == 1 and refreshed["evidence_ids"] != [saved_id]
+    assert unknown == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+    delivered = history(delivery_db, original[0])
+    assert [record["id"] for record in delivered["turns"]] == [original[1]]
+    assert delivered["messages"][-1]["content"] == "Continued"
+    assert _row(delivery_db, "SELECT attempt_id,worker_run_id,recovery_count,recovery_frontier FROM turns WHERE id=%s",
+                (original[1],)) == {"attempt_id": replacement[2], "worker_run_id": replacement[3],
+                                    "recovery_count": 1, "recovery_frontier": None}
+
+
+@pytest.mark.parametrize("replacement_settings", [
+    {"allow_egress": False}, {"prometheus_url": "https://different.test"},
+    {"prometheus_url": None}, {"sensitive_patterns": ("process_start_time_seconds",)},
+], ids=["egress-disabled", "changed-source", "missing-source", "changed-sensitive-policy"])
+def test_assembled_replacement_refuses_unusable_proof_without_model_or_source(
+    delivery_db, monkeypatch, _local_tokenizer, replacement_settings,
+):
+    def forbidden_source(request):
+        pytest.fail(f"unusable proof made an external observation: {request.url.path}")
+
+    _metric_transport(monkeypatch, forbidden_source)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("query", args={"mode": "instant", "query": "process_start_time_seconds"}))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+
+    async def before_dispatch(event):
+        if event.kind is ToolWalEventKind.START:
+            raise _Interrupted
+
+    turn.tool_wal = before_dispatch
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    replacement = _replace_owner(delivery_db, original)
+
+    async def forbidden_model(*args, **kwargs):
+        pytest.fail("unusable proof made a model call")
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, forbidden_model,
+                                            recovering=True, **replacement_settings)))
+    assert result.error_code == "turn_recovery_unproven"
+    after, = history(delivery_db, original[0])["turns"]
+    assert after["status"] == "failed" and after["assistant_message_id"] is None
+
+
+@pytest.mark.parametrize("countdown", ["selection", "retirement"])
+def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
+    delivery_db, monkeypatch, _local_tokenizer, countdown,
+):
+    """A change after consuming the proof but before HTTP admission is still a refusal."""
+    queries = []
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"status": "success", "data": []})
+
+    _metric_transport(monkeypatch, upstream)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("saved", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            raise _Interrupted
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    replacement = _replace_owner(delivery_db, original)
+    consume = PostgresTurnRecovery.begin_continuation
+
+    @contextmanager
+    def changed_between_admissions(self, snapshot):
+        with consume(self, snapshot):
+            yield
+        if countdown == "retirement":
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        else:
+            with delivery_db.connection() as conn:
+                conn.execute(
+                    "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,request_id,job_id,status,model_context) "
+                    "SELECT %s,t.conversation_id,t.user_message_id,t.id,t.id,%s,t.job_id,'queued','[]'::jsonb FROM turns t WHERE t.id=%s",
+                    (uuid4(), uuid4(), original[1]),
+                )
+
+    monkeypatch.setattr(PostgresTurnRecovery, "begin_continuation", changed_between_admissions)
+
+    async def forbidden_model(*args, **kwargs):
+        pytest.fail("a stale selection or retired recovered body reached model admission")
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, forbidden_model, recovering=True)))
+    assert result.error_code == "turn_recovery_unproven" and queries == ["up"]
+    after, = history(delivery_db, original[0])["turns"]
+    assert after["status"] == "failed" and after["assistant_message_id"] is None
+
+
+@pytest.mark.parametrize("cancel_before_replacement", [False, True])
+def test_supervisor_stages_proven_doing_job_for_same_turn_or_queued_cancellation(
+    delivery_db, isolated_delivery_settings, monkeypatch, _local_tokenizer, cancel_before_replacement,
+):
+    """Use the native queue API in-process; fixture only simulates the exit proof and crash."""
+    _metric_transport(monkeypatch, lambda _: httpx.Response(200, json={"status": "success", "data": []}))
+    conversation = create_conversation(delivery_db)["id"]
+    queue, task, _ = create_queue(isolated_delivery_settings)
+    accepted = submit(delivery_db, task, conversation, "why is the service down?", uuid4(), "fixture")
+    turn_id, worker_id = accepted["id"], uuid4()
+    attempt = uuid4()
+
+    async def scenario():
+        async with queue.open_async():
+            queue_worker = await queue.job_manager.register_worker()
+            job = await queue.job_manager.fetch_job(["conversations"], queue_worker)
+            assert job is not None
+            with delivery_db.connection() as conn:
+                conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker_id,))
+                conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s",
+                             (attempt, worker_id, turn_id))
+
+            async def initial(_settings, messages, *, tools):
+                return _tool_response(_request("saved", args=_METRIC_ARGS))
+
+            turn = _assembled(delivery_db, (conversation, turn_id, attempt, worker_id), _local_tokenizer, initial)
+            wal = turn.tool_wal
+
+            async def interrupted_end(event):
+                if event.kind is ToolWalEventKind.END:
+                    raise _Interrupted
+                await wal(event)
+
+            turn.tool_wal = interrupted_end
+            with pytest.raises(_Interrupted):
+                await run_turn(turn)
+            with pytest.raises(ValueError):
+                await supervisor.reconcile(isolated_delivery_settings, delivery_db, worker_id)
+            assert history(delivery_db, conversation)["turns"][0]["status"] == "running"
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=74 WHERE id=%s", (worker_id,))
+            await supervisor.reconcile(isolated_delivery_settings, delivery_db, worker_id)
+            await supervisor.reconcile(isolated_delivery_settings, delivery_db, worker_id)
+            staged, = history(delivery_db, conversation)["turns"]
+            assert (staged["id"], staged["status"]) == (turn_id, "queued")
+            jobs = await queue.job_manager.list_jobs_async(queue="conversations", status="todo")
+            assert [item.id for item in jobs] == [job.id]
+            if cancel_before_replacement:
+                assert cancel_turn(delivery_db, conversation, turn_id)["status"] == "cancelled"
+            else:
+                state = _row(delivery_db, "SELECT attempt_id,worker_run_id,recovery_count,recovered_run_id,"
+                             "recovery_frontier IS NOT NULL AS has_frontier FROM turns WHERE id=%s", (turn_id,))
+                assert state == {"attempt_id": None, "worker_run_id": None, "recovery_count": 1,
+                                 "recovered_run_id": worker_id, "has_frontier": True}
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(scenario())
 
 
 def test_later_unrecorded_model_invocation_clears_an_older_proven_batch(delivery_db, monkeypatch, _local_tokenizer):

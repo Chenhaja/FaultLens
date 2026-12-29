@@ -28,6 +28,7 @@ from faultlens.persistence.postgres.turn_observation import PostgresTurnObservat
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
+from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
 from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
@@ -56,6 +57,8 @@ def assemble_claimed_turn(
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
+    recovery_count: int = 0,
+    recovering: bool = False,
     after_batch: Callable[[UUID | None], AfterBatch] | None = None,
     topology_refresh: BackgroundTopologyRefresh | None = None,
 ) -> ClaimedTurnInput:
@@ -170,6 +173,39 @@ def assemble_claimed_turn(
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
                               connections=connections)
 
+    recovery = PostgresTurnRecovery(
+        pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
+        prometheus_connection_id=(settings.prometheus_url
+                                  if settings.prometheus_url is not None and settings.allow_egress else None),
+    )
+
+    async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
+        # No legacy/global fallback and no generic dispatch of the saved tool.
+        # The current tool pipeline validates the request and applies the
+        # configured observation admission, limits and durable evidence save.
+        if call.name != "prometheus_query":
+            raise RecoveryRefused
+        return await execute_tool({"id": call.call_id, "name": "prometheus_query", "arguments": call.arguments,
+                                   "identity": call.identity, "context": call.context})
+
+    def check_recovered_material(snapshot: RecoverySnapshot) -> bool:
+        # Refuse proofs whose saved model-visible material is no longer safe
+        # under current deployment rules; rewriting could change call identity.
+        assert snapshot.frontier is not None
+        try:
+            for body in (snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)]):
+                if policy.process(body)[0] != body:
+                    return False
+        except SensitiveFailure:
+            return False
+        return True
+
+    def check_recovery_model_admission(snapshot: RecoverySnapshot) -> None:
+        conn = gate.admission_connection
+        if conn is None:
+            raise RecoveryRefused
+        recovery.check_model_admission(conn, snapshot)
+
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
@@ -185,15 +221,14 @@ def assemble_claimed_turn(
         bind_tool_context=bind_tool_context,
         tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
         worker_run_id=str(worker_run_id),
+        recovery_count=recovery_count,
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
         non_investigative_tools=mapping_tools,
-        # Writes a frontier for the original Harness path only; takeover and
-        # Worker/supervisor routing to recover_turn are separate work.
-        recovery_frontier=(PostgresTurnRecovery(
-            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
-            evidence_retention_seconds=getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS),
-            prometheus_connection_id=settings.prometheus_url if settings.allow_egress else None,
-        ) if "prometheus_query" in observation_tools else None),
+        recovery_frontier=recovery if "prometheus_query" in observation_tools and not recovering else None,
+        recovery_source=recovery if recovering else None,
+        replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
+        check_recovered_material=check_recovered_material if recovering else None,
+        check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
     )

@@ -299,7 +299,8 @@ async def run() -> None:
                     "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
                     "WHERE id=%s AND job_id=%s AND status='queued' "
                     "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL "
-                    "AND reconciled_at IS NULL) RETURNING conversation_id",
+                    "AND reconciled_at IS NULL) RETURNING conversation_id,recovery_count,"
+                    "recovery_frontier IS NOT NULL AS recovering",
                     (attempt_id, worker_run_id, turn_id, job_id, worker_run_id),
                 ).fetchone()
                 if turn is None:
@@ -313,15 +314,20 @@ async def run() -> None:
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
                 worker_run_id=worker_run_id,
                 complete=complete_conversation, owned=owned, settle_cancel=settle_cancel,
+                recovery_count=turn["recovery_count"], recovering=turn["recovering"],
                 topology_refresh=topology_refresh,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
-            if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":
+            if result.status is AgentRunStatus.FAILED and result.error_code in {
+                "turn_execution_failed", "turn_recovery_owner_lost",
+            }:
                 with pool.connection() as conn:
                     current = owned(conn, turn_id, attempt_id)
                 if current is None or current["status"] == "cancelling":
                     settle_cancel(turn_id, attempt_id)
                     return
+                if result.error_code == "turn_recovery_owner_lost" and current["status"] == "running":
+                    fail(turn_id, attempt_id, result.error_code)
             log_turn_outcome(turn_id, attempt_id, started, context, error_code=result.error_code)
         except ModelFailure as exc:
             if exc.code == "context_cancelled":

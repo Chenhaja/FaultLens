@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
@@ -11,11 +12,12 @@ from faultlens.context.request import ConversationContextPreparer
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
 from faultlens.recovery import (
-    ReadOnlyReplay, RecoveryDecision, RecoveryFenceLost, RecoveryFrontierWriter, RecoveryRefused, RecoverySource,
-    encode_result, plan_recovery,
+    ReadOnlyReplay, RecoveryCall, RecoveryDecision, RecoveryFenceLost, RecoveryFrontierWriter, RecoveryRefused,
+    RecoverySnapshot, RecoverySource, encode_result, plan_recovery,
 )
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
-from faultlens.tool_pipeline import AfterBatch, ToolContextFactory, ToolWalRecorder
+from faultlens.safety import SensitiveFailure
+from faultlens.tool_pipeline import AfterBatch, ToolCall, ToolContextFactory, ToolWalIdentity, ToolWalRecorder
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
@@ -34,11 +36,14 @@ class TurnInput:
     recovery_count: int = 0
     worker_run_id: str | None = None
     selected_investigation_id: UUID | None = None
+    check_recovery: Callable[[RecoverySnapshot], bool] | None = None
+    replay_read_only: Mapping[str, ReadOnlyReplay] | None = None
 
 
 ModelRequest = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Coroutine[Any, Any, dict[str, Any]]]
 ResponsePreparation = Callable[[dict[str, Any], list[dict[str, Any]] | None], tuple[dict[str, Any], int]]
 PreparedToolExecutor = Callable[[dict[str, Any]], Coroutine[Any, Any, tuple[Any, int]]]
+RecoveryToolExecutor = Callable[[ToolCall], Coroutine[Any, Any, tuple[Any, int]]]
 
 
 @dataclass(slots=True)
@@ -59,10 +64,15 @@ class ClaimedTurnInput:
     bind_tool_context: Callable[[UUID | None], ToolContextFactory] | None = None
     tool_wal: ToolWalRecorder | None = None
     worker_run_id: str | None = None
+    recovery_count: int = 0
     tool_execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
     recovery_frontier: RecoveryFrontierWriter | None = None
     non_investigative_tools: frozenset[str] = frozenset()
+    recovery_source: RecoverySource | None = None
+    replay_read_only: Mapping[str, RecoveryToolExecutor] | None = None
+    check_recovered_material: Callable[[RecoverySnapshot], bool] | None = None
+    check_recovery_model_admission: Callable[[RecoverySnapshot], None] | None = None
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
 
 
@@ -72,6 +82,13 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     # Reuse the initial context read's claim-scoped absence proof; an adapter
     # that cannot prove absence still has to invalidate before any model work.
     frontier_may_exist = frontier is not None and not history.recovery_frontier_absent
+    recovering = turn.recovery_source is not None
+    accepted_snapshot: RecoverySnapshot | None = None
+    if recovering:
+        # The recovery source, not a normal model/compression request, consumes
+        # the old proof. Never create another proof for this bounded takeover.
+        frontier_may_exist = False
+        frontier = None
 
     async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
         nonlocal frontier_may_exist
@@ -86,14 +103,30 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
                         return None
                 raise
             frontier_may_exist = False
-        return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
+        def request() -> Coroutine[Any, Any, dict[str, Any]]:
+            if accepted_snapshot is not None and turn.check_recovery_model_admission is not None:
+                turn.check_recovery_model_admission(accepted_snapshot)
+            return turn.model(messages, tools)
+
+        return await call_until_stopped(turn.gate, request, turn.settle_cancel)
 
     running = history.running_investigation
     selected_investigation_id = running.investigation_id if running is not None else None
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
-    prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
-    messages = prepared.messages
-    sensitive_processed = prepared.sensitive_processed
+    async def no_recovery_summary(_messages: list[dict[str, Any]]) -> None:
+        raise ModelFailure("turn_recovery_unproven")
+
+    if recovering:
+        # No external request (including context compaction) is legal until
+        # the interrupted batch has been proved and reconciled.
+        try:
+            prepared = await turn.preparer.prepare(history, no_recovery_summary)
+        except (ModelFailure, SensitiveFailure):
+            prepared = None
+    else:
+        prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
+    messages = prepared.messages if prepared is not None else []
+    sensitive_processed = prepared is not None and prepared.sensitive_processed
 
     async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
         nonlocal sensitive_processed
@@ -124,22 +157,52 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             # redaction; they are not a recovery checkpoint or formal answer.
             turn.publish_validated(result.assistant_content)
         await turn.delivery.deliver(
-            messages, result, summary=prepared.summary, sensitive_processed=sensitive_processed,
-            selected_investigation_id=selected_investigation_id,
+            messages, result, summary=prepared.summary if prepared is not None else None,
+            sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
         )
+
+    async def resume_observation(call: RecoveryCall) -> Any:
+        nonlocal sensitive_processed
+        assert turn.replay_read_only is not None
+        replay = turn.replay_read_only[call.tool_name]
+        spec = ToolCall(call.call_id, call.tool_name, call.arguments, identity=ToolWalIdentity(
+            turn.conversation_id, turn.turn_id, call.model_turn, call.call_id, turn.worker_run_id, call.call_index,
+        ))
+        if tool_context is not None:
+            context = tool_context(spec)
+            spec.context = await context if inspect.isawaitable(context) else context
+        dispatched = await call_until_stopped(turn.gate, lambda: replay(spec), turn.settle_cancel)
+        if dispatched is None:
+            raise ModelFailure("context_cancelled")
+        value, count = dispatched
+        sensitive_processed = sensitive_processed or count > 0
+        return value
+
+    def check_recovery(snapshot: RecoverySnapshot) -> bool:
+        nonlocal sensitive_processed, accepted_snapshot
+        frontier = snapshot.frontier
+        if (prepared is None or frontier is None or frontier.messages[:-1] != prepared.messages
+                or (turn.check_recovered_material is not None and not turn.check_recovered_material(snapshot))):
+            return False
+        sensitive_processed = sensitive_processed or frontier.sensitive_processed
+        accepted_snapshot = snapshot
+        return True
 
     return TurnInput(
         run=AgentRunInput(
-            messages, model_call, tools=prepared.tools, execute_tool=execute_tool,
+            messages, model_call, tools=prepared.tools if prepared is not None else [], execute_tool=execute_tool,
             conversation_id=turn.conversation_id, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
+            recovery_count=turn.recovery_count,
             tool_context_factory=tool_context, tool_wal=turn.tool_wal,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
             before_tool_batch=record_frontier if frontier is not None else None,
             non_investigative_tools=turn.non_investigative_tools,
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
         ),
-        deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
+        deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id, recovery_count=turn.recovery_count,
         selected_investigation_id=selected_investigation_id,
+        check_recovery=check_recovery if recovering else None,
+        replay_read_only=dict.fromkeys(turn.replay_read_only or (), resume_observation) if recovering else None,
     )
 
 
@@ -150,9 +213,12 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
     owns any Investigation transition and may reject delivery without implying
     a domain-level Investigation failure.
     """
-    claimed = isinstance(turn, ClaimedTurnInput)
-    prepared_turn = await _assemble_turn(turn) if isinstance(turn, ClaimedTurnInput) else turn
-    return await _run_and_deliver(prepared_turn, propagate_delivery_error=claimed)
+    if isinstance(turn, ClaimedTurnInput):
+        prepared_turn = await _assemble_turn(turn)
+        if turn.recovery_source is not None:
+            return await recover_turn(prepared_turn, turn.recovery_source, replay_read_only=prepared_turn.replay_read_only)
+        return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
+    return await _run_and_deliver(turn)
 
 
 async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = False) -> AgentRunResult:
@@ -259,6 +325,7 @@ async def recover_turn(
 
     assert snapshot.frontier is not None  # plan_recovery requires verified frontier material
     if (snapshot.frontier.model_turn >= turn.run.max_model_turns
+            or (turn.check_recovery is not None and not turn.check_recovery(snapshot))
             or (snapshot.frontier.proof_id is not None
                 and snapshot.frontier.selected_investigation_id != turn.selected_investigation_id)):
         return await refuse()

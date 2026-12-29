@@ -22,6 +22,7 @@ from psycopg_pool import ConnectionPool
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.logging import configure_logging
+from faultlens.persistence.postgres.turn_recovery import stage_interrupted_turn
 from faultlens.queue import create_queue
 
 logger = logging.getLogger("faultlens.supervisor")
@@ -85,9 +86,13 @@ async def reconcile(settings: Settings, pool: ConnectionPool[Any], run_id: UUID)
                     turn = conn.execute("SELECT id,status,worker_run_id,recovery_count,recovered_run_id FROM turns WHERE job_id=%s FOR UPDATE", (job.id,)).fetchone()
                     if turn is not None and turn["worker_run_id"] not in (None, run_id):
                         raise ValueError("队列任务不属于已退出执行者")
-                    requeue = turn is not None and turn["status"] == "queued" and (turn["recovery_count"] == 0 or turn["recovered_run_id"] == run_id)
+                    requeue = turn is not None and turn["status"] == "queued" and (
+                        turn["recovery_count"] == 0 or turn["recovered_run_id"] == run_id
+                    )
                     if requeue:
                         conn.execute("UPDATE turns SET recovery_count=1,recovered_run_id=%s WHERE id=%s", (run_id, turn["id"]))
+                    elif turn is not None and job.id is not None and stage_interrupted_turn(conn, job.id, run_id):
+                        requeue = True
                     elif turn is not None:
                         conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND status='cancelling' AND worker_run_id=%s", (turn["id"], run_id))
                         conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',error_message='执行进程已确认退出，未保存完整回答，不能自动重新生成' WHERE id=%s AND status IN ('running','queued')", (turn["id"],))
