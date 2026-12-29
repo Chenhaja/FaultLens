@@ -101,6 +101,8 @@ class AgentRunInput:
     recovered_tool_work: bool = False
     execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
+    before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
+    non_investigative_tools: frozenset[str] = frozenset()
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -119,6 +121,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     tools = runtime.tools
     model_turn = runtime.model_turn_start
     has_investigation_material = runtime.recovered_tool_work
+    ran_non_investigative_tool = False
 
     def run_result(status: AgentRunStatus, **kwargs: Any) -> AgentRunResult:
         return AgentRunResult(status, model_turn=model_turn, **kwargs)
@@ -128,11 +131,14 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             model_turn += 1
             final_round = model_turn == runtime.max_model_turns
             request_tools = [] if final_round else tools
-            request_messages = _with_instruction(runtime.messages, _REPORT_REQUEST) if final_round else runtime.messages
+            # A standalone control-only Turn may answer but never escalate to
+            # a report or compensating Investigation handoff by iteration alone.
+            allow_handoff = has_investigation_material or not ran_non_investigative_tool
+            request_messages = _with_instruction(runtime.messages, _REPORT_REQUEST) if final_round and allow_handoff else runtime.messages
             try:
                 response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
-                report_expected = final_round or (request_tools == [] and has_investigation_material)
+                report_expected = allow_handoff and (final_round or (request_tools == [] and has_investigation_material))
                 undeliverable_prose = (
                     has_investigation_material and exc.code == "invalid_model_response"
                     and exc.diagnostics.get("parse_reason") in {"empty_prose", "truncated_prose"}
@@ -144,12 +150,13 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             if request_tools == [] and _returns_tools(message, finish):
                 return run_result(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
             if message is None:
-                if final_round or (request_tools == [] and has_investigation_material):
+                if allow_handoff and (final_round or (request_tools == [] and has_investigation_material)):
                     return await _handoff(runtime, model_turn)
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             if finish == "tool_calls":
                 raw_calls = message.get("tool_calls")
-                if not isinstance(raw_calls, list) or runtime.execute_tool is None:
+                execute_tool = runtime.execute_tool
+                if not isinstance(raw_calls, list) or execute_tool is None:
                     return run_result(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
                 parsed_calls: list[ToolCall] = []
                 for raw_call in raw_calls:
@@ -174,7 +181,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     if runtime.worker_run_id is not None:
                         spec["identity"] = call.identity
                     try:
-                        result = await runtime.execute_tool(spec)
+                        result = await execute_tool(spec)
                     except Exception:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
@@ -189,6 +196,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 # A streamed tool-only reply can omit the null content delta.
                 # Conversation history needs the explicit null when replayed.
                 runtime.messages.append({"content": None, **message})
+                if runtime.before_tool_batch is not None:
+                    await runtime.before_tool_batch(model_turn, runtime.messages)
                 batch = await execute_batch(
                     parsed_calls, lambda call: run_tool(call), runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
@@ -222,11 +231,12 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                                 or not isinstance(question, str) or not question.strip()):
                             return run_result(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
                         return run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
-                has_investigation_material |= bool(batch.calls)
+                has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)
+                ran_non_investigative_tool |= any(call.name in runtime.non_investigative_tools for call in batch.calls)
                 continue
             content = _completed_text(message, finish)
             if content is None:
-                if final_round or has_investigation_material or (finish == "stop" and not _returns_tools(message, finish)):
+                if allow_handoff and (final_round or has_investigation_material or (finish == "stop" and not _returns_tools(message, finish))):
                     return await _handoff(runtime, model_turn)
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             status = AgentRunStatus.REPORT if has_investigation_material else AgentRunStatus.NONE

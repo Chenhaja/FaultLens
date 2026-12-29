@@ -29,7 +29,7 @@ SEARCH = {
 SEARCH_REQUEST = ("/api/search", {"query": [SEARCH["query"]], "start": ["1700000000"],
                                  "end": ["1700000060"], "limit": ["2"]})
 REPORT = "Reviewed the bounded Tempo search snapshot."
-TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace"}
+TEMPO_TOOLS = {"tempo_discover", "tempo_search", "tempo_read_trace", "tempo_read_evidence"}
 
 
 def _tempo_reply(*calls):
@@ -52,7 +52,7 @@ def test_claimed_tempo_discovery_persists_the_configured_metadata_read(delivery_
     turn, result, requests = _run_search(delivery_db, [_tempo_reply(("discover", "tempo_discover", args)), _report_reply()],
                                          tempo_url=tempo.url)
     assert result.status is AgentRunStatus.REPORT
-    assert "tempo_discover" in requests[0][1] and "tempo_read_evidence" not in requests[0][1]
+    assert {"tempo_discover", "tempo_read_evidence"} <= requests[0][1]
     assert tempo.calls == [(path, {})]
     (_, observed), = _observations(requests[1])
     assert observed["status"] == "success" and observed["data"]["data"][key] == value
@@ -168,7 +168,7 @@ def test_claimed_turn_commits_tempo_search_before_delivering_the_normalized_resu
     result = asyncio.run(run_turn(turn))
 
     assert result.status is AgentRunStatus.REPORT
-    assert requests[0][1] == {"ask_user", "read_context_message"} | TEMPO_TOOLS
+    assert requests[0][1] == {"ask_user", "read_context_message", "submit_service_mapping"} | TEMPO_TOOLS
     assert tempo.calls == [SEARCH_REQUEST]
     (call_id, observed), = _observations(requests[1])
     assert call_id == "search" and observed["status"] == "success" and observed["requeried"] is True
@@ -359,7 +359,7 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert turn["id"] == turn_id and turn["result_type"] == "report"
     assert len(app.calls) == 2 and not app.reply_overflow
     tools = {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]}
-    assert tools == {"ask_user", "read_context_message"} | TEMPO_TOOLS
+    assert tools == {"ask_user", "read_context_message", "submit_service_mapping"} | TEMPO_TOOLS
     tool_messages = [message for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
     assert [message["tool_call_id"] for message in tool_messages] == ["invalid", "search"]
     failed, observed = [json.loads(message["content"]) for message in tool_messages]
@@ -408,7 +408,7 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_histo
     turn, = history["turns"]
     assert turn["id"] == accepted.json()["id"] and turn["result_type"] == "report"
     assert {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]} == {
-        "ask_user", "read_context_message",
+        "ask_user", "read_context_message", "submit_service_mapping",
     } | TEMPO_TOOLS
     results = _observations((app.calls[1]["body"]["messages"], None))
     assert [call_id for call_id, _ in results] == ["invalid", "discovery", "trace"]

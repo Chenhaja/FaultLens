@@ -59,6 +59,7 @@ class ToolWalIdentity:
     model_turn: int
     call_id: str
     worker_run_id: str | None = None
+    call_index: int | None = None  # Position in the model's batch, not part of logical_key.
 
     @property
     def logical_key(self) -> tuple[str, str, int, str]:
@@ -198,12 +199,12 @@ WalRecorder = Callable[[ToolWalEvent], Any]
 ToolWalRecorder = WalRecorder
 
 
-def _wal_call_identity(identity: ToolWalIdentity | None, call: ToolCall) -> ToolWalIdentity:
+def _wal_call_identity(identity: ToolWalIdentity | None, call: ToolCall, index: int | None = None) -> ToolWalIdentity:
     if identity is None:
         return ToolWalIdentity("", "", 0, call.call_id)
     return ToolWalIdentity(
         identity.conversation_id, identity.turn_id, identity.model_turn, call.call_id,
-        identity.worker_run_id,
+        identity.worker_run_id, index,
     )
 
 
@@ -247,7 +248,7 @@ async def _call_wal(
         elif outcome in ("unknown", "cancelled"):
             state = CallState.UNKNOWN
     await _best_effort_wal(
-        recorder, kind, _wal_call_identity(identity, call), call.name, state=state,
+        recorder, kind, call.identity or _wal_call_identity(identity, call), call.name, state=state,
         result=call.result if kind is ToolWalEventKind.END else None,
     )
 
@@ -455,10 +456,10 @@ async def execute_batch(
         )
     semaphore = asyncio.Semaphore(concurrency_limit)
 
-    async def run(call: ToolCall) -> None:
+    async def run(call: ToolCall, index: int) -> None:
         try:
             async with semaphore:
-                call.identity = _wal_call_identity(wal_identity, call) if wal_identity is not None else None
+                call.identity = _wal_call_identity(wal_identity, call, index) if wal_identity is not None else None
                 await _call_wal(wal, ToolWalEventKind.RUNNING, wal_identity, call)
                 if context_factory is not None:
                     context = context_factory(call)
@@ -490,11 +491,10 @@ async def execute_batch(
         end = index + 1
         while end < len(calls) and (calls[end].mode == ExecutionMode.CONCURRENT) == concurrent:
             end += 1
-        segment = calls[index:end]
         if concurrent:
-            await asyncio.gather(*(run(call) for call in segment))
+            await asyncio.gather(*(run(calls[i], i) for i in range(index, end)))
         else:
-            for call in segment:
-                await run(call)
+            for i in range(index, end):
+                await run(calls[i], i)
         index = end
     return PipelineResult(tuple(calls))

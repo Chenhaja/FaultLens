@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -14,6 +16,7 @@ from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.harness import run_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
+from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
 from test_conversation_http import Harness, app
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
@@ -23,6 +26,16 @@ from test_prometheus_http import PrometheusFixture, configure_conversation_metri
 REPORT = {"choices": [{"finish_reason": "stop", "message": {
     "role": "assistant", "content": "Reviewed the bounded Prometheus observation.",
 }}]}
+PROMETHEUS_TOOLS = {
+    "ask_user", "read_context_message", "submit_service_mapping",
+    "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
+}
+
+
+@pytest.fixture(scope="module")
+def evidence_tokenizer():
+    default = Path(__file__).resolve().parents[1] / ".local" / "deepseek-v41"
+    return load_tokenizer(os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", str(default)))
 
 
 @pytest.fixture
@@ -87,7 +100,7 @@ def test_claimed_turn_commits_sanitized_prometheus_discovery_before_model_delive
     async def complete(_settings, messages, *, tools):
         calls.append(messages)
         if len(calls) == 1:
-            assert "prometheus_read_evidence" not in {schema["function"]["name"] for schema in tools}
+            assert {schema["function"]["name"] for schema in tools} == PROMETHEUS_TOOLS
             return _batch(("discover", "prometheus_discover", search))
         assert len(calls) == 2
         (call_id, observed), = _tool_results(messages)
@@ -240,8 +253,7 @@ def test_claimed_discovery_reports_invalid_arguments_in_order_without_suppressin
         ("values", tool, {"operation": "label_values", "label": "job"}),
     ), prometheus_url=prometheus.url)
     assert result.status is AgentRunStatus.REPORT
-    assert {"prometheus_discover", "prometheus_query"} <= requests[0][1]
-    assert "prometheus_read_evidence" not in requests[0][1]
+    assert requests[0][1] == PROMETHEUS_TOOLS
     assert prometheus.calls == ["/api/v1/label/job/values"]
     *failures, (call_id, observed) = _tool_results(requests[1][0])
     assert [(name, value["error_code"]) for name, value in failures] == [
@@ -259,7 +271,7 @@ def test_claimed_discovery_reports_invalid_arguments_in_order_without_suppressin
 def test_claimed_discovery_obeys_configured_source_and_egress_permission(delivery_db, prometheus, configured):
     turn, result, requests = _run_batch(delivery_db, _batch(("labels", "prometheus_discover", LABELS)),
                                         prometheus_url=prometheus.url if configured else None, allow_egress=False)
-    assert ("prometheus_discover" in requests[0][1]) is configured
+    assert requests[0][1] == (PROMETHEUS_TOOLS if configured else {"ask_user", "read_context_message"})
     if configured:
         assert result.status is AgentRunStatus.REPORT
         assert _tool_results(requests[1][0]) == [("labels", {
@@ -270,6 +282,44 @@ def test_claimed_discovery_obeys_configured_source_and_egress_permission(deliver
         assert len(requests) == 1
     assert prometheus.calls == []
     assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
+
+
+def test_claimed_prometheus_discovery_feeds_scoped_read_and_verified_mapping(delivery_db, prometheus, evidence_tokenizer):
+    prometheus.payload = {"status": "success", "data": ["checkout"]}
+    requests = []
+
+    async def complete(_settings, messages, *, tools):
+        requests.append(messages)
+        if len(requests) == 1:
+            assert {schema["function"]["name"] for schema in tools} == PROMETHEUS_TOOLS
+            return _batch(("discover", "prometheus_discover", {"operation": "label_values", "label": "job"}))
+        results = dict(_tool_results(messages))
+        if len(requests) == 2:
+            evidence_id, = results["discover"]["evidence_ids"]
+            return _batch(
+                ("read", "prometheus_read_evidence", {"evidence_id": evidence_id}),
+                ("map", "submit_service_mapping", {
+                    "service": "checkout", "source": "prometheus", "query_identifier": "job",
+                    "status": "verified", "evidence_id": evidence_id, "uncertainty": "Fixture source only.",
+                }),
+            )
+        assert len(requests) == 3 and list(results) == ["discover", "read", "map"]
+        assert results["read"]["status"] == "success" and results["read"]["requeried"] is False
+        assert results["read"]["evidence_ids"] == results["discover"]["evidence_ids"]
+        assert {"path": "/value/data/0", "value": "checkout"} in results["read"]["data"]["records"]
+        assert results["map"]["status"] == "saved" and results["map"]["mapping_status"] == "verified"
+        return REPORT
+
+    turn = _claimed(delivery_db, complete, prometheus_url=prometheus.url, token_counter=evidence_tokenizer,
+                    model_name="deepseek-flash")
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.REPORT, result.error_code
+    assert prometheus.calls == ["/api/v1/label/job/values"]
+    assert _row(delivery_db, "SELECT t.status,it.result_type,i.status AS investigation_status FROM turns t "
+                            "JOIN investigation_turns it ON (it.conversation_id,it.turn_id)=(t.conversation_id,t.id) "
+                            "JOIN investigations i ON i.id=it.investigation_id WHERE t.id=%s", (turn.turn_id,)) == {
+        "status": "handed_off", "result_type": "report", "investigation_status": "completed",
+    }
 
 
 def test_worker_api_delivers_discovery_with_one_retry_and_no_history_requery(app: Harness, prometheus):
@@ -287,13 +337,14 @@ def test_worker_api_delivers_discovery_with_one_retry_and_no_history_requery(app
     response = app.send(conversation, "Discover available series in the configured Prometheus source")
     assert response.status_code == 202
     turn_id = response.json()["id"]
+    # The source Turn retains the compatibility state; its result is a formal report.
     history = app.history(conversation, "handed_off")
     turn, = history["turns"]
     assert turn["id"] == turn_id and turn["result_type"] == "report"
+    assert history["active_investigation"]["status"] == "completed"
     assert len(app.calls) == 2 and not app.reply_overflow
     tools = {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]}
-    assert {"prometheus_discover", "prometheus_query"} <= tools
-    assert "prometheus_read_evidence" not in tools
+    assert tools == PROMETHEUS_TOOLS
     (bad_id, failed), (call_id, observed) = _tool_results(app.calls[1]["body"]["messages"])
     assert (bad_id, call_id) == ("bad-target", "discover")
     assert failed == {"status": "failed", "error_code": "invalid_observation_arguments", "evidence_ids": [],

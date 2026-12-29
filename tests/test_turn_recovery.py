@@ -2,22 +2,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import asdict, replace
-from uuid import uuid4
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from psycopg.types.json import Jsonb
 
-from faultlens.conversations import history
-from faultlens.harness import TurnInput, recover_turn
+from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.conversations import cancel_turn, history
+from faultlens.harness import TurnInput, recover_turn, run_turn
 from faultlens.investigation_view import investigation_view
-from faultlens.investigations import cancel
+from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports
 from faultlens.persistence.postgres.conversation_repository import (
     PostgresConversationRepository, deliver_turn, running_investigation_context,
 )
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
+from faultlens.prometheus import PrometheusAdapter
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
+from faultlens.safety import SensitivePolicy
+from faultlens.tokens import load_tokenizer
+from faultlens.tool_registry import build_default_registry
 from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
@@ -105,7 +115,7 @@ class _FixtureDomainReceiptStore:
 
 
 class _FixtureRecoverySource:
-    """Test-only independent frontier proof; PostgreSQL supplies no such proof today."""
+    """Synthetic proof for cases outside the bounded production Prometheus slice."""
 
     def __init__(self, postgres, model_turn, messages, turn_start=0, *, domain=None):
         self.postgres = postgres
@@ -129,10 +139,11 @@ class _FixtureRecoverySource:
         return self.postgres.admit(claim)
 
 
-def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_investigation_id=None, **kwargs):
+def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_investigation_id=None,
+             prometheus_connection_id="https://prometheus.test", **kwargs):
     conversation, turn, _, worker = map(str, claim)
     repository = PostgresConversationRepository(pool, *claim)
-    recovery = PostgresTurnRecovery(pool, *claim)
+    recovery = PostgresTurnRecovery(pool, *claim, prometheus_connection_id=prometheus_connection_id)
     if fixture_proof is not None:
         recovery = _FixtureRecoverySource(recovery, *fixture_proof, domain=domain)
 
@@ -142,11 +153,351 @@ def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_in
             selected_investigation_id=selected_investigation_id,
         )
 
-    input_ = TurnInput(AgentRunInput([], model, conversation_id=conversation), deliver, turn_id=turn, worker_run_id=worker)
+    input_ = TurnInput(AgentRunInput([], model, conversation_id=conversation), deliver, turn_id=turn,
+                       worker_run_id=worker, selected_investigation_id=selected_investigation_id)
     result = asyncio.run(recover_turn(input_, recovery, **kwargs))
     if isinstance(recovery, _FixtureRecoverySource):
         assert recovery.loads == 1
     return result, input_
+
+
+class _Interrupted(BaseException):
+    """Stop at a real write boundary without running terminal delivery."""
+
+
+_METRIC_ARGS = {"query": "up", "mode": "instant"}
+_METRIC_URL = "https://prometheus.test"
+
+
+@pytest.fixture(scope="module")
+def _local_tokenizer():
+    return load_tokenizer(os.environ.get(
+        "FAULTLENS_TEST_TOKENIZER_PATH", str(Path(__file__).resolve().parents[1] / ".local" / "deepseek-v41"),
+    ))
+
+
+def _assembled(pool, claim, tokenizer, complete):
+    conversation, turn, attempt, worker = claim
+    settings = SimpleNamespace(
+        dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(), sensitive_fields=(), sensitive_patterns=(),
+        model_name="deepseek-flash", thinking="disabled", max_output_tokens=512, max_input_tokens=8192,
+        max_context=32768, token_reserve=32, token_counter=tokenizer,
+        prometheus_url=_METRIC_URL, prometheus_username=None, prometheus_password=None,
+        prometheus_bearer_token="fixture-observation-token", prometheus_timeout=1,
+        prometheus_max_response=2048, prometheus_max_points=20, allow_egress=True,
+        allow_insecure_monitoring_http=False, tempo_url=None, loki_url=None,
+    )
+
+    def owned(conn, turn_id, attempt_id):
+        return conn.execute(
+            "SELECT status FROM turns WHERE id=%s AND attempt_id=%s AND worker_run_id=%s FOR UPDATE",
+            (turn_id, attempt_id, worker),
+        ).fetchone()
+
+    return assemble_claimed_turn(
+        pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
+        conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
+        complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+    )
+
+
+def _tool_response(*calls):
+    return {"choices": [{"finish_reason": "tool_calls", "message": _assistant(*calls)}]}
+
+
+def _metric_transport(monkeypatch, handler):
+    monkeypatch.setattr("faultlens.tools.prometheus.PrometheusAdapter", partial(
+        PrometheusAdapter, transport=httpx.MockTransport(handler),
+    ))
+
+
+@pytest.mark.parametrize("lose_start", [False, True], ids=["missing-end", "missing-all-wal"])
+def test_claimed_turn_recovers_retained_prometheus_result_without_wal_end(delivery_db, monkeypatch, _local_tokenizer, lose_start):
+    queries, original_results = [], []
+    sample = {"resultType": "vector", "result": [
+        {"metric": {"echo": "fixture-observation-token"}, "value": [1700000000, "42"]},
+    ]}
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"status": "success", "data": sample})
+
+    _metric_transport(monkeypatch, upstream)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def before_interruption(_settings, messages, *, tools):
+        return _tool_response(_request("retained", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, before_interruption)
+    wal = turn.tool_wal
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            original_results.append(event.result)
+            raise _Interrupted
+        if lose_start:
+            raise RuntimeError("stub WAL outage")
+        await wal(event)
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    assert queries == ["up"]
+    expected, = original_results
+    assert expected["status"] == "success"
+    assert expected["data"]["data"]["result"][0]["metric"]["echo"] == "[REDACTED]"
+    evidence_id, = expected["evidence_ids"]
+    assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (original[1],)) == {
+        "id": UUID(evidence_id),
+    }
+    assert _row(delivery_db, "SELECT status FROM investigation_tool_calls WHERE turn_id=%s", (original[1],)) == (
+        None if lose_start else {"status": "running"}
+    )
+
+    replacement = _replace_owner(delivery_db, original)
+    delivered = []
+
+    async def model(messages, tools):
+        observed, = [message for message in messages if message["role"] == "tool"]
+        assert observed["tool_call_id"] == "retained"
+        delivered.append(json.loads(observed["content"]))
+        return _response()
+
+    async def forbidden_requery(*args):
+        pytest.fail("committed observation must not be queried again")
+
+    result, input_ = _recover(delivery_db, replacement, model, replay_read_only={"prometheus_query": forbidden_requery})
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+    assert delivered == [expected] and queries == ["up"]
+    assert input_.run.execution_generation == (str(original[1]), 1)
+    delivered_history = history(delivery_db, original[0])
+    assert [record["id"] for record in delivered_history["turns"]] == [original[1]]
+    assert delivered_history["messages"][-1]["content"] == "Continued"
+
+
+def test_later_unrecorded_model_invocation_clears_an_older_proven_batch(delivery_db, monkeypatch, _local_tokenizer):
+    queries = []
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"status": "success", "data": []})
+
+    _metric_transport(monkeypatch, upstream)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def interrupted_model(_settings, messages, *, tools):
+        if messages[-1]["role"] == "tool":
+            assert json.loads(messages[-1]["content"])["status"] == "success"
+            # The next model request started but no response/WAL is durable.
+            raise _Interrupted
+        return _tool_response(_request("first", args=_METRIC_ARGS))
+
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(_assembled(delivery_db, original, _local_tokenizer, interrupted_model)))
+    assert queries == ["up"]
+    assert _row(delivery_db, "SELECT status FROM investigation_tool_calls WHERE turn_id=%s", (original[1],)) == {
+        "status": "completed",
+    }
+    replacement = _replace_owner(delivery_db, original)
+
+    async def forbidden(*args):
+        pytest.fail("recovery from the old completed batch would skip an unrepresented model invocation")
+
+    result, _ = _recover(delivery_db, replacement, forbidden, replay_read_only={"prometheus_query": forbidden})
+    assert result.error_code == "turn_recovery_unproven"
+    assert queries == ["up"]
+
+
+@pytest.mark.parametrize("conflict", [
+    "arguments", "order", "selection", "recovery-selection", "deleted-with-end", "deleted-without-end", "expired", "owner",
+    "recovery-connection", "egress-denied", "evidence-connection", "evidence-duration", "expired-after-load",
+    "retired-before-load", "retired-during-requery",
+])
+def test_postgres_recovery_rejects_mismatched_prometheus_proof(delivery_db, monkeypatch, _local_tokenizer, conflict):
+    queries = []
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"status": "success", "data": []})
+
+    _metric_transport(monkeypatch, upstream)
+    selected = None
+    if conflict == "selection":
+        conversation, _, seed = _seed_turn(delivery_db)
+        selected = deliver_turn(delivery_db, conversation, seed, [],
+                                AgentRunResult(AgentRunStatus.HANDOFF, report="Need more metrics"))
+        assert running_investigation_context(delivery_db, conversation) == selected
+    else:
+        conversation = None
+    original = _claimed_turn(delivery_db, None, model_turn=0, conversation_id=conversation)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("retained", args=_METRIC_ARGS), _request("sibling", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    turn.tool_concurrency = 1
+    execute, wal = turn.execute_tool, turn.tool_wal
+
+    async def dispatch(call):
+        if conflict == "arguments":
+            call = {**call, "arguments": {**call["arguments"], "query": "down"}}
+        elif conflict == "order":
+            call = {**call, "identity": replace(call["identity"], call_index=1)}
+        return await execute(call)
+
+    async def interrupt(event):
+        if event.kind is ToolWalEventKind.END:
+            assert event.result["status"] == "success"
+            if conflict == "deleted-with-end":
+                await wal(event)
+            raise _Interrupted
+        await wal(event)
+
+    turn.execute_tool, turn.tool_wal = dispatch, interrupt
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    assert queries == ["down" if conflict == "arguments" else "up"]
+    replacement = _replace_owner(delivery_db, original)
+    if conflict == "selection":
+        # Terminalize the originally selected Investigation without cancelling
+        # this Turn; cancellation fencing would otherwise mask the selection fence.
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE investigations SET status='completed' WHERE id=%s", (selected,))
+    if conflict.startswith("deleted"):
+        with delivery_db.connection() as conn:
+            conn.execute("DELETE FROM turn_evidence WHERE turn_id=%s", (original[1],))
+    elif conflict == "expired":
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET executed_at=now()-interval '31 days' WHERE turn_id=%s", (original[1],))
+    elif conflict == "evidence-connection":
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET connection_id='https://different.test' WHERE turn_id=%s", (original[1],))
+    elif conflict == "evidence-duration":
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turn_evidence SET query_duration_ms=query_duration_ms+1 WHERE turn_id=%s", (original[1],))
+    elif conflict == "retired-before-load":
+        cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+    elif conflict == "expired-after-load":
+        load = PostgresTurnRecovery.load
+
+        async def expire_after_load(self):
+            snapshot = await load(self)
+            assert snapshot.frontier is not None
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE turn_evidence SET executed_at=now()-interval '31 days' WHERE turn_id=%s", (original[1],))
+            return snapshot
+
+        monkeypatch.setattr(PostgresTurnRecovery, "load", expire_after_load)
+
+    rereads = []
+
+    async def reread(call):
+        rereads.append(call.call_id)
+        cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        return {"status": "success", "data": {"synthetic": "new observation"}}
+
+    async def forbidden(*args):
+        pytest.fail("a mismatched receipt or claim reached model/requery")
+
+    result, _ = _recover(
+        delivery_db, original if conflict == "owner" else replacement, forbidden,
+        selected_investigation_id=uuid4() if conflict == "recovery-selection" else selected,
+        prometheus_connection_id={"recovery-connection": "https://different.test", "egress-denied": None}.get(conflict, _METRIC_URL),
+        replay_read_only={"prometheus_query": reread if conflict == "retired-during-requery" else forbidden},
+    )
+    assert rereads == (["sibling"] if conflict == "retired-during-requery" else [])
+    assert result.error_code == ("turn_recovery_owner_lost" if conflict == "owner" else "turn_recovery_unproven")
+    after = history(delivery_db, original[0])["turns"][-1]
+    assert after["id"] == original[1] and after["assistant_message_id"] is None
+    assert after["status"] == ("running" if conflict == "owner" else "failed")
+
+
+@pytest.mark.parametrize("imported", ["formal", "reference", "summary"])
+def test_recovery_refuses_a_batch_that_saw_independently_retained_context(delivery_db, monkeypatch, _local_tokenizer, imported):
+    report = "A retained report not safe to reuse without checking availability."
+    conversation, _, seed = _seed_turn(delivery_db)
+    source = deliver_turn(delivery_db, conversation, seed, [], AgentRunResult(AgentRunStatus.REPORT, report=report))
+    original = _claimed_turn(delivery_db, None, model_turn=0, conversation_id=conversation if imported == "formal" else None)
+    with delivery_db.connection() as conn:
+        if imported == "reference":
+            conn.execute(
+                "INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) "
+                "SELECT user_message_id,conversation_id,%s FROM turns WHERE id=%s", (source, original[1]),
+            )
+        elif imported == "summary":
+            conn.execute("UPDATE conversations SET context_summary=%s WHERE id=%s", (Jsonb({"content": report}), original[0]))
+    _metric_transport(monkeypatch, lambda request: httpx.Response(200, json={"status": "success", "data": []}))
+
+    async def initial(_settings, messages, *, tools):
+        assert report in json.dumps(messages)
+        return _tool_response(_request("retained", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    wal = turn.tool_wal
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            assert event.result["status"] == "success"
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    cleanup_reports(delivery_db, 31_536_000, 0)
+    replacement = _replace_owner(delivery_db, original)
+
+    async def forbidden(*args):
+        pytest.fail("recovery from this batch could replay retired report material")
+
+    result, _ = _recover(delivery_db, replacement, forbidden, replay_read_only={"prometheus_query": forbidden})
+    assert result.error_code == "turn_recovery_unproven"
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "failed"])
+def test_turn_settlement_discards_partial_frontier_not_the_committed_observation(
+    delivery_db, monkeypatch, _local_tokenizer, terminal,
+):
+    _metric_transport(monkeypatch, lambda request: httpx.Response(200, json={"status": "success", "data": []}))
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+    conversation, turn_id, _, worker = original
+
+    # The fresh claim must not depend on a timed frontier write/read before the
+    # first model invocation; after proof exists, that write can no longer run.
+    async def unexpected_initial_invalidate(self):
+        pytest.fail("a claim with no stored frontier should not invalidate before its first request")
+
+    monkeypatch.setattr(PostgresTurnRecovery, "invalidate", unexpected_initial_invalidate)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("committed", args=_METRIC_ARGS))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    wal = turn.tool_wal
+
+    async def settle(event):
+        if event.kind is ToolWalEventKind.END:
+            assert event.result["status"] == "success"
+            if terminal == "cancelled":
+                assert cancel_turn(delivery_db, conversation, turn_id)["status"] == "cancelling"
+            # Simulate final Worker/supervisor settlement via the SQL both use,
+            # without starting a Worker, supervisor, or native API.
+            with delivery_db.connection() as conn:
+                if terminal == "failed":
+                    conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',"
+                                 "error_message='stub interrupted' WHERE id=%s AND worker_run_id=%s", (turn_id, worker))
+                else:
+                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND worker_run_id=%s", (turn_id, worker))
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = settle
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    assert _row(delivery_db, "SELECT status,recovery_frontier,turn_checkpoint FROM turns WHERE id=%s", (turn_id,)) == {
+        "status": terminal, "recovery_frontier": None, "turn_checkpoint": None,
+    }
+    assert _row(delivery_db, "SELECT count(*) AS n FROM turn_evidence WHERE turn_id=%s", (turn_id,))["n"] == 1
 
 
 def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(delivery_db):

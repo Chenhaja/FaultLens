@@ -1,7 +1,10 @@
 """Append-only service mapping versions and bounded refresh outcomes."""
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 import json
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -9,12 +12,13 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from faultlens.model import ModelFailure
-from faultlens.tool_pipeline import ToolCall, encode_tool_result
+from faultlens.tool_pipeline import CallState, ToolCall, ToolWalIdentity, encode_tool_result
 
+SUBMIT_SERVICE_MAPPING = "submit_service_mapping"
 SUBMIT_SERVICE_MAPPING_TOOL = {
     "type": "function",
     "function": {
-        "name": "submit_service_mapping",
+        "name": SUBMIT_SERVICE_MAPPING,
         "description": "提交服务标识映射候选或有保存证据支持的 verified 断言。verified 的 service 是你的语义身份判断，程序只机械校验证据归属、来源、成功、完整性和标识链接；不得从名称推断环境/范围，未知保持未知。",
         "parameters": {
             "type": "object",
@@ -31,6 +35,38 @@ SUBMIT_SERVICE_MAPPING_TOOL = {
         },
     },
 }
+
+
+@dataclass(frozen=True, slots=True)
+class TurnMappingAccess:
+    """Claim-bound persistence capability for a canonical mapping assertion."""
+
+    settle: Callable[[ToolWalIdentity, Any, str | None, str | None], dict[str, Any]]
+
+
+async def submit_turn_mapping(call: ToolCall) -> dict[str, Any]:
+    """Use only the configured connection identity; mapping never queries it."""
+    context, identity = call.context, call.identity
+    if context is None:
+        raise ValueError("mapping call has no claimed executor")
+    access = context.capabilities.get(SUBMIT_SERVICE_MAPPING)
+    if (not isinstance(access, TurnMappingAccess) or identity is None or identity.call_id != call.call_id
+            or call.name != SUBMIT_SERVICE_MAPPING):
+        raise ValueError("mapping call has no claimed executor")
+    arguments = call.arguments
+    source = arguments.get("source") if isinstance(arguments, dict) else None
+    connection_id = context.connections.get(source) if isinstance(source, str) else None
+    rejection = None
+    if call.state is CallState.FAILED or any(not arguments[key].strip() or "\x00" in arguments[key]
+                                            for key in arguments):
+        rejection = "invalid_service_mapping_arguments"
+    elif connection_id is None:
+        rejection = "service_mapping_source_unavailable"
+    return await asyncio.to_thread(access.settle, identity, arguments, connection_id, rejection)
+
+
+def mapping_rejected(code: str) -> dict[str, str]:
+    return {"status": "rejected", "error_code": code}
 
 
 def append_mapping(
@@ -97,6 +133,20 @@ def append_mapping(
             raise ValueError("evidence ownership, source, success, completeness, or linkage mismatch")
         evidence_fields = (source_value, target, scope, row["investigation_id"])
 
+    return insert_mapping_version(
+        conn, service=service, connection_id=connection_id, scope=scope,
+        source=source, query_identifier=query_identifier, status=status,
+        evidence_id=evidence_id, uncertainty=uncertainty, evidence_fields=evidence_fields,
+    )
+
+
+def insert_mapping_version(
+    conn: Any, *, service: str, connection_id: str, scope: str | None,
+    source: str, query_identifier: str, status: str, evidence_id: UUID | None,
+    uncertainty: str, evidence_fields: tuple[Any, ...],
+    evidence_turn_id: UUID | None = None,
+) -> UUID:
+    """Allocate and insert a version with already validated provenance."""
     # Serialize version allocation for each service/connection/scope identity.
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                  (f"{connection_id}:{scope or ''}:{service}",))
@@ -110,10 +160,10 @@ def append_mapping(
     conn.execute(
         """INSERT INTO service_mapping_versions
            (id,service,connection_id,scope,source,query_identifier,status,evidence_id,
-            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version,evidence_turn_id)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (identifier, service, connection_id, scope, source, query_identifier, status,
-         evidence_id, *evidence_fields, uncertainty, next_version),
+         evidence_id, *evidence_fields, uncertainty, next_version, evidence_turn_id),
     )
     return identifier
 

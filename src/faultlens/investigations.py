@@ -25,6 +25,7 @@ from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.loki import LokiAdapter, LokiFailure
 from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
+from faultlens.persistence.postgres.turn_evidence_retention import retire_turn_evidence
 from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.prompt import referenced_reports
 from faultlens.safety import SensitivePolicy, SensitiveFailure
@@ -1810,7 +1811,7 @@ def detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
 
 
 def cleanup_evidence(pool: ConnectionPool[Any], retention_seconds: int, max_bytes: int) -> int:
-    """清理超期或超全局保留容量的快照，并保留无敏感内容的失效标记。"""
+    """Delete excess legacy snapshots and retire only model access to canonical snapshots."""
     with pool.connection() as conn:
         result = conn.execute(
             "WITH ranked AS ("
@@ -1827,6 +1828,7 @@ def cleanup_evidence(pool: ConnectionPool[Any], retention_seconds: int, max_byte
             ") DELETE FROM investigation_evidence e USING saved s WHERE e.id=s.id",
             (retention_seconds, retention_seconds, max_bytes),
         )
+        retire_turn_evidence(conn, retention_seconds, max_bytes)
         return int(result.rowcount)
 
 

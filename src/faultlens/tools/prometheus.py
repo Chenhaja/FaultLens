@@ -96,6 +96,7 @@ def _query(
             result, safe.redaction_count > 0,
             observed_at=request.start if request.mode == "instant" else None,
             step_seconds=request.step.total_seconds() if request.step is not None else None,
+            recovery_arguments=arguments,
         ))
     except ObservationDenied:
         return NormalizedToolResult({"status": "unknown", "error_code": "observation_not_allowed",

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 from faultlens.model import ModelFailure
+from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING
 from faultlens.tool_pipeline import BoundToolPipeline, CallState, Executor, ToolCall, normalize_tool_result
 from faultlens.tool_registry import CONVERSATION_TOOLSET, ExecutionMode, ToolRegistry
 
@@ -16,9 +17,11 @@ class ConversationTools:
     def __init__(
         self, registry: ToolRegistry, read_message: Callable[[UUID, int], dict[str, Any]],
         process: Callable[[Any], tuple[Any, int]], observation_tools: Mapping[str, Executor],
+        submit_mapping: Executor | None = None,
     ) -> None:
         self._process = process
         self._observation_tools = frozenset(observation_tools)
+        self._submit_mapping = submit_mapping
 
         async def ask_user(call: ToolCall) -> Any:
             return registry.get("ask_user").executor(call.arguments, call.call_id)
@@ -37,6 +40,7 @@ class ConversationTools:
         # to the global declaration's legacy executor or to retained history.
         self._pipeline = BoundToolPipeline(registry, CONVERSATION_TOOLSET, {
             **observation_tools,
+            **({SUBMIT_SERVICE_MAPPING: submit_mapping} if submit_mapping is not None else {}),
             "ask_user": ask_user,
             "read_context_message": read_context_message,
         })
@@ -59,11 +63,10 @@ class ConversationTools:
         for call in calls:
             function = call["function"]
             name = function["name"]
-            arguments = json.loads(function["arguments"])
-            if name in self._observation_tools:
-                # A bad observation within an admitted batch is a per-call
-                # failure; it must not suppress a sibling's usable evidence.
+            if name in self._observation_tools or name == SUBMIT_SERVICE_MAPPING:
+                # Per-call input errors must not suppress independent siblings.
                 continue
+            arguments = json.loads(function["arguments"])
             try:
                 self._pipeline.validate(name, arguments)
             except ValueError:
@@ -76,9 +79,16 @@ class ConversationTools:
                             context=call.get("context"), identity=call.get("identity"))
         admitted = await self._pipeline.execute(prepared)
         if admitted.state is CallState.FAILED:
-            if admitted.name in self._observation_tools and admitted.result["error_code"] == "invalid_arguments":
-                return {"status": "failed", "error_code": "invalid_observation_arguments",
-                        "evidence_ids": [], "requeried": False}, 0
+            if admitted.result["error_code"] == "invalid_arguments":
+                if admitted.name in self._observation_tools:
+                    return {"status": "failed", "error_code": "invalid_observation_arguments",
+                            "evidence_ids": [], "requeried": False}, 0
+                if admitted.name == SUBMIT_SERVICE_MAPPING and self._submit_mapping is not None:
+                    # Admission rejected the write. Record the safe rejection under
+                    # the same claim and logical key, without attempting a mutation.
+                    rejected = await self._submit_mapping(admitted)
+                    safe = normalize_tool_result(rejected, self._process)
+                    return safe.value, safe.redaction_count
             # Keep the existing fail-the-Turn contract for infrastructure errors.
             raise ModelFailure("turn_execution_failed")
         safe = admitted.result if admitted.name in self._observation_tools else normalize_tool_result(admitted.result, self._process)

@@ -14,10 +14,12 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from faultlens import investigations, tcp_tls, http_health, service_mappings, refresh as topology_refresh, topology
+from faultlens import investigations, tcp_tls, http_health, service_mappings, topology
+from faultlens.refresh import LegacyObservationBatch, Source
+from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
 from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
-from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.harness import run_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.config import Settings
@@ -231,6 +233,7 @@ async def run() -> None:
     configure_logging()
     settings = Settings.load()
     policy = SensitivePolicy(settings)
+    topology_refresh = BackgroundTopologyRefresh(settings)
     pool = create_pool(settings)
     try:
         worker_run_id = register_worker(pool)
@@ -309,7 +312,7 @@ async def run() -> None:
                 pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
                 worker_run_id=worker_run_id,
-                complete=complete, owned=owned, settle_cancel=settle_cancel,
+                complete=complete_conversation, owned=owned, settle_cancel=settle_cancel,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
             if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":
@@ -811,7 +814,7 @@ async def run() -> None:
                     continue
                 if name in observation_names:
                     batch_results: list[dict[str, Any]] = list(invalid_tool_messages)
-                    refresh_acquisitions: list[dict[str, Any]] = []
+                    refresh_acquisitions: list[tuple[Source, str]] = []
                     for batch_call in executable_calls:
                         batch_name = batch_call["function"]["name"]
                         batch_arguments = admitted_calls[batch_call["id"]].arguments
@@ -831,19 +834,10 @@ async def run() -> None:
                             return
                         result_message = {"role": "tool", "tool_call_id": batch_call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}
                         batch_results.append(result_message)
-                        refresh_source = "tempo" if batch_name in investigations.TEMPO_TOOL_NAMES else "loki" if batch_name in investigations.LOKI_TOOL_NAMES else "prometheus"
-                        # read_evidence only re-presents an already collected observation;
-                        # its original refresh was recorded with the acquisition call.
+                        refresh_source: Source = "tempo" if batch_name in investigations.TEMPO_TOOL_NAMES else "loki" if batch_name in investigations.LOKI_TOOL_NAMES else "prometheus"
+                        # read_evidence only re-presents an already collected observation.
                         if not batch_name.endswith("_read_evidence"):
-                            refresh_acquisitions.append({"source": refresh_source, "call_id": batch_call["id"], "model_round": model_round})
-                    if refresh_acquisitions:
-                        await asyncio.to_thread(
-                            topology_refresh.refresh, pool, settings,
-                            topology_refresh.RefreshRequest("investigation", None, None,
-                                tuple(dict.fromkeys(item["source"] for item in refresh_acquisitions)), None, None),
-                            acquired=refresh_acquisitions, investigation_id=identifier,
-                            operation_key=json.dumps([[item["model_round"], item["call_id"]] for item in refresh_acquisitions]),
-                        )
+                            refresh_acquisitions.append((refresh_source, batch_call["id"]))
                     results_by_id = {item["tool_call_id"]: item for item in batch_results}
                     messages = [*messages, agent_message, *(results_by_id[item["id"]] for item in calls)]
                     new_supplements = unrepresented_supplements(messages)
@@ -860,6 +854,10 @@ async def run() -> None:
                             pool, identifier, job_id, messages, lifecycle_call_ids, supplement_seq, worker_run_id=worker_run_id)
                     else:
                         investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
+                    if refresh_acquisitions:
+                        topology_refresh.submit(LegacyObservationBatch(
+                            identifier, job_id, worker_run_id, model_round, tuple(refresh_acquisitions),
+                        ))
                     pending_tool_call = None
                     model_round += 1
                     continue

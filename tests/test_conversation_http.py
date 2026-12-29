@@ -456,7 +456,7 @@ def execute(self, query, params=None, **kwargs):
 psycopg.Connection.execute = execute
 if sys.argv[1] == "started":
     audit = Path(sys.argv[2])
-    original_complete = worker.complete
+    original_complete = worker.complete_conversation
     original_run = worker.run
     first_call = True
 
@@ -506,7 +506,7 @@ if sys.argv[1] == "started":
         asyncio.get_running_loop().set_task_factory(task_factory)
         await original_run()
 
-    worker.complete = audited_complete
+    worker.complete_conversation = audited_complete
     worker.run = audited_run
 worker.main()
 ''', "started" if started else "pending", str(app.tmp)])

@@ -1,0 +1,499 @@
+"""Service mapping through the assembled claimed Turn, Tool Pipeline, and PostgreSQL."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import json
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+
+from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
+from faultlens.harness import run_turn
+from faultlens.investigation_view import investigation_view
+from faultlens.investigations import cleanup_evidence
+from faultlens.persistence.postgres.conversation_repository import running_investigation_context
+from faultlens.react_loop import AgentRunStatus
+from faultlens.service_mappings import list_mappings
+from faultlens.safety import SensitivePolicy
+from faultlens.tool_registry import build_default_registry
+from test_conversation_http import runtime_items, stream_reply
+from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
+from test_turn_loki_queries import loki
+from test_turn_tempo_search import tempo
+
+
+LOKI = "https://loki.invalid"
+MAPPING = {"service": "checkout", "source": "loki", "query_identifier": "app",
+           "status": "candidate", "uncertainty": "deployment scope unknown"}
+TOOL = "submit_service_mapping"
+
+
+def _call(call_id, arguments, name=TOOL):
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def _batch(*calls):
+    return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": list(calls)}}]}
+
+
+def _answer():
+    return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Mapping reviewed."}}]}
+
+
+def _claim(pool, model, *, conversation=None, **settings_overrides):
+    conversation, _, turn = _seed_turn(pool, conversation)
+    attempt = uuid4()
+    with pool.connection() as conn:
+        existing = conn.execute("SELECT id FROM worker_runs WHERE exited_at IS NULL AND reconciled_at IS NULL").fetchone()
+        worker = existing["id"] if existing is not None else uuid4()
+        if existing is None:
+            conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s",
+                     (attempt, worker, turn))
+
+    def owned(conn, turn_id, attempt_id):
+        return conn.execute("SELECT id,status FROM turns WHERE id=%s AND attempt_id=%s AND worker_run_id=%s",
+                            (turn_id, attempt_id, worker)).fetchone()
+
+    settings = SimpleNamespace(**(dict(
+        dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(), sensitive_fields=(),
+        sensitive_patterns=(), model_name="stub", thinking="disabled", max_output_tokens=128,
+        max_context=65_536, max_input_tokens=8192, token_reserve=0,
+        token_counter=SimpleNamespace(estimate=lambda _: 100), tempo_url=None, prometheus_url=None,
+        tempo_username=None, tempo_password=None, tempo_bearer_token=None,
+        tempo_timeout=1, tempo_max_response=2048, tempo_max_traces=10,
+        loki_url=LOKI, loki_username=None, loki_password=None, loki_bearer_token=None,
+        loki_timeout=1, loki_max_response=2048, loki_max_entries=10, loki_max_points=10,
+        allow_egress=False, allow_insecure_monitoring_http=False,
+    ) | settings_overrides))
+    return assemble_claimed_turn(
+        pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
+        conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
+        complete=model, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+    )
+
+
+def _tool_results(messages):
+    return {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+
+
+def test_mapping_only_turn_saves_a_candidate_without_creating_investigation(delivery_db):
+    receipts = []
+
+    async def model(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            assert TOOL in {definition["function"]["name"] for definition in tools}
+            return _batch(_call("candidate", MAPPING))
+        receipts.append(_tool_results(messages)["candidate"])
+        return _answer()
+
+    turn = _claim(delivery_db, model)
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.NONE
+    receipt, = receipts
+    assert receipt == {"status": "saved", "mapping_id": receipt["mapping_id"], "mapping_status": "candidate",
+                       "scope": "unknown", "scope_uncertainty": "unknown; not inferred"}
+    UUID(receipt["mapping_id"])
+
+
+def test_mapping_only_never_enters_investigation_handoff_at_round_limit(delivery_db):
+    from faultlens.react_loop import MAX_MODEL_TURNS
+
+    calls = []
+
+    async def model(_settings, messages, *, tools):
+        calls.append(tools)
+        if len(calls) < MAX_MODEL_TURNS:
+            return _batch(_call(f"mapping-{len(calls)}", MAPPING))
+        assert len(calls) == MAX_MODEL_TURNS and tools == []
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": ""}}]}
+
+    turn = _claim(delivery_db, model)
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "invalid_model_response"
+    assert len(calls) == MAX_MODEL_TURNS and running_investigation_context(delivery_db, UUID(turn.conversation_id)) is None
+
+
+@pytest.mark.parametrize("malformed", ['{not-json', '[]', '{"status":"not-valid"}', '{"nul":"\\u0000"}'])
+def test_bad_mapping_input_delivers_safe_rejection_and_valid_sibling(delivery_db, malformed):
+    receipts = []
+
+    async def model(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            bad = _call("bad", {})
+            bad["function"]["arguments"] = malformed
+            return _batch(bad, _call("good", MAPPING))
+        receipts.extend(_tool_results(messages).items())
+        return _answer()
+
+    assert asyncio.run(run_turn(_claim(delivery_db, model))).status is AgentRunStatus.NONE
+    assert [call for call, _ in receipts] == ["bad", "good"]
+    assert receipts[0][1] == {"status": "rejected", "error_code": "invalid_service_mapping_arguments"}
+    assert receipts[1][1]["status"] == "saved"
+
+
+def test_mapping_connection_is_not_inferred_from_configured_sibling_source(delivery_db):
+    receipts = []
+
+    async def model(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            return _batch(_call("wrong", {**MAPPING, "source": "tempo"}), _call("right", MAPPING))
+        receipts.append(_tool_results(messages))
+        return _answer()
+
+    assert asyncio.run(run_turn(_claim(delivery_db, model))).status is AgentRunStatus.NONE
+    receipt, = receipts
+    assert receipt["wrong"] == {"status": "rejected", "error_code": "service_mapping_source_unavailable"}
+    assert receipt["right"]["status"] == "saved"
+
+
+@pytest.mark.parametrize("source", ["loki", "tempo"])
+def test_earlier_round_of_current_turn_proves_exact_identifier_and_mixed_batch_still_reports(delivery_db, loki, tempo, source):
+    requests, received = [], []
+    if source == "loki":
+        loki.payload = {"status": "success", "data": ["checkout"]}
+        observation = _call("proof", {"operation": "label_values", "label": "app"}, "loki_discover")
+        expected = "app"
+    else:
+        tempo.trace_payload = {"batches": [{"scopeSpans": [{"spans": [{"spanId": "observed-private-span"}]}]}]}
+        observation = _call("proof", {"trace_id": "trace-1"}, "tempo_read_trace")
+        expected = "trace-1"
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        if len(requests) == 1:
+            return _batch(observation, _call("candidate", MAPPING))
+        if len(requests) == 2:
+            proof = _tool_results(messages)["proof"]
+            assert proof["completeness"] == "complete"
+            assertion = {**MAPPING, "source": source, "status": "verified", "evidence_id": proof["evidence_ids"][0],
+                         "query_identifier": expected}
+            return _batch(_call("wrong", {**assertion, "query_identifier": expected + "-extra"}), _call("verified", assertion))
+        assert len(requests) == 3
+        received.append(_tool_results(messages))
+        return _answer()
+
+    turn = _claim(delivery_db, model, allow_egress=True, loki_url=loki.url, tempo_url=tempo.url)
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.REPORT
+    receipts, = received
+    assert receipts["candidate"]["status"] == "saved"
+    assert receipts["wrong"] == {"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}
+    assert receipts["verified"]["mapping_status"] == "verified"
+    assert len(loki.calls) + len(tempo.calls) == 1
+    investigation_id = _row(delivery_db, "SELECT investigation_id FROM turns WHERE id=%s", (turn.turn_id,))["investigation_id"]
+    assert investigation_view(delivery_db, investigation_id)["status"] == "completed"
+
+
+def test_prometheus_label_values_snapshot_matches_the_exact_label(delivery_db):
+    evidence_id = str(uuid4())
+    connection = "https://prometheus.invalid"
+    calls, receipts = [], []
+
+    async def model(_settings, messages, *, tools):
+        calls.append(tools)
+        if len(calls) == 1:
+            return _batch(_call("control", MAPPING))
+        if len(calls) == 2:
+            assertion = {**MAPPING, "source": "prometheus", "status": "verified", "evidence_id": evidence_id}
+            return _batch(_call("wrong", {**assertion, "query_identifier": "app-extra"}), _call("exact", assertion))
+        assert len(calls) == 3
+        receipts.append(_tool_results(messages))
+        return _answer()
+
+    turn = _claim(delivery_db, model, prometheus_url=connection, prometheus_username=None,
+                  prometheus_password=None, prometheus_bearer_token=None, prometheus_timeout=1,
+                  prometheus_max_response=2048, prometheus_max_points=10)
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,connection_id,"
+                     "completeness,value,acquisition_succeeded) "
+                     "VALUES (%s,%s,%s,1,'prior-discovery','prometheus','label_values:app',%s,'complete','{}',true)",
+                     (evidence_id, turn.conversation_id, turn.turn_id, connection))
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.NONE
+    result, = receipts
+    assert result["wrong"] == {"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}
+    assert result["exact"]["mapping_status"] == "verified"
+
+
+def test_mapping_only_can_use_prior_successful_formal_link_without_closing_investigation(delivery_db, loki):
+    loki.payload = {"status": "success", "data": ["checkout"]}
+    evidence_ids, receipts = [], []
+    question = "Which environment?"
+
+    async def collect_then_ask(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            return _batch(_call("proof", {"operation": "label_values", "label": "app"}, "loki_discover"))
+        evidence_ids.extend(_tool_results(messages)["proof"]["evidence_ids"])
+        return _batch(_call("question", {"question": question, "missing_information_significance": "Scope"}, "ask_user"))
+
+    initial = _claim(delivery_db, collect_then_ask, allow_egress=True, loki_url=loki.url)
+    question_result = asyncio.run(run_turn(initial))
+    assert question_result.status is AgentRunStatus.HANDOFF and question_result.question_receipt["question"] == question
+    conversation = UUID(initial.conversation_id)
+    investigation = running_investigation_context(delivery_db, conversation)
+    assert investigation is not None
+    evidence_id, = evidence_ids
+
+    async def map_then_finish(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            return _batch(_call("mapping", {**MAPPING, "status": "verified", "evidence_id": evidence_id}))
+        receipts.append(_tool_results(messages)["mapping"])
+        return _answer()
+
+    continuation = _claim(delivery_db, map_then_finish, conversation=conversation, loki_url=loki.url)
+    assert asyncio.run(run_turn(continuation)).status is AgentRunStatus.NONE
+    assert [receipt["mapping_status"] for receipt in receipts] == ["verified"]
+    assert running_investigation_context(delivery_db, conversation) == investigation
+    assert [str(turn["id"]) for turn in investigation_view(delivery_db, investigation)["turns"]] == [initial.turn_id]
+    cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+
+    async def use_history(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            historical, = runtime_items({"messages": messages}, "verified_service_mappings")
+            entry, = historical["data"]
+            assert entry["query_identifier"] == "app" and entry["evidence_id"] == evidence_id
+            return _batch(_call("mapping", {**MAPPING, "status": "verified", "evidence_id": entry["evidence_id"]}))
+        assert _tool_results(messages)["mapping"] == {"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}
+        return _answer()
+
+    assert asyncio.run(run_turn(_claim(delivery_db, use_history, conversation=conversation, loki_url=loki.url))).status is AgentRunStatus.NONE
+    assert len(loki.calls) == 1
+
+
+@pytest.mark.parametrize("disposition", ["repeat-saved", "repeat-rejected", "changed-input", "changed-order", "rollback"])
+def test_logical_mapping_call_settles_once_even_without_wal_or_delivery(delivery_db, disposition):
+    receipts = []
+    request = {**MAPPING, "service": " "} if disposition == "repeat-rejected" else MAPPING
+    shift_position = False
+
+    async def model(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            if shift_position:
+                read = _call("read", {"message_id": str(uuid4()), "offset": 0}, "read_context_message")
+                return _batch(read, _call("same", request))
+            return _batch(_call("same", request))
+        receipts.append(_tool_results(messages)["same"])
+        return _answer()
+
+    class InterruptedDelivery:
+        async def deliver(self, *args, **kwargs):
+            raise RuntimeError("delivery interrupted")
+
+    async def lose_wal(_event):
+        raise RuntimeError("WAL unavailable")
+
+    turn = _claim(delivery_db, model)
+    if disposition == "rollback":
+        # Fail the receipt INSERT after the executor attempted the append.
+        with delivery_db.connection() as conn:
+            conn.execute("ALTER TABLE turn_service_mapping_receipts ADD CHECK (call_id <> 'same')")
+        assert asyncio.run(run_turn(turn)).error_code == "turn_execution_failed"
+        with delivery_db.connection() as conn:
+            assert list_mappings(conn, connection_id=LOKI, scope=None) == []
+        return
+
+    with pytest.raises(RuntimeError, match="delivery interrupted"):
+        asyncio.run(run_turn(replace(turn, delivery=InterruptedDelivery(), tool_wal=lose_wal)))
+    replay = replace(turn, tool_wal=lose_wal)
+    if disposition in {"changed-input", "changed-order"}:
+        if disposition == "changed-input":
+            request = {**MAPPING, "query_identifier": "changed"}
+        else:
+            shift_position = True
+        assert asyncio.run(run_turn(replay)).error_code == "turn_execution_failed"
+        assert len(receipts) == 1
+    else:
+        # Object key ordering is not a new call.
+        request = dict(reversed(list(request.items())))
+        assert asyncio.run(run_turn(replay)).status is AgentRunStatus.NONE
+        assert len(receipts) == 2 and receipts[0] == receipts[1]
+    with delivery_db.connection() as conn:
+        versions = list_mappings(conn, connection_id=LOKI, scope=None)
+    if disposition == "repeat-rejected":
+        assert versions == [] and receipts[0]["status"] == "rejected"
+    else:
+        assert len(versions) == 1 and str(versions[0]["id"]) == receipts[0]["mapping_id"]
+
+
+@pytest.mark.parametrize("condition", ["missing", "same-round", "partial", "empty", "expired", "retired", "connection", "other-source"])
+def test_ineligible_observation_cannot_prove_verified_or_explicit_candidate(delivery_db, loki, tempo, condition):
+    loki.payload = {"status": "success", "data": [] if condition == "empty" else ["checkout"],
+                    "warnings": ["partial"] if condition == "partial" else []}
+    receipts = []
+    # Seed a complete snapshot in the *same* round for the same-round case: the
+    # scripted model knows its identifier, but it is still too early to use it.
+    evidence_id = str(uuid4()) if condition in {"missing", "same-round"} else None
+
+    async def model(_settings, messages, *, tools):
+        nonlocal evidence_id
+        if messages[-1]["role"] == "user":
+            if condition in {"missing", "same-round"}:
+                return mapping_batch()
+            return _batch(_call("proof", {"operation": "label_values", "label": "app"}, "loki_discover"))
+        results = _tool_results(messages)
+        if "verified" in results:
+            receipts.extend(results[key] for key in ("verified", "candidate"))
+            return _answer()
+        evidence_id, = results["proof"]["evidence_ids"]
+        if condition == "retired":
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        if condition in {"expired", "connection"}:
+            field, expression = ("executed_at", "clock_timestamp()-interval '2 hours'") if condition == "expired" else (
+                "connection_id", "'https://previous.invalid'",
+            )
+            with delivery_db.connection() as conn:
+                conn.execute(f"UPDATE turn_evidence SET {field}={expression} WHERE id=%s", (evidence_id,))
+        return mapping_batch()
+
+    def mapping_batch():
+        claim = {**MAPPING, "evidence_id": evidence_id, "source": "tempo" if condition == "other-source" else "loki"}
+        return _batch(_call("verified", {**claim, "status": "verified"}), _call("candidate", claim))
+
+    turn = _claim(delivery_db, model, allow_egress=True, loki_url=loki.url, tempo_url=tempo.url,
+                  evidence_retention_seconds=3600)
+    if condition == "same-round":
+        with delivery_db.connection() as conn:
+            conn.execute("INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,connection_id,"
+                         "completeness,value,acquisition_succeeded) "
+                         "VALUES (%s,%s,%s,1,'unseen','loki','label_values:app',%s,'complete','{}',true)",
+                         (evidence_id, turn.conversation_id, turn.turn_id, loki.url))
+    result = asyncio.run(run_turn(turn))
+    assert result.status is (AgentRunStatus.NONE if condition in {"missing", "same-round"} else AgentRunStatus.REPORT)
+    assert receipts == [{"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}] * 2
+    assert len(loki.calls) == (0 if condition in {"missing", "same-round"} else 1)
+    assert not tempo.calls
+
+
+@pytest.mark.parametrize("wire_arguments", [b"{broken-input", b"{broken-input\\ud800"])
+def test_only_canonical_mapping_defers_bad_wire_arguments(delivery_db, monkeypatch, wire_arguments):
+    bad = _call("bad", {})
+    bad["function"]["arguments"] = "deferred-bad-argument-placeholder"
+    replies = iter([
+        stream_reply(_batch(bad, _call("good", {**MAPPING, "uncertainty": "private assertion"})))
+        .replace(b"deferred-bad-argument-placeholder", wire_arguments),
+        stream_reply(_answer()),
+    ])
+    requests = []
+
+    def upstream(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=httpx.ByteStream(next(replies)))
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **opts: original(transport=httpx.MockTransport(upstream), **opts))
+    turn = _claim(delivery_db, complete_conversation, allow_egress=True,
+                  model_url="https://model.invalid/chat/completions", model_timeout=1, max_response=16_384,
+                  model_context_tokens=8320, sensitive_secrets=("private assertion",))
+    assert asyncio.run(run_turn(turn)).status is AgentRunStatus.NONE
+    assert len(requests) == 2
+    results = _tool_results(requests[-1]["messages"])
+    assert results["bad"] == {"status": "rejected", "error_code": "invalid_service_mapping_arguments"}
+    assert results["good"]["status"] == "saved"
+    assert "broken-input" not in json.dumps(requests[-1])
+    assert "private assertion" not in json.dumps(requests[-1])
+    with delivery_db.connection() as conn:
+        version, = list_mappings(conn, connection_id=LOKI, scope=None)
+    assert version["uncertainty"] == "[REDACTED]"
+
+
+def test_malformed_mapping_with_unprocessable_sensitive_field_fails_closed(delivery_db):
+    requests = []
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        bad = _call("bad", {})
+        bad["function"]["arguments"] = '{"private_field":"malformed'
+        return _batch(bad, _call("good", MAPPING))
+
+    turn = _claim(delivery_db, model, sensitive_fields=("private_field",))
+    result = asyncio.run(run_turn(turn))
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "sensitive_processing_failed"
+    assert len(requests) == 1
+    with delivery_db.connection() as conn:
+        assert list_mappings(conn, connection_id=LOKI, scope=None) == []
+
+
+@pytest.mark.parametrize("restriction", ["unlinked", "audit-only", "other-conversation", "unattested", "legacy"])
+def test_prior_observation_must_be_successfully_delivered_in_the_selected_investigation(delivery_db, restriction):
+    async def ask(_settings, messages, *, tools):
+        return _batch(_call("question", {"question": "Which environment?", "missing_information_significance": "Scope"},
+                            "ask_user"))
+
+    initial = _claim(delivery_db, ask)
+    assert asyncio.run(run_turn(initial)).status is AgentRunStatus.HANDOFF
+    conversation = UUID(initial.conversation_id)
+    selected = running_investigation_context(delivery_db, conversation)
+    proof_conversation, _, proof_turn = _seed_turn(delivery_db, None if restriction == "other-conversation" else conversation)
+    evidence_id = str(uuid4())
+    with delivery_db.connection() as conn:
+        assistant = uuid4()
+        conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) "
+                     "SELECT %s,id,'assistant','formal fixture',next_seq FROM conversations WHERE id=%s",
+                     (assistant, proof_conversation))
+        conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (proof_conversation,))
+        conn.execute("UPDATE turns SET status='succeeded',assistant_message_id=%s,response='{}',model_turn=2 WHERE id=%s",
+                     (assistant, proof_turn))
+        if restriction in {"audit-only", "unattested"}:
+            conn.execute("INSERT INTO investigation_turns(investigation_id,turn_id,conversation_id,result_type) "
+                         "VALUES (%s,%s,%s,%s)", (selected, proof_turn, proof_conversation,
+                                                  "failed" if restriction == "audit-only" else "handoff"))
+        if restriction == "legacy":
+            legacy_call = uuid4()
+            conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                         "VALUES (%s,%s,'proof','loki_discover','{}','succeeded','{\"status\":\"success\"}')",
+                         (legacy_call, selected))
+            conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,connection_id,"
+                         "completeness,value) VALUES (%s,%s,%s,'loki','label_values:app',%s,'complete','{}')",
+                         (evidence_id, selected, legacy_call, LOKI))
+        else:
+            conn.execute("INSERT INTO turn_evidence(id,conversation_id,turn_id,model_turn,call_id,source,target,connection_id,"
+                         "completeness,value,acquisition_succeeded) "
+                         "VALUES (%s,%s,%s,1,'proof','loki','label_values:app',%s,'complete','{}',%s)",
+                         (evidence_id, proof_conversation, proof_turn, LOKI,
+                          None if restriction == "unattested" else True))
+    receipts = []
+
+    async def map_then_finish(_settings, messages, *, tools):
+        if messages[-1]["role"] == "user":
+            return _batch(_call("mapping", {**MAPPING, "status": "verified", "evidence_id": evidence_id}))
+        receipts.append(_tool_results(messages)["mapping"])
+        return _answer()
+
+    assert asyncio.run(run_turn(_claim(delivery_db, map_then_finish, conversation=conversation))).status is AgentRunStatus.NONE
+    assert receipts == [{"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}]
+    assert running_investigation_context(delivery_db, conversation) == selected
+
+
+@pytest.mark.parametrize("loss", ["attempt", "selection"])
+def test_mapping_refuses_when_the_original_claim_or_selection_changes_before_settlement(delivery_db, loss):
+    async def ask(_settings, messages, *, tools):
+        return _batch(_call("question", {"question": "Which environment?", "missing_information_significance": "Scope"},
+                            "ask_user"))
+
+    initial = _claim(delivery_db, ask)
+    assert asyncio.run(run_turn(initial)).status is AgentRunStatus.HANDOFF
+    conversation = UUID(initial.conversation_id)
+
+    async def first_round(_settings, messages, *, tools):
+        assert messages[-1]["role"] == "user"
+        return _batch(_call("mapping", MAPPING))
+
+    turn = _claim(delivery_db, first_round, conversation=conversation)
+
+    async def change_after_admission(event):
+        # Let the Harness and Tool Pipeline admit the call; replace the selected
+        # Investigation or exact attempt before its own final locked admission.
+        if event.kind.value != "running":
+            return
+        with delivery_db.connection() as conn:
+            if loss == "selection":
+                conn.execute("UPDATE investigations SET status='cancelled' WHERE conversation_id=%s", (conversation,))
+            else:
+                conn.execute("UPDATE turns SET attempt_id=%s WHERE id=%s", (uuid4(), turn.turn_id))
+
+    assert asyncio.run(run_turn(replace(turn, tool_wal=change_after_admission))).error_code == "turn_execution_failed"
+    with delivery_db.connection() as conn:
+        assert list_mappings(conn, connection_id=LOKI, scope=None) == []
