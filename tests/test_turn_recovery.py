@@ -293,6 +293,58 @@ def test_claimed_turn_recovers_retained_prometheus_result_without_wal_end(delive
     assert delivered_history["messages"][-1]["content"] == "Continued"
 
 
+def test_assembled_replacement_refuses_prometheus_result_changed_by_jsonb(delivery_db, monkeypatch, _local_tokenizer):
+    queries, original_results, replacement_requests = [], [], []
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, content=(
+            b'{"status":"success","data":{"resultType":"vector",'
+            b'"result":[{"metric":{},"value":[1e+20,"42"]}]}}'
+        ))
+
+    _metric_transport(monkeypatch, upstream)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("observed", args=_METRIC_ARGS),
+                              _request("unfinished", args={"mode": "instant", "query": "never-send"}))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    wal = turn.tool_wal
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            original_results.append(event.result)
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    observed, = original_results
+    assert observed["status"] == "success" and observed["completeness"] == "complete"
+    assert json.dumps(observed["data"]["data"]["result"][0]["value"]) == '[1e+20, "42"]'
+    evidence_id, = observed["evidence_ids"]
+    assert queries == ["up"]
+
+    async def model(_settings, messages, *, tools):
+        replacement_requests.append(messages)
+        return _response()
+
+    replacement = _replace_owner(delivery_db, original)
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, model, recovering=True)))
+    assert (result.status, result.error_code) == (AgentRunStatus.FAILED, "turn_recovery_unproven")
+    assert replacement_requests == [] and queries == ["up"]
+    saved = _row(delivery_db, "SELECT id, value FROM turn_evidence WHERE turn_id=%s", (original[1],))
+    assert saved["id"] == UUID(evidence_id)
+    # Numeric equality would hide the model-visible change from exponent to integer.
+    assert json.dumps(saved["value"]["data"]["result"][0]["value"]) == '[100000000000000000000, "42"]'
+    delivered, = history(delivery_db, original[0])["turns"]
+    assert (delivered["id"], delivered["status"], delivered["assistant_message_id"]) == (original[1], "failed", None)
+
+
 def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_prometheus_call(
     delivery_db, monkeypatch, _local_tokenizer,
 ):

@@ -102,7 +102,7 @@ class PostgresTurnObservation:
                     isinstance(authority, dict) and authority.get(connection_key) == snapshot.connection_id)):
                 receipt = observation_receipt(authority, self.worker_run_id, self.selected_investigation_id,
                                               identity, snapshot.recovery_arguments, result)
-        check_round_trip = receipt is not None and connection_key == "tempo_trace_connection_id"
+        check_round_trip = receipt is not None
         sql = (
             "INSERT INTO turn_evidence (id,conversation_id,turn_id,model_turn,call_id,source,target,"
             "connection_id,observed_start,observed_end,observed_at,query,step_seconds,"
