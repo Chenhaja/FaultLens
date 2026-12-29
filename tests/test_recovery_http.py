@@ -615,6 +615,169 @@ worker.main()
         upstream.close()
 
 
+def test_supervised_replacement_resumes_same_turn_from_partial_tempo_search_batch(app: Harness) -> None:
+    """A native exit before WAL End preserves the exact Tempo result and permits one new read."""
+    from test_tempo_http import TempoFixture
+
+    upstream = TempoFixture()
+    try:
+        app.env.update(FAULTLENS_TEMPO_URL=upstream.url, FAULTLENS_TEMPO_MAX_TRACES="2",
+                       FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                       FAULTLENS_MAX_CONTEXT_BYTES="32768")
+        upstream.replies["/api/search"] = lambda: (206, {"traces": [{"traceID": "retained"}, {"traceID": "trimmed"}]})
+        call_ids = ("saved", "refresh", "bounded")
+        calls = [{"id": call_id, "type": "function", "function": {
+            "name": "tempo_search", "arguments": json.dumps({
+                "query": f'{{ resource.service.name = "{call_id}" }}',
+                "start": "2023-11-14T22:13:20.25Z" if call_id == "saved" else "2023-11-14T22:13:20Z",
+                "end": "2023-11-14T22:14:20Z", "limit": 1,
+            }),
+        }} for call_id in call_ids]
+        question, report = "请读取 Tempo 调用链。", "已续接原轮次的调用链观察。"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": calls}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
+        ]
+
+        bounded_worker = ONCE + '''
+import os
+from faultlens import bootstrap
+from faultlens.tempo import TempoAdapter
+
+model, request = bootstrap.complete, TempoAdapter._request
+model_used = tempo_used = False
+async def one_model(*args, **kwargs):
+    global model_used
+    if model_used:
+        os._exit(76)
+    model_used = True
+    return await model(*args, **kwargs)
+def one_tempo(*args, **kwargs):
+    global tempo_used
+    if tempo_used:
+        os._exit(76)
+    tempo_used = True
+    return request(*args, **kwargs)
+bootstrap.complete = one_model
+TempoAdapter._request = one_tempo
+'''
+        original_end = app.tmp / "tempo-original-end.json"
+        crash = bounded_worker + f'''
+import json
+from pathlib import Path
+from faultlens.tool_pipeline import ToolWalEventKind
+from faultlens.tool_registry import ExecutionMode
+
+assemble = worker.assemble_claimed_turn
+def serial_turn(**kwargs):
+    turn = assemble(**kwargs)
+    # Prevent a sibling dispatch before the first call reaches WAL End.
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    return turn
+worker.assemble_claimed_turn = serial_turn
+
+wal = bootstrap.record_tool_wal
+def crash_before_end(pool, event, *, attempt_id):
+    if event.kind is ToolWalEventKind.END and event.identity.call_id == "saved":
+        Path({str(original_end)!r}).write_text(json.dumps({{
+            "attempt_id": str(attempt_id), "result": event.result,
+        }}), encoding="utf-8")
+        os._exit(74)
+    return wal(pool, event, attempt_id=attempt_id)
+bootstrap.record_tool_wal = crash_before_end
+worker.main()
+'''
+        app.start()
+        conversation = app.create()
+        response = app.send(conversation, question)
+        assert response.status_code == 202, response.text
+        turn_id = response.json()["id"]
+        job, = queue_jobs(app)
+        assert job["status"] == "todo"
+
+        assert supervised(app, crash).wait(timeout=25) == 74, app.log_text()
+        queued = app.history(conversation)
+        assert [(turn["id"], turn["status"]) for turn in queued["turns"]] == [(turn_id, "queued")]
+        assert len(queued["messages"]) == len(app.calls) == len(upstream.calls) == 1
+        assert queue_jobs(app) == [job]
+        original = json.loads(original_end.read_text(encoding="utf-8"))
+        old_attempt = UUID(original["attempt_id"])
+        saved = original["result"]
+        assert saved["data"]["data"]["traces"] == [{"traceID": "retained"}] and saved["completeness"] == "partial"
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            saved_id, value = conn.execute(
+                "SELECT id::text,value FROM turn_evidence WHERE turn_id=%s AND model_turn=1 "
+                "AND call_id='saved' AND source='tempo' AND target='search' AND connection_id=%s",
+                (turn_id, upstream.url),
+            ).fetchone()
+            assert saved["evidence_ids"] == [saved_id] and saved["data"] == value
+            assert conn.execute(
+                "SELECT call_id,status,result FROM investigation_tool_calls WHERE turn_id=%s ORDER BY call_index",
+                (turn_id,),
+            ).fetchall() == [("saved", "running", None), ("refresh", "pending", None), ("bounded", "pending", None)]
+            dead, = conn.execute(
+                "SELECT id FROM worker_runs WHERE child_started AND exit_code=74 "
+                "AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL",
+            ).fetchone()
+
+        upstream.replies["/api/search"] = lambda: (200, {"traces": [{"traceID": "fresh"}]})
+        replacement = bounded_worker + f'''
+from uuid import UUID
+from faultlens.persistence.postgres.tool_wal import ToolWalFenceLost
+from faultlens.tool_pipeline import CallState, ToolWalEvent, ToolWalEventKind, ToolWalIdentity
+
+assemble = worker.assemble_claimed_turn
+def check_old_owner(**kwargs):
+    # The replacement already owns this running Turn; the old End must not land.
+    stale_end = ToolWalEvent(ToolWalEventKind.END,
+        ToolWalIdentity({conversation!r}, {turn_id!r}, 1, "saved", {str(dead)!r}, 0),
+        "tempo_search", CallState.COMPLETED, {{"status": "success"}})
+    try:
+        bootstrap.record_tool_wal(kwargs["pool"], stale_end, attempt_id=UUID({str(old_attempt)!r}))
+    except ToolWalFenceLost:
+        return assemble(**kwargs)
+    os._exit(75)
+worker.assemble_claimed_turn = check_old_owner
+worker.main()
+'''
+        assert supervised(app, replacement).wait(timeout=25) == 0, app.log_text()
+        delivered = app.history(conversation, "handed_off")
+        turn, = delivered["turns"]
+        assert (turn["id"], turn["result_type"]) == (turn_id, "report")
+        assert [(message["role"], message["content"]) for message in delivered["messages"]] == [
+            ("user", question), ("assistant", report),
+        ]
+        assert queue_jobs(app) == [{**job, "status": "succeeded"}]
+        assert len(app.calls) == 2 and not app.reply_overflow
+        assert upstream.calls == [
+            ("/api/search", {"query": [f'{{ resource.service.name = "{call_id}" }}'],
+                             "start": ["1700000000"], "end": ["1700000060"], "limit": ["1"]})
+            for call_id in ("saved", "refresh")
+        ]
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
+        assert tuple(call_id for call_id, _ in results) == call_ids
+        assert results[0][1] == saved
+        refreshed = results[1][1]
+        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+        assert refreshed["data"]["data"]["traces"] == [{"traceID": "fresh"}]
+        fresh_id, = refreshed["evidence_ids"]
+        assert fresh_id != saved_id
+        assert results[2][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT call_id,id::text,model_turn FROM turn_evidence WHERE turn_id=%s ORDER BY call_id", (turn_id,),
+            ).fetchall() == [("refresh", fresh_id, 1), ("saved", saved_id, 1)]
+            owner = conn.execute(
+                "SELECT worker_run_id,attempt_id,recovered_run_id,recovery_count,model_turn,recovery_frontier,job_id "
+                "FROM turns WHERE id=%s", (turn_id,),
+            ).fetchone()
+        assert owner is not None and owner[0] != dead and owner[1] != old_attempt
+        assert owner[2:] == (dead, 1, 2, None, job["id"])
+    finally:
+        upstream.close()
+
+
 def test_confirmed_exit_fails_unsaved_turn_without_new_generation(app: Harness) -> None:
     """模型在途进程退出后保留原消息、失败原因并解锁，不重新生成。
 
