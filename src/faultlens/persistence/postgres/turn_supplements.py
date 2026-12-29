@@ -146,23 +146,32 @@ class PostgresTurnSupplements:
         if deleted.rowcount != 1:
             raise ModelFailure("supplement_request_unavailable")
 
-    async def close_window(self, investigation_id: UUID) -> bool:
-        return await asyncio.to_thread(self._close, investigation_id)
+    async def close_window(self, investigation_id: UUID, *, keep_pending: bool = False) -> bool:
+        return await asyncio.to_thread(self._close, investigation_id, keep_pending=keep_pending)
 
-    def _close(self, investigation_id: UUID) -> bool:
+    def _close(self, investigation_id: UUID, *, keep_pending: bool) -> bool:
         with self.pool.connection() as conn:
             if not self._lock(conn, investigation_id):
                 # A lost claim is not proof that no input was accepted.
                 raise ModelFailure("supplement_claim_unavailable")
+            window = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM investigation_supplements s WHERE s.conversation_id=w.conversation_id "
+                "AND s.turn_id=w.turn_id AND s.turn_attempt_id=w.attempt_id "
+                "AND s.investigation_id=w.investigation_id AND s.status='pending') AS pending "
+                "FROM turn_supplement_windows w WHERE w.conversation_id=%s AND w.turn_id=%s AND w.attempt_id=%s "
+                "AND w.worker_run_id=%s AND w.investigation_id=%s",
+                (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id, investigation_id),
+            ).fetchone()
+            if window is None:
+                raise ModelFailure("supplement_request_unavailable")
+            if window["pending"] and keep_pending:
+                # Keep the exact window for the next admission to freeze; the
+                # unresolved receipt still prevents another input being accepted.
+                return True
             self._delete_window(conn, investigation_id)
-            pending = conn.execute(
-                "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
-                "AND turn_attempt_id=%s AND investigation_id=%s AND status='pending'",
-                (self.conversation_id, self.turn_id, self.attempt_id, investigation_id),
-            ).fetchone() is not None
-            if not pending:
+            if not window["pending"]:
                 self._invalidate_empty_window(conn)
-            return pending
+            return window["pending"]
 
     def freeze_for_request(self, investigation_id: UUID, model_turn: int, *, keep_empty_window: bool) -> FrozenSupplement | None:
         # Serialize against HTTP submission and cancellation in the very same

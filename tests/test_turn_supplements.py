@@ -320,17 +320,59 @@ def test_running_continuation_settles_supplement_at_the_normal_response_boundary
                         "stale-question", "ask_user", {"question": stale, "missing_information_significance": "Scope"},
                     )))
                     (return_response if late_first else return_batch).set()
+                    try:
+                        await asyncio.wait_for((next_request if late_first else after_batch).wait(), timeout=3)
+                    except TimeoutError:
+                        pytest.fail(f"No next normal model request: {history()['turns'][-1]}")
+                    wire = requests[-1]
+                    assert wire["tools"] and wire["tools"] == requests[-2]["tools"]
+                    assert wire["messages"] == [*requests[-2]["messages"], {"role": "user", "content": supplement}]
+                    assert history()["supplements"] == pending["supplements"]
+                    assert send("Still only one unresolved supplement").status_code == 409
+
+                    if outcome.endswith("question"):
+                        fresh = "After the rollback, did every checkout region still time out?"
+                        arguments = {"question": fresh, "missing_information_significance": "Scope after rollback"}
+                        updated = _tools(("fresh-question", "ask_user", arguments))
+                        finish = "tool_calls"
+                        inclusion = {"role": "assistant", "content": None, "tool_calls": [
+                            {"id": "fresh-question", "type": "function", "function": {
+                                "name": "ask_user", "arguments": json.dumps(arguments),
+                            }},
+                        ]}
+                    else:
+                        fresh = report.replace(secret, "[REDACTED]")
+                        updated = _reply(report)
+                        finish = "stop"
+                        inclusion = {"role": "assistant", "content": fresh}
+                    replies.append(provider_reply(updated))
+                    (return_report if late_first else return_response).set()
                     final = await delivered()
-                    assert final["turns"][-1]["status"] == "failed"
-                    assert final["turns"][-1]["error_code"] == "supplement_no_normal_model_turn"
-                    assert final["active_investigation"] == investigation
-                    assert final["messages"][-1]["content"] == supplement
+                    latest = final["turns"][-1]
+                    assert len(final["turns"]) == 2 and latest["id"] == turn["id"]
+                    assert latest["status"] == "succeeded" and latest["error_code"] is None
+                    result_type = "handoff" if finish == "tool_calls" else "report" if late_first else None
+                    assert latest.get("result_type") == result_type
+                    assert final["active_investigation"] == {
+                        **investigation, "status": "completed" if result_type == "report" else "running",
+                    }
+                    assert final["messages"][-1]["content"] == fresh
                     assert stale not in json.dumps(final)
-                    non_included, = final["supplements"]
-                    assert (non_included["status"], non_included["inclusion_model_round"], non_included["status_reason"]) == (
-                        "not_included", None, "supplement_no_normal_model_turn",
+                    included, = final["supplements"]
+                    included_round = 3 if late_first else 2
+                    assert (included["status"], included["inclusion_model_round"], included["status_reason"]) == (
+                        "included", included_round, None,
                     )
-                    assert len(requests) == (3 if late_first else 2) and not replies
+                    assert_durable_receipt(receipt, finish, inclusion)
+                    # Persistence-only audit: the stale proposal must not have entered tool WAL.
+                    with delivery_db.connection() as conn:
+                        questions = conn.execute(
+                            "SELECT model_turn,call_id FROM investigation_tool_calls WHERE turn_id=%s AND tool_name='ask_user'",
+                            (turn["id"],),
+                        ).fetchall()
+                    assert questions == ([{"model_turn": included_round, "call_id": "fresh-question"}]
+                                         if finish == "tool_calls" else [])
+                    assert len(requests) == included_round + 1 and not replies
                     assert send(supplement, submission).json() == receipt
                     return
 

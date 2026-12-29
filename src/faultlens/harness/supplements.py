@@ -7,6 +7,7 @@ from uuid import UUID
 
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.turn_supplements import FrozenSupplement, TurnSupplements
+from faultlens.react_loop import NormalModelDirective
 
 
 @dataclass(slots=True)
@@ -37,7 +38,8 @@ class SupplementWindow:
             self.pending_at_close = await self.store.close_window(self.investigation_id)
             self.window_open = False
 
-    async def response(self, response: dict[str, Any], transcript: list[dict[str, Any]], *, final_round: bool) -> None:
+    async def response(self, response: dict[str, Any], transcript: list[dict[str, Any]], *,
+                       final_round: bool) -> dict[str, Any] | NormalModelDirective:
         choice = response["choices"][0]
         following_batch = not final_round and choice["finish_reason"] == "tool_calls" and all(
             call["function"]["name"] != "ask_user" for call in choice["message"]["tool_calls"]
@@ -48,14 +50,19 @@ class SupplementWindow:
             transcript.append(self.message)
             self.frozen = self.message = None
             self.window_open = following_batch
-        elif not following_batch:
-            # Keep the fail-closed end boundary: neither a drafted answer
-            # nor a question has seen input accepted after its request froze.
-            await self.close_window()
-            if self.pending_at_close:
+        elif not following_batch and self.window_open:
+            # No stale draft or question may cross the terminal boundary. If
+            # input won, keep this window for the next fenced normal request.
+            pending = await self.store.close_window(self.investigation_id, keep_pending=not final_round)
+            if pending and not final_round:
+                return NormalModelDirective.NEXT_ROUND
+            self.window_open = False
+            self.pending_at_close = pending
+            if pending:
                 raise ModelFailure("supplement_no_normal_model_turn")
         # Otherwise leave an empty window open. ReAct admits the next normal
         # request only after all results have been appended in order.
+        return response
 
     async def before_handoff(self) -> None:
         # ReAct may ask for compensation, which is not a supplement boundary.
@@ -65,7 +72,7 @@ class SupplementWindow:
 
     async def validate_normal_response(
         self, call: Awaitable[dict[str, Any]], transcript: list[dict[str, Any]], *, final_round: bool,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | NormalModelDirective:
         try:
             response = await call
         except ModelFailure as exc:
@@ -76,5 +83,4 @@ class SupplementWindow:
                 # or replace the actual failure reason with a compensation code.
                 raise ModelFailure("supplement_response_unusable") from exc
             raise
-        await self.response(response, transcript, final_round=final_round)
-        return response
+        return await self.response(response, transcript, final_round=final_round)
