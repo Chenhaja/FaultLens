@@ -369,22 +369,20 @@ def create_app() -> FastAPI:
         return Response(status_code=204)
 
     @app.post("/api/investigations", status_code=202)
-    def create_independent_investigation(body: InvestigationInput, request: Request) -> dict[str, object]:
-        """创建不插入伪造会话消息的独立调查。"""
-        if not settings.allow_egress:
-            raise HTTPException(403, "部署未许可模型外发")
+    def replay_independent_investigation(body: InvestigationInput, request: Request) -> dict[str, object]:
+        """仅重放已接收的旧独立调查；新调查通过普通会话消息发起。"""
         if not body.question.strip() or "\x00" in body.question:
             raise HTTPException(422, "调查问题为空或包含不可保存字符")
         try:
-            encoded = body.question.encode("utf-8")
-            safe_question, _ = policy.process(body.question)
-        except (UnicodeError, SensitiveFailure):
-            raise HTTPException(422, "调查问题无法按部署规则安全处理") from None
-        if len(encoded) > settings.max_input:
-            raise HTTPException(413, "调查问题超过限额")
-        fingerprint = hashlib.sha256((body.question + "\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")).hexdigest()
-        return investigations.create_independent(request.app.state.pool, investigation_task, body.submission_id,
-            fingerprint, safe_question, body.reference_ids)
+            original = (body.question + "\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")
+        except UnicodeError:
+            raise HTTPException(422, "调查问题包含不可编码字符") from None
+        fingerprint = hashlib.sha256(original).hexdigest()
+        receipt = investigations.replay_independent_submission(request.app.state.pool, body.submission_id, fingerprint)
+        if receipt is not None:
+            return receipt
+        raise HTTPException(410, "独立调查提交已停用。请使用现有会话或通过 POST /api/conversations 创建会话，"
+            "再通过 POST /api/conversations/{conversation_id}/messages 发送普通消息。")
 
     @app.get("/api/investigations/references")
     def reference_candidates(request: Request) -> dict[str, object]:

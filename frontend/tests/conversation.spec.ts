@@ -352,20 +352,15 @@ test('切换调查不会继承 TCP/TLS 授权草稿', async ({ page }) => {
   await expect(tcp.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）')).not.toBeChecked();
 });
 
-async function openLegacyInvestigation(page: Page, question: string) {
-  // Seed the actual legacy Worker through its compatibility API, not the shared composer.
-  const origin = new URL(test.info().project.use.baseURL!).origin;
-  const response = await page.request.post('/api/investigations', {
-    headers: { Origin: origin },
-    data: { question, submission_id: crypto.randomUUID() },
-  });
-  expect(response.status()).toBe(202);
-  const { id } = await response.json();
+async function openLegacyInvestigation(page: Page) {
+  // The native browser runner queues a pre-cutover job before opening its history.
+  const id = process.env.FAULTLENS_BROWSER_LEGACY_INVESTIGATION_ID;
+  if (!id) throw new Error('Run this case through frontend/tests/run_browser.py to seed a legacy job');
   await page.goto(`/?investigation=${encodeURIComponent(id)}`);
 }
 
 test('旧版独立调查详情可刷新读取报告且不生成会话消息', async ({ page }) => {
-  await openLegacyInvestigation(page, '服务为什么变慢？');
+  await openLegacyInvestigation(page);
   await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
   const url = page.url();
   await page.reload();
@@ -740,7 +735,7 @@ test('已清理证据仍显示报告结论和失效原因，但不提供快照�
 });
 
 test('Prometheus证据报告提供可点击历史快照', async ({ page }) => {
-  await openLegacyInvestigation(page, '服务为什么变慢？');
+  await openLegacyInvestigation(page);
   await expect(page.getByTestId('investigation-report')).toContainText('快照支持当前判断', { timeout: 30_000 });
   const evidenceLink = page.getByTestId('investigation-report').getByRole('link', { name: /证据快照/ });
   await expect(evidenceLink).toHaveCount(1);

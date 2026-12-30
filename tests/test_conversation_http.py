@@ -19,6 +19,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 import pytest
+from legacy_handoff_fixture import seed_legacy_independent_job
 from faultlens.context import READ_CONTEXT_TOOL
 from faultlens.prompt import CORE_SYSTEM_PROMPT, REQUEST_CONTEXT_TYPE, render_production_request
 from faultlens.tokens import load_tokenizer
@@ -1991,9 +1992,7 @@ def test_legacy_model_admission_commit_failure_never_sends_request(app: Harness)
             "CREATE TABLE legacy_admission_fail (parent_id integer REFERENCES legacy_admission_parent(id) "
             "DEFERRABLE INITIALLY DEFERRED)"
         )
-    accepted = app.client.post("/api/investigations", json={"question": "Review scope", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation = accepted.json()["id"]
+    investigation = seed_legacy_independent_job(app, "Review scope")
 
     app.worker('''
 import psycopg
@@ -2046,9 +2045,7 @@ def test_legacy_control_delivers_scoped_original_or_preserves_domain_failure(app
             "question": "Which region?", "missing_information_significance": "Limits scope",
         }))
     app.start()
-    accepted = app.client.post("/api/investigations", json={"question": "Review scope", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation = accepted.json()["id"]
+    investigation = seed_legacy_independent_job(app, "Review scope")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute(
             "INSERT INTO investigation_context_originals(investigation_id,id,message) VALUES (%s,%s,%s)",
@@ -2079,7 +2076,7 @@ def test_legacy_control_delivers_scoped_original_or_preserves_domain_failure(app
 
 
 def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> None:
-    """The still-supported independent POST exposes its durable legacy question and resume."""
+    """A queued historical job still delivers its question and resumes by HTTP."""
     ask = {"id": "ask-user", "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({"question": "哪个集群出现错误？", "missing_information_significance": "集群范围决定查询目标，不提供会导致证据无法关联。"})}}
     app.replies = [
         {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [ask]}}]},
@@ -2089,9 +2086,7 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
     app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
     app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
     app.start()
-    accepted = app.client.post("/api/investigations", json={"question": "调查服务错误", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    identifier = accepted.json()["id"]
+    identifier = seed_legacy_independent_job(app, "调查服务错误")
     assert app.client.get(f"/api/investigations/{identifier}").json()["status"] == "queued"
     assert app.calls == []
     app.worker()
@@ -2155,9 +2150,7 @@ def test_investigation_context_compacts_between_completed_batches_not_while_wait
 
     app.reply = reply
     app.start(worker=True)
-    response = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "Investigate this exact independent anchor."})
-    assert response.status_code == 202, response.text
-    identifier = response.json()["id"]
+    identifier = seed_legacy_independent_job(app, "Investigate this exact independent anchor.")
     for index in range(10):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -2206,6 +2199,23 @@ def test_conversation_rejects_old_handoff_shapes_without_investigation_job(app: 
         ]
 
 
+def test_new_independent_submission_is_gone_without_creating_work(app: Harness) -> None:
+    app.start()
+    body = {"question": "Why is checkout slow?", "submission_id": str(uuid4())}
+    for _ in range(2):
+        response = app.client.post("/api/investigations", json=body)
+        assert response.status_code == 410, response.text
+        assert "POST /api/conversations" in response.json()["detail"]
+        assert "/api/conversations/{conversation_id}/messages" in response.json()["detail"]
+    assert app.client.get("/api/conversations").json()["conversations"] == []
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT id FROM investigations").fetchall() == []
+        assert conn.execute("SELECT id FROM turns").fetchall() == []
+        assert conn.execute("SELECT id FROM messages").fetchall() == []
+        assert conn.execute("SELECT id FROM procrastinate_jobs").fetchall() == []
+    assert not app.calls
+
+
 def test_native_worker_drains_queued_independent_investigation(app: Harness) -> None:
     """A supported legacy queue job is still consumed without a conversation Turn."""
     report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少观测材料"], "recommendations": ["补充相关时间范围的指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证"}
@@ -2214,9 +2224,7 @@ def test_native_worker_drains_queued_independent_investigation(app: Harness) -> 
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
                    FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    accepted = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation_id = accepted.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
     assert app.calls == []
     assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "queued"
     app.worker()
@@ -2253,9 +2261,8 @@ def test_independent_investigation_repairs_prose_only_report_once(app: Harness, 
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
                    FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start(worker=True)
-    accepted = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    detail = app.independent_detail(accepted.json()["id"])
+    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
+    detail = app.independent_detail(investigation_id)
 
     first, repair = (call["body"] for call in app.calls)
     assert first["messages"][:2] == repair["messages"][:2]
@@ -2669,9 +2676,7 @@ def test_independent_report_preserves_ordered_service_ranking_in_detail_and_chat
     ]
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start(worker=True)
-    accepted = app.client.post("/api/investigations", json={"question": "服务为何异常？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    identifier = accepted.json()["id"]
+    identifier = seed_legacy_independent_job(app, "服务为何异常？")
     detail = app.independent_detail(identifier)
     assert detail["status"] == "completed_inconclusive", detail
     assert detail["report_available"] and detail["report_id"] and detail["report"] == report
@@ -2726,9 +2731,8 @@ def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
                    FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start(worker=True)
-    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    detail = app.independent_detail(accepted.json()["id"])
+    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
+    detail = app.independent_detail(investigation_id)
 
     initial, repair = (call["body"] for call in app.calls)
     assert not app.reply_overflow
@@ -2751,19 +2755,22 @@ def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair
 def test_reference_selector_excludes_incomplete_investigation(app: Harness) -> None:
     """调查尚未交付正式报告时，不出现在可引用候选中。"""
     app.start()
-    response = app.client.post("/api/investigations", json={
-        "question": "服务为何变慢？", "submission_id": str(uuid4()),
-    })
-    assert response.status_code == 202
+    identifier = seed_legacy_independent_job(app, "服务为何变慢？")
     candidates = app.client.get("/api/investigations/references")
     assert candidates.status_code == 200
     assert candidates.json()["investigations"] == []
-    rejected = app.client.post("/api/investigations", json={"question": "关联未完成调查", "submission_id": str(uuid4()), "reference_ids": [response.json()["id"]]})
+    rejected = app.client.post("/api/investigations", json={
+        "question": "关联未完成调查", "submission_id": str(uuid4()), "reference_ids": [identifier],
+    })
+    assert rejected.status_code == 410
+    conversation = app.create()
+    rejected = app.send(conversation, "关联未完成调查", reference_ids=[identifier])
     assert rejected.status_code == 422
+    assert app.history(conversation)["messages"] == []
 
 
-def test_independent_investigation_is_idempotent_without_fake_chat_message(app: Harness) -> None:
-    """Independent report references retain provenance without fabricating chat history."""
+def test_legacy_independent_submission_replays_without_fake_chat_message(app: Harness) -> None:
+    """Historical submissions replay by their original fingerprint and retain provenance."""
     report = {"coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [], "alternatives": ["其他原因未知"], "gaps": ["缺少观测"], "recommendations": ["补充指标与日志"], "risks": ["不构成根因确认"], "recovery_status": "未验证", "recovery_judgment": {"criterion_source": "Agent 根据用户描述提出的恢复判据", "scope": "用户所述服务及其恢复时间范围", "status": "insufficient", "evidence": []}}
     followup_report = {**report, "conclusion": "历史报告未验证恢复，仍需新观测"}
     app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
@@ -2773,13 +2780,17 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
                    FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
     body = {"question": "服务为什么变慢？", "submission_id": str(uuid4())}
-    first = app.client.post("/api/investigations", json=body)
-    assert first.status_code == 202, first.text
-    original_id = first.json()["id"]
-    replay = app.client.post("/api/investigations", json=body)
-    assert replay.status_code == 202 and replay.json() == first.json()
+    original_id = seed_legacy_independent_job(app, **body)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        replays = list(executor.map(lambda _: app.client.post("/api/investigations", json=body), range(4)))
+    assert all(replay.status_code == 202 and replay.json() == {"id": original_id, "status": "queued"}
+               for replay in replays)
     conflict = app.client.post("/api/investigations", json={**body, "question": "数据库为何异常？"})
     assert conflict.status_code == 409
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT task_name,args FROM procrastinate_jobs").fetchall() == [
+            ("faultlens.investigate", {"investigation_id": original_id}),
+        ]
     app.worker()
 
     original = app.independent_detail(original_id)
@@ -2793,9 +2804,7 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
     assert app.client.get("/api/conversations").json()["conversations"] == []
 
     followup_body = {"question": "基于历史报告继续调查", "submission_id": str(uuid4()), "reference_ids": [original_id]}
-    followup = app.client.post("/api/investigations", json=followup_body)
-    assert followup.status_code == 202, followup.text
-    followup_id = followup.json()["id"]
+    followup_id = seed_legacy_independent_job(app, **followup_body)
     assert followup_id != original_id
     detail = app.independent_detail(followup_id)
     assert detail["status"] == "completed_inconclusive" and detail["report"] == followup_report

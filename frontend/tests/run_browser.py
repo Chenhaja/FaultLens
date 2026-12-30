@@ -16,6 +16,7 @@ import psycopg
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
+from legacy_handoff_fixture import seed_legacy_independent_job  # noqa: E402
 from test_conversation_http import Harness, runtime_items  # noqa: E402
 from test_prometheus_http import PrometheusFixture  # noqa: E402
 
@@ -148,9 +149,11 @@ def run_legacy_details(app: Harness, prometheus: PrometheusFixture, env: dict[st
         })},
     }]}}]}]
     calls_before = len(app.calls)
+    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
     subprocess.run(["node", str(cli), "test", "--config", str(config),
                     "--grep", "旧版独立调查详情可刷新读取报告且不生成会话消息$"],
-                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                   cwd=ROOT / "frontend", env=dict(env, FAULTLENS_BROWSER_LEGACY_INVESTIGATION_ID=investigation_id),
+                   check=True, timeout=120)
     assert len(app.calls) == calls_before + 1 and not app.reply_overflow
     assert not prometheus.calls
     app.replies = [
@@ -165,9 +168,11 @@ def run_legacy_details(app: Harness, prometheus: PrometheusFixture, env: dict[st
         }]}}]},
     ]
     calls_before = len(app.calls)
+    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
     subprocess.run(["node", str(cli), "test", "--config", str(config),
                     "--grep", "Prometheus证据报告提供可点击历史快照$"],
-                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                   cwd=ROOT / "frontend", env=dict(env, FAULTLENS_BROWSER_LEGACY_INVESTIGATION_ID=investigation_id),
+                   check=True, timeout=120)
     assert len(app.calls) == calls_before + 2 and not app.reply_overflow
     assert prometheus.calls == ["/api/v1/query?query=up"]
 

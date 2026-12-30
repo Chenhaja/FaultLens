@@ -9,6 +9,7 @@ import httpx
 import json
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 
 
@@ -36,9 +37,7 @@ def test_origin_allowlist_is_exact_and_preserves_safe_method_behavior(app: Harne
 
 def test_http_health_approval_is_durable_immutable_and_investigation_scoped(app: Harness) -> None:
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "HTTP health approval", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "HTTP health approval")
     body = {
         "purpose": "Check readiness endpoint", "safety_confirmed": True,
         "method": "GET", "scheme": "https", "host": "health.example.test",
@@ -78,8 +77,7 @@ def test_http_health_approval_accepts_only_deployment_scoped_credential_referenc
          "type": "bearer", "token": secret},
     ])
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "HTTP health approval", "submission_id": str(uuid4())})
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "HTTP health approval")
     body = {
         "purpose": "Check readiness endpoint", "safety_confirmed": True,
         "method": "GET", "scheme": "https", "host": "health.example.test",
@@ -103,8 +101,7 @@ def test_http_health_approval_accepts_only_deployment_scoped_credential_referenc
 ])
 def test_http_health_approval_rejects_unsafe_or_unbound_spec(app: Harness, override: dict[str, object]) -> None:
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "HTTP health approval", "submission_id": str(uuid4())})
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "HTTP health approval")
     body: dict[str, object] = {
         "purpose": "Check readiness endpoint", "safety_confirmed": True,
         "method": "GET", "scheme": "https", "host": "health.example.test",

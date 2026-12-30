@@ -6,11 +6,11 @@ import sys
 import threading
 import time
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 from test_recovery_http import ONCE, supervised
 
@@ -24,9 +24,8 @@ def tcp_test_context_capacity(app: Harness) -> None:
 def test_tcp_tls_limits_metadata(app: Harness) -> None:
     """Public metadata reports the deployed TCP-only admission limits, without a probe."""
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "TCP limits", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    response = app.client.get(f"/api/investigations/{created.json()['id']}/tcp-tls-authorizations")
+    investigation_id = seed_legacy_independent_job(app, "TCP limits")
+    response = app.client.get(f"/api/investigations/{investigation_id}/tcp-tls-authorizations")
     assert response.status_code == 200, response.text
     assert response.json() == {
         "checks": [],
@@ -49,9 +48,7 @@ def test_tcp_confirmed_exit_never_reconnects_ambiguous_call(app: Harness, window
     """Real supervisor/PG replay keeps one logical attempt and one evidence identity."""
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "recover TCP", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "recover TCP")
     target = {"host": "tcp-test.invalid", "port": 443, "tls": False}
     approval = app.client.post(f"/api/investigations/{identifier}/tcp-tls-authorizations", json=target)
     assert approval.status_code == 201
@@ -142,9 +139,7 @@ def test_live_duplicate_cannot_interrupt_tcp_owner_or_change_arguments(app: Harn
     """Two concurrent callers in the live worker cannot manufacture recovery proof."""
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "concurrent TCP replay", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "concurrent TCP replay")
     target = {"host": "tcp-test.invalid", "port": 443, "tls": False}
     approval = app.client.post(f"/api/investigations/{identifier}/tcp-tls-authorizations", json=target)
     assert approval.status_code == 201
@@ -154,7 +149,6 @@ def test_live_duplicate_cannot_interrupt_tcp_owner_or_change_arguments(app: Harn
     ]
     process = supervised(app, ONCE + '''
 import socket, threading
-from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from faultlens import tcp_tls
 entered, release = threading.Event(), threading.Event()
@@ -237,9 +231,7 @@ def test_approved_tcp_check_runs_in_worker_and_persists_result(app: Harness) -> 
 
     server = threading.Thread(target=serve, daemon=True)
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "check controlled endpoint", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "check controlled endpoint")
     approval = app.client.post(f"/api/investigations/{investigation_id}/tcp-tls-authorizations", json={"host": "tcp-test.invalid", "port": port, "tls": False})
     assert approval.status_code == 201, approval.text
     authorization_id = approval.json()["id"]
@@ -364,9 +356,7 @@ def test_mixed_dns_answers_are_denied_before_any_connection(app: Harness) -> Non
     listener.settimeout(0.5)
     port = listener.getsockname()[1]
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "check controlled endpoint", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "check controlled endpoint")
     approval = app.client.post(f"/api/investigations/{investigation_id}/tcp-tls-authorizations", json={"host": "tcp-test.invalid", "port": port, "tls": False})
     assert approval.status_code == 201, approval.text
     authorization_id = approval.json()["id"]
@@ -414,9 +404,7 @@ def test_revoked_tcp_authorization_never_connects(app: Harness) -> None:
     port = listener.getsockname()[1]
     listener.settimeout(0.5)
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "check controlled endpoint", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "check controlled endpoint")
     approval = app.client.post(f"/api/investigations/{investigation_id}/tcp-tls-authorizations", json={"host": "127.0.0.1", "port": port, "tls": False})
     assert approval.status_code == 201, approval.text
     authorization_id = approval.json()["id"]
@@ -450,9 +438,7 @@ def test_revoked_tcp_authorization_never_connects(app: Harness) -> None:
 def test_cancel_or_revoke_during_dns_denies_connect(app: Harness, action: str) -> None:
     """Cancellation or revocation wins during resolution, before any connection."""
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "cancel during resolution", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "cancel during resolution")
     target = {"host": "tcp-test.invalid", "port": 443, "tls": False}
     approval = app.client.post(f"/api/investigations/{investigation_id}/tcp-tls-authorizations", json=target)
     assert approval.status_code == 201, approval.text
@@ -518,9 +504,7 @@ worker.main()
 def test_authorization_requires_operator_and_rejects_terminal_investigation(app: Harness) -> None:
     """Only authenticated same-origin operators can approve; terminal investigations cannot."""
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "authorization boundary", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "authorization boundary")
     endpoint = f"/api/investigations/{investigation_id}/tcp-tls-authorizations"
     target = {"host": "service.internal", "port": 443, "tls": True}
     assert app.client.post(endpoint, json=target, auth=None).status_code == 401
@@ -540,18 +524,15 @@ def test_authorization_cannot_be_reused_for_another_scope(app: Harness, mismatch
     """Only the exact approved investigation, host, port and protocol can execute."""
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "scope validation", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    original_id = seed_legacy_independent_job(app, "scope validation")
+    investigation_id = original_id
     target = {"host": "127.0.0.1", "port": 443, "tls": False}
     approval = app.client.post(f"/api/investigations/{investigation_id}/tcp-tls-authorizations", json=target)
     assert approval.status_code == 201, approval.text
     if mismatch == "investigation":
-        other = app.client.post("/api/investigations", json={"question": "other scope", "submission_id": str(uuid4())})
-        assert other.status_code == 202, other.text
-        investigation_id = other.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "other scope")
         # Cancel the original queued investigation so only the attempted reuse is processed.
-        cancelled = app.client.post(f"/api/investigations/{created.json()['id']}/cancel")
+        cancelled = app.client.post(f"/api/investigations/{original_id}/cancel")
         assert cancelled.status_code == 202, cancelled.text
     elif mismatch == "host":
         target["host"] = "localhost"
@@ -581,9 +562,7 @@ def test_authorization_cannot_be_reused_for_another_scope(app: Harness, mismatch
 def test_inactive_tcp_admission_has_no_network_side_effects(app: Harness, action: str) -> None:
     """An operator cancellation/revocation before reservation cannot spend TCP admission."""
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "stop before TCP admission", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "stop before TCP admission")
     target = {"host": "tcp-test.invalid", "port": 443, "tls": False}
     approval = app.client.post(f"/api/investigations/{identifier}/tcp-tls-authorizations", json=target)
     assert approval.status_code == 201
@@ -639,9 +618,7 @@ def test_investigation_tcp_limits_span_approved_targets(app: Harness, scenario: 
     """Real API/PG/worker allocation, with only DNS/connect replaced (no probes)."""
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "TCP investigation limits", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    identifier = created.json()["id"]
+    identifier = seed_legacy_independent_job(app, "TCP investigation limits")
     targets = [{"host": f"tcp-{index}.invalid", "port": 443, "tls": False} for index in range(8)]
     approvals = []
     for target in targets:
@@ -771,9 +748,7 @@ def test_target_limits_survive_new_authorization(app: Harness, reauthorize: bool
     if limit == "attempts":
         app.delay = 1.1
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "check controlled endpoint", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "check controlled endpoint")
     target = {"host": "tcp-test.invalid", "port": 443, "tls": False}
     approval = app.client.post(f"/api/investigations/{investigation_id}/tcp-tls-authorizations", json=target)
     assert approval.status_code == 201, approval.text

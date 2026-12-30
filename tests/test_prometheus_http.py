@@ -13,7 +13,7 @@ import httpx
 import psycopg
 import pytest
 
-from legacy_handoff_fixture import LEGACY_CALL_ID, seed_legacy_queued_handoff
+from legacy_handoff_fixture import LEGACY_CALL_ID, seed_legacy_queued_handoff, seed_legacy_independent_job
 from test_conversation_http import Harness, app
 
 
@@ -462,9 +462,7 @@ worker.investigations._call_observation = before_admission
 worker.main()
 """
         app.worker(source or None)
-        created = app.client.post("/api/investigations", json={"question": "取消取证竞争", "submission_id": str(uuid4())})
-        assert created.status_code == 202, created.text
-        identifier = created.json()["id"]
+        identifier = seed_legacy_independent_job(app, "取消取证竞争")
         assert model_started.wait(10)
         release_model.set()
         if cancel_first:
@@ -625,9 +623,7 @@ def test_report_retention_expires_independently_and_preserves_its_identity(app: 
         "role": "assistant", "content": "引用报告的只读说明",
     }}]}]
     app.start(worker=True)
-    accepted = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation_id = accepted.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
     detail = app.independent_detail(investigation_id)
     assert detail["status"] == "completed_inconclusive", detail
     assert detail["report_available"] is True
@@ -646,9 +642,8 @@ def test_report_retention_expires_independently_and_preserves_its_identity(app: 
         # over-cap source races reference admission against the cleanup timer.
         filler_report = {**report, "coverage": " ".join(str(uuid4()) for _ in range(80))}
         app.replies = [reply(filler_report, "report-capacity-filler")]
-        filler = app.client.post("/api/investigations", json={"question": "增加用于容量清理的报告", "submission_id": str(uuid4())})
-        assert filler.status_code == 202, filler.text
-        assert app.independent_detail(filler.json()["id"])["status"] == "completed_inconclusive"
+        filler_id = seed_legacy_independent_job(app, "增加用于容量清理的报告")
+        assert app.independent_detail(filler_id)["status"] == "completed_inconclusive"
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -707,9 +702,7 @@ def test_evidence_persistence_failure_is_visible_as_investigation_failure(app: H
 
 def test_evidence_read_auth_is_separate_from_model_egress_permission(app: Harness) -> None:
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "只读取已保存证据", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "只读取已保存证据")
     evidence_id = uuid4()
     tool_call_id = uuid4()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -736,7 +729,10 @@ def test_evidence_read_auth_is_separate_from_model_egress_permission(app: Harnes
         time.sleep(0.05)
     else:
         pytest.fail("egress-disabled API restart timed out " + app.log_text())
-    assert app.client.post("/api/investigations", json={"question": "不应发起模型调用", "submission_id": str(uuid4())}).status_code == 403
+    # The retired route cannot submit work, even with egress disabled. The
+    # ordinary production composer still enforces the deployment egress gate.
+    assert app.client.post("/api/investigations", json={"question": "不应发起模型调用", "submission_id": str(uuid4())}).status_code == 410
+    assert app.send(app.create(), "不应发起模型调用").status_code == 403
     path = f"/api/investigations/{investigation_id}/evidence/{evidence_id}"
     assert app.client.get(path).status_code == 200
     assert app.client.get(path).json()["value"]["data"]["result"] == [{"value": [1700000000, "1"]}]
@@ -805,9 +801,7 @@ def test_report_correction_cannot_start_new_prometheus_observation(app: Harness)
             }]}}]},
         ]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -1229,11 +1223,7 @@ def test_large_series_discovery_cards_and_explicit_pages_preserve_durable_eviden
             read_card, continue_page, submit_partial_report,
         ]
         app.start(worker=True)
-        created = app.client.post("/api/investigations", json={
-            "question": "Investigate API errors using saved series evidence.", "submission_id": str(uuid4()),
-        })
-        assert created.status_code == 202, created.text
-        identifier = created.json()["id"]
+        identifier = seed_legacy_independent_job(app, "Investigate API errors using saved series evidence.")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{identifier}").json()
@@ -1308,9 +1298,7 @@ def test_report_can_reference_returned_evidence_id_without_requery(app: Harness)
             }]}}]},
         ]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -1343,9 +1331,7 @@ def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: H
     app.replies = [lambda body: (model_started.set(), release_model.wait(10), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "complete-vs-cancel", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]})[-1]]
     app.start(worker=True)
     app.wait_for_worker_startup(timeout=30)
-    created = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
     assert model_started.wait(10), app.log_text()
     if winner == "cancel":
         cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")

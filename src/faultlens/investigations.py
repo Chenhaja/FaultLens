@@ -1012,8 +1012,7 @@ def handoff(
 ) -> dict[str, Any]:
     """Reproduce a pre-cutover queued handoff for historical test fixtures only.
 
-    Do not register this writer as a model tool. Independent HTTP/queue
-    admission uses ``create_independent`` instead.
+    Do not register this writer as a model tool or API route.
 
     Args:
         pool: 当前进程 PostgreSQL 连接池。
@@ -1082,6 +1081,23 @@ def handoff(
             return {"investigation_id": investigation_id, "status": "queued"}
 
 
+def replay_independent_submission(
+    pool: ConnectionPool[Any], request_id: UUID, fingerprint: str,
+) -> dict[str, Any] | None:
+    """Look up a pre-cutover independent submission without admitting work."""
+    with pool.connection() as conn:
+        previous = conn.execute(
+            "SELECT id,request_fingerprint,status FROM investigations "
+            "WHERE request_id=%s AND conversation_id IS NULL AND job_id IS NOT NULL",
+            (request_id,),
+        ).fetchone()
+    if previous is None:
+        return None
+    if previous["request_fingerprint"] != fingerprint:
+        raise HTTPException(409, "调查提交身份已用于不同问题")
+    return {"id": previous["id"], "status": previous["status"]}
+
+
 def create_independent(
     pool: ConnectionPool[Any],
     task: Task[Any, Any, Any],
@@ -1090,7 +1106,9 @@ def create_independent(
     question: str,
     reference_ids: list[UUID] | None = None,
 ) -> dict[str, Any]:
-    """原子创建并入队一项不伪造会话消息的独立调查。
+    """Atomically enqueue an isolated RCAEval case or seed a historical test job.
+
+    This legacy writer must not be called by ordinary HTTP submission paths.
 
     Args:
         pool: 当前进程 PostgreSQL 连接池。

@@ -21,6 +21,7 @@ from psycopg.rows import dict_row
 import pytest
 
 from faultlens.topology import query_observations
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, ROOT
 from test_topology import trace_payload
 
@@ -496,10 +497,9 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
                 "gaps": ["current evidence unavailable"], "recommendations": ["collect current trace"],
                 "risks": ["historical sample"], "recovery_status": "not verified"})},
         }]}}]}]
-    created = app.client.post("/api/investigations", json={"question": "blind evaluation", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
+    investigation_id = seed_legacy_independent_job(app, "blind evaluation")
     app.env.update(
-        FAULTLENS_RCAEVAL_INVESTIGATION=created.json()["id"], FAULTLENS_RCAEVAL_CASE=str(case_dir),
+        FAULTLENS_RCAEVAL_INVESTIGATION=investigation_id, FAULTLENS_RCAEVAL_CASE=str(case_dir),
         FAULTLENS_RCAEVAL_ID=eval_id, FAULTLENS_RCAEVAL_SPLIT=str(split),
         FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm",
         FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT=str(artifact_path),
@@ -530,10 +530,9 @@ def start_gated_worker_refresh(app: Harness) -> tuple[str, threading.Event]:
     app.replies[0] = wait_for_gate
     app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "15"
     app.start(worker=True)
-    response = app.client.post("/api/investigations", json={"question": "check checkout", "submission_id": str(uuid4())})
-    assert response.status_code == 202, response.text
+    investigation_id = seed_legacy_independent_job(app, "check checkout")
     assert model_ready.wait(30), app.log_text()
-    return response.json()["id"], release_reply
+    return investigation_id, release_reply
 
 
 @pytest.mark.parametrize("callee", ["database", "checkout"], ids=["inter-service", "same-service"])

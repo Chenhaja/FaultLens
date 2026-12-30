@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, ROOT, app
 from test_realtime_http import read_changes
 
@@ -114,9 +115,7 @@ def test_cancelled_queued_investigation_survives_supervisor_exit_without_model_c
     app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
     app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
     app.start()
-    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation_id = accepted.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
     crash = '''
 import os
 from procrastinate.manager import JobManager
@@ -149,9 +148,7 @@ def test_cancel_queued_investigation_while_supervised_child_waits_before_fetch(a
     app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
     app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
     app.start()
-    accepted = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation_id = accepted.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
     ready, release = app.tmp / "cancel-fetch-ready", app.tmp / "cancel-fetch-release"
     child = '''
 import os, time
@@ -213,9 +210,7 @@ def test_confirmed_worker_exit_resumes_investigation_and_reuses_committed_tool_r
     ]
     try:
         app.start()
-        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
         crash = '''
 import os
 from faultlens import worker
@@ -1490,11 +1485,7 @@ def test_schema_five_upgrade_retains_formal_history(app: Harness, version: int) 
 def test_upgrade_backfills_lifecycle_for_legacy_pending_tool_batch(app: Harness) -> None:
     """Schema 31 upgrades preserve every pending logical call identity."""
     app.start()
-    created = app.client.post("/api/investigations", json={
-        "question": "Legacy pending batch", "submission_id": str(uuid4()),
-    })
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "Legacy pending batch")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         conn.execute(
             "UPDATE investigations SET model_round=7,pending_tool_call=%s WHERE id=%s",

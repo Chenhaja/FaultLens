@@ -4,10 +4,10 @@ import json
 import os
 from pathlib import Path
 import time
-from uuid import uuid4
 
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 from faultlens.rcaeval_baseline import run_baseline
 from faultlens.rcaeval_execute import execute_cases, validate_inputs
@@ -85,11 +85,7 @@ def test_frozen_six_case_worker_runs_are_blind_and_persisted(app: Harness, case_
         }),
     ]
     app.start()
-    created = app.client.post("/api/investigations", json={
-        "submission_id": str(uuid4()), "question": "检查匿名开发案例的运行遥测。",
-    })
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "检查匿名开发案例的运行遥测。")
     app.env["FAULTLENS_RCAEVAL_INVESTIGATION"] = investigation_id
     app.worker()
 

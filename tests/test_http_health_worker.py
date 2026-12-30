@@ -8,13 +8,13 @@ import textwrap
 import threading
 import time
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
 from faultlens import http_health
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app as app_fixture, runtime_items
 from test_recovery_http import ONCE, supervised
 
@@ -46,9 +46,7 @@ def test_approved_http_health_check_runs_in_worker_and_persists_body_free_eviden
     app_fixture.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     try:
         app_fixture.start()
-        created = app_fixture.client.post("/api/investigations", json={"question": "Check the approved readiness endpoint", "submission_id": str(uuid4())})
-        assert created.status_code == 202, created.text
-        investigation_id = created.json()["id"]
+        investigation_id = seed_legacy_independent_job(app_fixture, "Check the approved readiness endpoint")
         approved = app_fixture.client.post(f"/api/investigations/{investigation_id}/http-health-authorizations", json={
             "purpose": "Verify readiness", "safety_confirmed": True, "method": "GET", "scheme": "http",
             "host": "http-health-test.invalid", "port": server.server_port, "path": "/ready",
@@ -140,9 +138,7 @@ def test_revocation_or_cancellation_during_http_dns_prevents_the_request_from_be
     started, release, accepted = app_fixture.tmp / "http-dns-started", app_fixture.tmp / "http-dns-release", app_fixture.tmp / "http-accepted"
     try:
         app_fixture.start()
-        created = app_fixture.client.post("/api/investigations", json={"question": "Check the approved readiness endpoint", "submission_id": str(uuid4())})
-        assert created.status_code == 202, created.text
-        investigation_id = created.json()["id"]
+        investigation_id = seed_legacy_independent_job(app_fixture, "Check the approved readiness endpoint")
         approved = app_fixture.client.post(f"/api/investigations/{investigation_id}/http-health-authorizations", json={
             "purpose": "Verify readiness", "safety_confirmed": True, "method": "GET", "scheme": "http",
             "host": "http-health-revoke.invalid", "port": port, "path": "/ready", "parameters": [], "credential_ref": None,
@@ -220,9 +216,7 @@ def test_http_check_reserved_before_dns_is_unknown_and_never_replayed_as_a_reque
     app_fixture.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     dns_calls = app_fixture.tmp / "http-recovery-dns-calls"
     app_fixture.start()
-    created = app_fixture.client.post("/api/investigations", json={"question": "Recover one approved HTTP check", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app_fixture, "Recover one approved HTTP check")
     approved = app_fixture.client.post(f"/api/investigations/{investigation_id}/http-health-authorizations", json={
         "purpose": "Verify readiness", "safety_confirmed": True, "method": "GET", "scheme": "http",
         "host": "http-health-recovery.invalid", "port": 8080, "path": "/ready", "parameters": [], "credential_ref": None,
@@ -291,9 +285,7 @@ def test_mutated_approved_http_request_is_rejected_without_a_new_approval(app_fi
     app_fixture.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     try:
         app_fixture.start()
-        created = app_fixture.client.post("/api/investigations", json={"question": "Reject changed HTTP request behavior", "submission_id": str(uuid4())})
-        assert created.status_code == 202, created.text
-        investigation_id = created.json()["id"]
+        investigation_id = seed_legacy_independent_job(app_fixture, "Reject changed HTTP request behavior")
         approved = app_fixture.client.post(f"/api/investigations/{investigation_id}/http-health-authorizations", json={
             "purpose": "Verify readiness", "safety_confirmed": True, "method": "GET", "scheme": "http",
             "host": "http-health-mutation.invalid", "port": port, "path": "/ready",

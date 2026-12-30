@@ -11,8 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import httpx
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness
-from uuid import uuid4
 
 from faultlens.tempo import TempoAdapter, TempoFailure
 
@@ -176,9 +176,7 @@ def test_agent_tempo_trace_evidence_through_product_path(tmp_path: Any) -> None:
         ]
         app.start(worker=True)
         assert app.client.get("/api/tempo").json()["configured"] is True
-        response = app.client.post("/api/investigations", json={"question": "检查 checkout 调用链", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "检查 checkout 调用链")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -241,9 +239,7 @@ def test_tempo_product_snapshot_redacts_secrets_and_keeps_span_lineage_untrusted
             submit_span_report,
         ]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={"question": "检查 checkout 的数据库调用", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "检查 checkout 的数据库调用")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
