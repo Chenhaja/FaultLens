@@ -150,6 +150,7 @@ def test_live_duplicate_cannot_interrupt_tcp_owner_or_change_arguments(app: Harn
     process = supervised(app, ONCE + '''
 import socket, threading
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 from faultlens import tcp_tls
 entered, release = threading.Event(), threading.Event()
 original_resolve = tcp_tls.tcp_dns.resolve
