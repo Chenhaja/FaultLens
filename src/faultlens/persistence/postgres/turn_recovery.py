@@ -32,8 +32,8 @@ _MAX_FRONTIER_BYTES = 128 * 1024
 _MAX_BATCH_CALLS = 8
 _MAX_OBSERVATION_BYTES = 1024 * 1024
 _MAX_ARGUMENT_BYTES = 8 * 1024
-# The only first-round proof scopes. A batch is homogeneous, even when
-# multiple origins are configured. Keep the existing persisted keys intact.
+# The only first-round proof scopes. A batch may use more than one, but must
+# prove the configured connection of each. Keep the persisted keys intact.
 # A None target is validated against the receipt's exact trace ID by the restorer.
 _PROOF_SCOPES = {
     "prometheus_query": ("prometheus", "query", "prometheus_connection_id"),
@@ -65,36 +65,35 @@ def _canonical_arguments(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
-def _observation_batch_tool(messages: list[dict[str, Any]]) -> str | None:
+def _observation_batch_tools(messages: list[dict[str, Any]]) -> dict[str, str]:
+    """Validate the bounded batch and identify each logical call's proved tool."""
     if not messages or not all(isinstance(message, dict) for message in messages):
-        return None
+        raise RecoveryRefused
     assistant = messages[-1]
     calls = assistant.get("tool_calls")
     if assistant.get("role") != "assistant" or not isinstance(calls, list) or not 1 <= len(calls) <= _MAX_BATCH_CALLS:
-        return None
-    ids = set()
-    tool = None
+        raise RecoveryRefused
+    tools = {}
     for call in calls:
         if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
-            return None
+            raise RecoveryRefused
         identifier, function = call.get("id"), call["function"]
         name = function.get("name")
-        if (not isinstance(identifier, str) or not identifier or identifier in ids
-                or not isinstance(name, str) or name not in _PROOF_SCOPES or (tool is not None and name != tool)
+        if (not isinstance(identifier, str) or not identifier or identifier in tools
+                or not isinstance(name, str) or name not in _PROOF_SCOPES
                 or not isinstance(function.get("arguments"), str)
                 or len(function["arguments"].encode("utf-8")) > _MAX_ARGUMENT_BYTES):
-            return None
+            raise RecoveryRefused
         args = json.loads(function["arguments"])
         if not isinstance(args, dict):
-            return None
+            raise RecoveryRefused
         if name == "tempo_search" and "limit" not in args:
             # The wire default depends on the old worker's max_traces, which
             # is not persisted. Do not infer the effective limit from a body.
-            return None
+            raise RecoveryRefused
         _canonical_arguments(args)
-        ids.add(identifier)
-        tool = name
-    return tool
+        tools[identifier] = name
+    return tools
 
 
 def observation_selection_matches(
@@ -243,6 +242,16 @@ class PostgresTurnRecovery:
         conn.execute("UPDATE turns SET recovery_frontier=%s WHERE conversation_id=%s AND id=%s",
                      (Jsonb(authority) if authority is not None else None, self.conversation_id, self.turn_id))
 
+    def _batch_connections(self, tools: dict[str, str]) -> dict[str, str]:
+        connections = {}
+        for tool in set(tools.values()):
+            _, _, key = _PROOF_SCOPES[tool]
+            connection_id = getattr(self, key)
+            if connection_id is None:
+                raise RecoveryRefused
+            connections[key] = connection_id
+        return connections
+
     async def record(self, model_turn: int, messages: list[dict[str, Any]],
                      selected_investigation_id: UUID | None, sensitive_processed: bool) -> bool:
         # This slice proves the first in-Turn batch only. A later transcript
@@ -252,25 +261,20 @@ class PostgresTurnRecovery:
         # False certifies no write was attempted. True can mean an ambiguous
         # commit; require a fenced invalidation even after a returned PG error.
         try:
-            tool = _observation_batch_tool(messages)
-            if tool is None:
+            connections = self._batch_connections(_observation_batch_tools(messages))
+            if not _single_input_request(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES):
                 return False
-            _, _, connection_key = _PROOF_SCOPES[tool]
-            connection_id = getattr(self, connection_key)
-            if (connection_id is None or not _single_input_request(messages)
-                    or not _bounded_json(messages, _MAX_FRONTIER_BYTES)):
-                return False
-        except (ValueError, TypeError, RecursionError):
+        except (RecoveryRefused, ValueError, TypeError, RecursionError):
             return False
         try:
             return await asyncio.to_thread(self._record, model_turn, messages, selected_investigation_id,
-                                           sensitive_processed, connection_key, connection_id)
+                                           sensitive_processed, connections)
         except (PostgresError, PoolTimeout) as exc:
             logger.warning("Turn frontier persistence failed: %s", type(exc).__name__)
             return True
 
     def _record(self, model_turn: int, messages: list[dict[str, Any]],
-                selected: UUID | None, sensitive_processed: bool, connection_key: str, connection_id: str) -> bool:
+                selected: UUID | None, sensitive_processed: bool, connections: dict[str, str]) -> bool:
         with self.pool.connection(timeout=1) as conn:
             conn.execute("SET LOCAL statement_timeout = '1s'")
             current = self._lock_claim(conn, recovered=False)
@@ -283,7 +287,7 @@ class PostgresTurnRecovery:
                 "proof_id": str(uuid4()), "model_turn": model_turn, "messages": messages, "committed_evidence_ids": [],
                 "selected_investigation_id": str(selected) if selected else None,
                 "worker_run_id": str(self.worker_run_id), "recovery_count": current["recovery_count"],
-                connection_key: connection_id,
+                **connections,
                 "sensitive_processed": sensitive_processed,
             })
         return True
@@ -328,13 +332,13 @@ class PostgresTurnRecovery:
         verified = self._read_frontier(conn, current, claim)
         if verified is None:
             return None, ()
-        frontier, tool = verified
+        frontier, tools = verified
         receipts, sensitive = self._read_observations(
-            conn, frontier, tool, current["recovery_frontier"]["committed_evidence_ids"],
+            conn, frontier, tools, current["recovery_frontier"]["committed_evidence_ids"],
         )
         return replace(frontier, sensitive_processed=frontier.sensitive_processed or sensitive), receipts
 
-    def _read_frontier(self, conn: Any, current: Any, claim: RecoveryClaim) -> tuple[RecoveryFrontier, str] | None:
+    def _read_frontier(self, conn: Any, current: Any, claim: RecoveryClaim) -> tuple[RecoveryFrontier, dict[str, str]] | None:
         authority = current["recovery_frontier"]
         if authority is None:
             return None
@@ -354,26 +358,20 @@ class PostgresTurnRecovery:
         selected = authority["selected_investigation_id"]
         selected = UUID(selected) if selected is not None else None
         messages = authority["messages"]
-        tool = _observation_batch_tool(messages)
-        if tool is None:
-            raise RecoveryRefused
-        _, _, connection_key = _PROOF_SCOPES[tool]
-        connection_id = getattr(self, connection_key)
-        if (connection_id is None or authority[connection_key] != connection_id
+        tools = _observation_batch_tools(messages)
+        connections = self._batch_connections(tools)
+        if (any(authority.get(key) != connection_id for key, connection_id in connections.items())
                 or not _single_input_request(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES)
                 or not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"], selected)):
             raise RecoveryRefused
         # Only the final assistant message can supply calls for this frontier.
         frontier = RecoveryFrontier(claim, authority["model_turn"], messages, len(messages) - 1,
                                     UUID(authority["proof_id"]), selected, authority["sensitive_processed"])
-        return frontier, tool
+        return frontier, tools
 
     def _read_observations(
-        self, conn: Any, frontier: RecoveryFrontier, tool: str, committed_ids: list[str],
+        self, conn: Any, frontier: RecoveryFrontier, tools: dict[str, str], committed_ids: list[str],
     ) -> tuple[tuple[ToolReceipt, ...], bool]:
-        source, target, connection_key = _PROOF_SCOPES[tool]
-        connection_id = getattr(self, connection_key)
-
         lock_turn_evidence_availability(conn)
         rows = conn.execute(
             "SELECT e.id,model_turn,call_id,source,target,connection_id,query,observed_at,observed_start,observed_end,"
@@ -391,25 +389,27 @@ class PostgresTurnRecovery:
             # Missing committed evidence is not an unexecuted or unknown call,
             # even if WAL Start/End are entirely absent.
             raise RecoveryRefused
-        restore = {
+        restorers = {
             "prometheus_query": _restore_prometheus,
             "loki_query_stats": restore_loki_stats,
             "tempo_search": restore_tempo_search,
             "tempo_read_trace": restore_tempo_trace,
-        }[tool]
+        }
         receipts = []
         for row in rows:
+            tool = tools[row["call_id"]]
+            source, target, connection_key = _PROOF_SCOPES[tool]
             proof = row["recovery_receipt"]
             if (row["expired"] or row["retired"] or row["model_turn"] != frontier.model_turn
                     or row["source"] != source or (target is not None and row["target"] != target)
-                    or row["connection_id"] != connection_id
+                    or row["connection_id"] != getattr(self, connection_key)
                     or not isinstance(proof, dict) or proof["proof_id"] != str(frontier.proof_id)
                     or type(proof["call_index"]) is not int or proof["call_index"] < 0):
                 raise RecoveryRefused
             arguments = json.loads(proof["arguments"])
             if not isinstance(arguments, dict) or not _bounded_json(arguments, _MAX_ARGUMENT_BYTES):
                 raise RecoveryRefused
-            result = restore(arguments, row)
+            result = restorers[tool](arguments, row)
             if result is None or not _bounded_json(result, _MAX_OBSERVATION_BYTES):
                 raise RecoveryRefused
             call = RecoveryCall(str(self.conversation_id), str(self.turn_id), row["model_turn"], row["call_id"],
@@ -454,27 +454,27 @@ class PostgresTurnRecovery:
                                              frontier.selected_investigation_id):
             raise RecoveryRefused
         if snapshot.domain_receipts:
-            tool = snapshot.domain_receipts[0].call.tool_name
-            source, target, connection_key = _PROOF_SCOPES[tool]
-            connection_id = getattr(self, connection_key)
-            targets = {
-                UUID(receipt.result["evidence_ids"][0]): (
-                    "trace:" + receipt.call.arguments["trace_id"] if tool == "tempo_read_trace" else target
-                ) for receipt in snapshot.domain_receipts
-            }
+            expected = {}
+            for receipt in snapshot.domain_receipts:
+                call = receipt.call
+                source, target, connection_key = _PROOF_SCOPES[call.tool_name]
+                if call.tool_name == "tempo_read_trace":
+                    target = "trace:" + call.arguments["trace_id"]
+                expected[UUID(receipt.result["evidence_ids"][0])] = (
+                    call.model_turn, call.call_id, source, target, getattr(self, connection_key),
+                )
             lock_turn_evidence_availability(conn)
-            # Recheck every retained target at model admission. Proof consumption
-            # and this admission are separate transactions, so a stored receipt
-            # can drift after the proof was consumed.
+            # Recheck each retained observation at actual model admission.
+            # Proof consumption and this admission are separate transactions.
             live = conn.execute("""
-                SELECT e.id,e.target FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
-                WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s
-                  AND e.source=%s AND e.connection_id=%s AND retired.id IS NULL
+                SELECT e.id,e.model_turn,e.call_id,e.source,e.target,e.connection_id
+                FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
+                WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s AND retired.id IS NULL
                   AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
                 FOR SHARE OF e
-            """, (list(targets), self.conversation_id, self.turn_id, source, connection_id,
-                  self.evidence_retention_seconds)).fetchall()
-            if {row["id"] for row in live if row["target"] == targets[row["id"]]} != targets.keys():
+            """, (list(expected), self.conversation_id, self.turn_id, self.evidence_retention_seconds)).fetchall()
+            if {row["id"]: (row["model_turn"], row["call_id"], row["source"], row["target"], row["connection_id"])
+                    for row in live} != expected:
                 raise RecoveryRefused
 
     @contextmanager
