@@ -285,6 +285,18 @@ def test_reply_using_inherited_tool_history_does_not_complete_running_investigat
     assert [turn["id"] for turn in view["turns"]] == [origin]
 
 
+@pytest.mark.parametrize("max_model_turns, first_finish, first_content, notice", [
+    pytest.param(
+        1, "length", "Incomplete final",
+        "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。",
+        id="iteration-limit",
+    ),
+    pytest.param(
+        2, "stop", "",
+        "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。",
+        id="before-limit",
+    ),
+])
 @pytest.mark.parametrize("compensation", [
     pytest.param({"finish_reason": "stop", "message": {"role": "assistant", "content": ""}}, id="empty"),
     pytest.param({"finish_reason": "max_tokens", "message": {"role": "assistant", "content": "Partial summary"}}, id="truncated"),
@@ -292,7 +304,9 @@ def test_reply_using_inherited_tool_history_does_not_complete_running_investigat
         "role": "assistant", "content": "Not a handoff", "tool_calls": [{"id": "forbidden"}],
     }}, id="unexpected-tool"),
 ])
-def test_failed_report_compensation_appends_an_assistant_notice_without_delivering_a_report(delivery_db, compensation) -> None:
+def test_failed_report_compensation_appends_an_assistant_notice_without_delivering_a_report(
+    delivery_db, compensation, max_model_turns, first_finish, first_content, notice,
+) -> None:
     conversation, _, origin = _seed_turn(delivery_db)
     investigation = deliver_turn(
         delivery_db, conversation, origin, [],
@@ -300,14 +314,15 @@ def test_failed_report_compensation_appends_an_assistant_notice_without_deliveri
     )
     _, _, followup = _seed_turn(delivery_db, conversation, content="Continue the investigation")
     replies = iter([
-        {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Incomplete final"}}]},
+        {"choices": [{"finish_reason": first_finish, "message": {"role": "assistant", "content": first_content}}]},
         {"choices": [compensation]},
     ])
+    tools = [{"name": "lookup"}]
     requests = []
     messages = [{"role": "user", "content": "Continue the investigation"}]
 
-    async def model(history, tools):
-        requests.append((list(history), tools))
+    async def model(history, request_tools):
+        requests.append(request_tools)
         return next(replies)
 
     selected = running_investigation_context(delivery_db, conversation)
@@ -316,17 +331,21 @@ def test_failed_report_compensation_appends_an_assistant_notice_without_deliveri
     async def deliver(history, result):
         deliver_turn(delivery_db, conversation, followup, history, result, selected_investigation_id=selected)
 
-    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, max_model_turns=1), deliver)))
+    result = asyncio.run(run_turn(TurnInput(
+        AgentRunInput(messages, model, tools=tools, max_model_turns=max_model_turns), deliver,
+    )))
     assert result.status is AgentRunStatus.FAILED
     assert result.report == ""
     assert result.model_turn == 1
-    assert [tools for _, tools in requests] == [[], []]
-    notice = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
+    assert requests == [([] if max_model_turns == 1 else tools), []]
     assert result.failure_message == notice
     assistant = {"role": "assistant", "content": notice}
     assert messages == [{"role": "user", "content": "Continue the investigation"}, assistant]
     conversation_history = history(delivery_db, conversation)
-    assert conversation_history["messages"][-1]["content"] == notice
+    assert [(message["role"], message["content"]) for message in conversation_history["messages"][-2:]] == [
+        ("user", "Continue the investigation"), ("assistant", notice),
+    ]
+    assert conversation_history["active_investigation"]["id"] == investigation
     assert conversation_history["turns"][-1]["assistant_message_id"] == conversation_history["messages"][-1]["id"]
     assert conversation_history["turns"][-1]["status"] == "failed"
     # Checkpoint has no public read API; verify the terminal delivery record.
