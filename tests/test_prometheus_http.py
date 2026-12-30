@@ -115,42 +115,48 @@ def test_observation_dispatch_and_cancel_share_admission_gate(
         "id": "gated-observation", "type": "function", "function": {"name": "prometheus_discover", "arguments": json.dumps({"operation": "label_names"})},
     }]}}]}
     app.replies = [lambda body: (model_started.set(), release_model.wait(10), reply)[-1]]
-    blocker = None
+    ready, release = app.tmp / "observation-ready", app.tmp / "observation-release"
     try:
-        app.start(worker=True)
+        app.start()
+        source = ""
+        if cancel_first:
+            # Pause immediately before the real domain admission gate. A table
+            # lock is no longer a safe barrier: progress writes also use that
+            # table and may hold the investigation row needed by cancellation.
+            source = f"""
+import time
+from pathlib import Path
+from faultlens import worker
+original = worker.investigations._call_observation
+def before_admission(*args, **kwargs):
+    Path({str(ready)!r}).touch()
+    deadline = time.monotonic() + 15
+    while not Path({str(release)!r}).exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError("test did not release admission barrier")
+        time.sleep(0.02)
+    return original(*args, **kwargs)
+worker.investigations._call_observation = before_admission
+worker.main()
+"""
+        app.worker(source or None)
         created = app.client.post("/api/investigations", json={"question": "取消取证竞争", "submission_id": str(uuid4())})
         assert created.status_code == 202, created.text
         identifier = created.json()["id"]
         assert model_started.wait(10)
+        release_model.set()
         if cancel_first:
-            blocker = psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"])
-            blocker.execute("LOCK TABLE investigation_tool_calls IN ACCESS EXCLUSIVE MODE")
-            blocker_pid = blocker.info.backend_pid
-            release_model.set()
-            deadline = time.monotonic() + 5
-            blocked = False
-            while time.monotonic() < deadline:
-                with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-                    blocked = conn.execute(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)) "
-                        "AND query LIKE 'SELECT tool_name,arguments,status,result FROM investigation_tool_calls%%')",
-                        (blocker_pid,),
-                    ).fetchone()[0]
-                if blocked:
-                    break
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert blocked, "Worker did not reach the post-status, pre-dispatch database barrier"
+            assert ready.exists(), app.log_text()
             assert fixture.calls == []
         else:
-            release_model.set()
             assert fixture.request_started.wait(10)
             assert len(fixture.calls) == 1
         cancelled = app.client.post(f"/api/investigations/{identifier}/cancel")
         assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling", cancelled.text
-        if blocker is not None:
-            blocker.rollback()
-            blocker.close()
-            blocker = None
+        release.touch()
         fixture.release_request.set()
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -169,11 +175,9 @@ def test_observation_dispatch_and_cancel_share_admission_gate(
             evidence_id = detail["evidence"][0]["id"]
             assert app.client.get(f"/api/investigations/{identifier}/evidence/{evidence_id}").status_code == 200
     finally:
+        release.touch()
         release_model.set()
         fixture.release_request.set()
-        if blocker is not None:
-            blocker.rollback()
-            blocker.close()
         fixture.close()
 
 
@@ -380,6 +384,7 @@ def test_evidence_persistence_failure_is_visible_as_investigation_failure(app: H
             time.sleep(0.05)
         assert detail["status"] == "failed", detail
         assert detail["failure_code"] == "investigation_execution_failed"
+        assert len(app.calls) == 2 and not app.reply_overflow
         assert detail["report"] is None
         assert detail["evidence"] == []
         assert len(fixture.calls) == 1
@@ -509,7 +514,10 @@ def test_report_correction_cannot_start_new_prometheus_observation(app: Harness)
             time.sleep(0.05)
         assert detail["status"] == "failed", detail
         assert len(fixture.calls) == 1
-        assert len(detail["tool_calls"]) == 2
+        # Admission rejects the fresh observation outside the narrowed repair ToolSet.
+        assert detail["failure_code"] == "unsupported_investigation_tool"
+        assert len(detail["tool_calls"]) == 1
+        assert len(app.calls) == 3 and not app.reply_overflow
     finally:
         fixture.close()
 
@@ -991,7 +999,13 @@ def test_report_can_reference_returned_evidence_id_without_requery(app: Harness)
             time.sleep(0.05)
         assert detail["status"] == "completed_conclusive", detail
         assert detail["report"]["evidence"] == [detail["evidence"][0]["id"]]
-        assert [call["model_round"] for call in detail["tool_calls"]] == [1, 2]
+        # Mechanical snapshot paging remains durable but is not a user-facing step.
+        assert [call["model_round"] for call in detail["tool_calls"]] == [1]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT model_round,call_id FROM investigation_tool_calls WHERE investigation_id=%s ORDER BY model_round",
+                (investigation_id,),
+            ).fetchall() == [(1, "query-evidence"), (2, "read-evidence")]
         assert len(fixture.calls) == 1
     finally:
         fixture.close()
@@ -1044,6 +1058,7 @@ def test_conversation_create_vs_cancel_ordering_uses_one_handoff_gate(app: Harne
 
 @pytest.mark.parametrize("winner", ["cancel", "complete"])
 def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: Harness, winner: str) -> None:
+    app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "15"
     app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
     app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
     app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
@@ -1052,10 +1067,11 @@ def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: H
     model_started, release_model = threading.Event(), threading.Event()
     app.replies = [lambda body: (model_started.set(), release_model.wait(10), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "complete-vs-cancel", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]})[-1]]
     app.start(worker=True)
+    app.wait_for_worker_startup(timeout=30)
     created = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
     assert created.status_code == 202
     investigation_id = created.json()["id"]
-    assert model_started.wait(10)
+    assert model_started.wait(10), app.log_text()
     if winner == "cancel":
         cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
         assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling"

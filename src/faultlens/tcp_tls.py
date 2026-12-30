@@ -14,6 +14,8 @@ from psycopg_pool import ConnectionPool
 
 from faultlens import tcp_dns, tcp_handshake
 
+TCP_TLS_TOOL = {"type": "function", "function": {"name": "tcp_tls_check", "description": "执行已由用户批准的单一主机和端口 TCP/TLS 连通性检查；不得扫描或尝试其他目标。", "parameters": {"type": "object", "properties": {"authorization_id": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer"}, "tls": {"type": "boolean"}}, "required": ["authorization_id", "host", "port", "tls"], "additionalProperties": False}}}
+
 MAX_TIMEOUT_SECONDS = 5
 MAX_CONCURRENT_CHECKS_PER_INVESTIGATION = 1
 MIN_ATTEMPT_INTERVAL_SECONDS = 1
@@ -205,3 +207,10 @@ def _validate_target(host: str, port: int) -> str:
         return host.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError as exc:
         raise TcpTlsFailure("invalid_target") from exc
+
+
+def tool_declarations():
+    """Publish the approved single-target probe and its authorization gate."""
+    from faultlens.tool_registry import AgentTool
+
+    return (AgentTool("tcp_tls_check", TCP_TLS_TOOL, execute, "tcp_tls"),)

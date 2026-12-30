@@ -1,0 +1,2 @@
+ALTER TABLE investigation_tool_calls DROP CONSTRAINT investigation_tool_calls_tool_name_check;
+UPDATE faultlens_schema_version SET version=31;

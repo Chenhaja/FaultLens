@@ -255,3 +255,20 @@ def test_local_hf_blind_smoke():
         text = json.dumps(result, ensure_ascii=False, allow_nan=False)
         assert len(text.encode()) <= 8000
         assert str(root) not in text and "inventory.private" not in text and "re2ob_" not in text
+
+
+def test_concurrent_readers_share_cold_telemetry_without_changing_results(blind):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    reader = CaseReader(blind, CASE_ID)
+    serial = CaseReader(blind, CASE_ID)
+    requests = [("describe_case", {}), ("list_metrics", {}), ("get_metric", {"name": "cart_cpu"}),
+                ("search_logs", {}), ("trace_summary", {}), ("call_graph", {})]
+    expected = [serial.dispatch(name, arguments) for name, arguments in requests]
+    barrier = Barrier(6, timeout=5)
+    def query(request):
+        barrier.wait()
+        return reader.dispatch(*request)
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        assert list(executor.map(query, requests)) == expected
+    assert reader.dispatch("get_metric", {"name": "cart_cpu"}) == expected[2]

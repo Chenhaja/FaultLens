@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 
 from faultlens.service_mappings import append_mapping
 from faultlens.topology import append_trace_observation
-from test_conversation_http import Harness
+from test_conversation_http import Harness, runtime_items
 from test_tempo_http import TempoFixture
 from test_topology import save_evidence, trace_payload
 
@@ -65,20 +65,18 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
                 break
             threading.Event().wait(0.05)
         assert detail["status"] == "completed_inconclusive", json.dumps(detail) + "\n" + app.log_text()
-        request_messages = app.calls[1]["body"]["messages"]
-        snapshots = [message["content"] for message in request_messages
-                     if message.get("role") == "system" and "Historical service topology" in message.get("content", "")]
+        snapshots = runtime_items(app.calls[1]["body"], "historical_topology")
         assert len(snapshots) == 1
         snapshot = snapshots[0]
-        assert "historical_observations_not_current_evidence" in snapshot
-        assert "trace-1" in snapshot and str(evidence_id) in snapshot
-        context_data = json.loads(snapshot.split(": ", 1)[1])
+        assert snapshot["source"] == "topology_observations_and_service_mappings"
+        context_data = snapshot["data"]
+        assert context_data["observations"][0]["trace_id"] == "trace-1"
+        assert context_data["observations"][0]["evidence_id"] == str(evidence_id)
         assert context_data["verified_mappings"][0]["service"] == "checkout"
         assert context_data["verified_mappings"][0]["query_identifier"] == "trace-1"
         assert context_data["verified_mappings"][0]["status"] == "verified"
-        assert "candidate-only-sentinel" not in snapshot
-        assert "CURRENT_ANSWER_SENTINEL" not in snapshot
-        assert "current Trace evidence" in snapshot
+        assert "candidate-only-sentinel" not in json.dumps(snapshot)
+        assert "CURRENT_ANSWER_SENTINEL" not in json.dumps(snapshot)
         assert fixture.calls == []
         assert not app.reply_overflow
     finally:

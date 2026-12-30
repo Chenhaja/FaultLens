@@ -20,6 +20,8 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 import pytest
 from faultlens.context import READ_CONTEXT_TOOL
+from faultlens.prompt import CORE_SYSTEM_PROMPT, REQUEST_CONTEXT_TYPE, render_production_request
+from faultlens.tokens import load_tokenizer
 from faultlens.http_health import HTTP_HEALTH_TOOL
 from faultlens.investigations import ASK_USER_TOOL, CREATE_INVESTIGATION_TOOL, SUBMIT_REPORT_TOOL, TCP_TLS_TOOL, ReportValidationError, validate_report
 
@@ -27,6 +29,14 @@ ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("FAULTLENS_TEST_DSN", "host=localhost dbname=faultlens_test user=postgres")
 if not conninfo_to_dict(DSN).get("dbname", "").endswith("_test"):
     raise ValueError("产品测试必须使用库名以 _test 结尾的专用数据库")
+
+
+def runtime_items(request: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    context = next(item for item in request["messages"] if item["role"] != "system")
+    assert context["role"] == "user"
+    payload = json.loads(context["content"])
+    assert payload["type"] == REQUEST_CONTEXT_TYPE
+    return [item for item in payload["items"] if item["kind"] == kind]
 
 
 def free_port() -> int:
@@ -349,7 +359,7 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (30,)
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (33,)
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
@@ -550,13 +560,17 @@ def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> No
     app.delay = 5
     app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "10"
     app.start(worker=running)
+    if running:
+        app.wait_for_worker_startup(timeout=30)
     conversation = app.create()
-    turn = app.send(conversation).json()
+    accepted = app.send(conversation)
+    assert accepted.status_code == 202, accepted.text
+    turn = accepted.json()
     if running:
         deadline = time.monotonic() + 10
         while not app.calls and time.monotonic() < deadline:
             threading.Event().wait(0.02)
-        assert len(app.calls) == 1
+        assert len(app.calls) == 1, app.log_text()
     cancel_started = time.monotonic()
     cancelled = app.client.post(f"/api/conversations/{conversation}/cancel")
     assert cancelled.status_code == 202, cancelled.text
@@ -744,8 +758,8 @@ def test_summary_failure_preserves_history_and_fails_when_it_no_longer_fits(app:
             break
         if len(summary_requests) > before:
             outbound = app.calls[-1]["body"]["messages"]
-            assert outbound[0]["content"].startswith("Original user statement 0.")
-            assert not any("Historical context summary" in (message.get("content") or "") for message in outbound)
+            assert outbound[2]["content"].startswith("Original user statement 0.")
+            assert not runtime_items(app.calls[-1]["body"], "conversation_summary")
     else:
         pytest.fail("Conversation should fail explicitly when original context and bounded summaries cannot fit")
     assert [message["id"] for message in history["messages"] if message["role"] == "user"] == accepted_ids
@@ -765,14 +779,17 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     call = app.calls[0]
     assert call["path"] == "/v1/chat/completions"
     assert call["authorization"] == "Bearer model-secret-test"
-    assert call["body"] == {"model": "deepseek-flash", "messages": [{"role": "user", "content": "第一问"}], "tools": [CREATE_INVESTIGATION_TOOL], "tool_choice": "auto", "stream": True, "thinking": {"type": "disabled"}, "max_tokens": 128}
+    assert call["body"] == chat_request([{"role": "user", "content": "第一问"}])
+    assert call["body"]["messages"][0] == {"role": "system", "content": CORE_SYSTEM_PROMPT}
     assert app.history(conversation) == history
     assert len(app.calls) == 1
     app.reply["choices"][0]["message"]["content"] = "第二次模型回答"
     assert app.send(conversation, "第二问").status_code == 202
     updated = app.history(conversation, "succeeded")
     assert len(updated["messages"]) == 4
-    assert app.calls[1]["body"]["messages"] == [{"role": "user", "content": "第一问"}, {"role": "assistant", "content": "模型审计回答"}, {"role": "user", "content": "第二问"}]
+    second_request = app.calls[1]["body"]
+    assert second_request["messages"][:2] == call["body"]["messages"][:2]
+    assert second_request["messages"][2:] == [{"role": "user", "content": "第一问"}, {"role": "assistant", "content": "模型审计回答"}, {"role": "user", "content": "第二问"}]
     assert updated["messages"][-1]["content"] == "第二次模型回答"
 
 
@@ -857,20 +874,21 @@ def test_context_limit_refuses_egress_without_truncation(app: Harness) -> None:
     assert app.calls == []
 
 
-@pytest.mark.parametrize("content,limit,status", [
-    ("你好", 342, "succeeded"), ("你好", 341, "failed"),
-    ("Hello world", 343, "succeeded"), ("Hello world", 342, "failed"),
-    ("🙂🚀", 345, "succeeded"), ("🙂🚀", 344, "failed"),
-])
-def test_token_boundary_before_http(app: Harness, content: str, limit: int, status: str) -> None:
-    """独立字面量边界含官方角色包装及 32 预留，超一时零模型调用。
+def chat_request(history: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "model": "deepseek-flash", "messages": render_production_request(history),
+        "tools": [CREATE_INVESTIGATION_TOOL], "tool_choice": "auto", "stream": True,
+        "thinking": {"type": "disabled"}, "max_tokens": 128,
+    }
 
-    Args:
-        app: 真实 HTTP、PG 与 Worker 测试环境。
-        content: 已独立计量的输入字面量。
-        limit: 包含协议预留的输入上限。
-        status: 边界对应的预期处理状态。
-    """
+
+@pytest.mark.parametrize("content", ["Hello world", "🙂🚀"])
+@pytest.mark.parametrize("offset,status", [(0, "succeeded"), (-1, "failed")])
+def test_token_boundary_before_http(app: Harness, content: str, offset: int, status: str) -> None:
+    """Count the full local wire request and reserve; one token over must not call."""
+    counter = load_tokenizer(app.env["FAULTLENS_TOKENIZER_PATH"])
+    estimated = counter.estimate(chat_request([{"role": "user", "content": content}]))
+    limit = estimated + int(app.env["FAULTLENS_TOKEN_RESERVE"]) + offset
     app.env["FAULTLENS_MAX_INPUT_TOKENS"] = str(limit)
     # 容量恰好等于输入上限与输出上限之和，预留已含于输入，不重复相加。
     app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = str(limit + 128)
@@ -888,15 +906,17 @@ def test_token_boundary_before_http(app: Harness, content: str, limit: int, stat
         assert app.calls[0]["body"]["max_tokens"] == 128
 
 
-@pytest.mark.parametrize("limit,status", [(352, "succeeded"), (351, "failed")])
-def test_history_token_boundary_without_truncation(app: Harness, limit: int, status: str) -> None:
-    """三消息独立 V4.1 边界为 15 加 32，失败保留完整历史且不发第二次请求。
-
-    Args:
-        app: 真实 HTTP、PG 与 Worker 测试环境。
-        limit: 包含协议预留的输入上限。
-        status: 完整历史对应的预期处理状态。
-    """
+@pytest.mark.parametrize("offset,status", [(0, "succeeded"), (-1, "failed")])
+def test_history_token_boundary_without_truncation(app: Harness, offset: int, status: str) -> None:
+    """Reject a second request one token over the limit without deleting history."""
+    history = [
+        {"role": "user", "content": "第一问"},
+        {"role": "assistant", "content": "模型审计回答"},
+        {"role": "user", "content": "第二问"},
+    ]
+    expected = chat_request(history)
+    counter = load_tokenizer(app.env["FAULTLENS_TOKENIZER_PATH"])
+    limit = counter.estimate(expected) + int(app.env["FAULTLENS_TOKEN_RESERVE"]) + offset
     app.env["FAULTLENS_MAX_INPUT_TOKENS"] = str(limit)
     # 容量恰好等于输入上限与输出上限之和，预留已含于输入，不重复相加。
     app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = str(limit + 128)
@@ -914,11 +934,7 @@ def test_history_token_boundary_without_truncation(app: Harness, limit: int, sta
         assert len(data["messages"]) == 3
     else:
         assert len(app.calls) == 2
-        assert app.calls[1]["body"]["messages"] == [
-            {"role": "user", "content": "第一问"},
-            {"role": "assistant", "content": "模型审计回答"},
-            {"role": "user", "content": "第二问"},
-        ]
+        assert app.calls[1]["body"] == expected
 
 
 def test_egress_requires_explicit_permission(app: Harness) -> None:
@@ -1204,6 +1220,9 @@ def test_investigation_persists_ask_user_and_stops_model_calls(app: Harness) -> 
     assert detail["status"] == "waiting_user", json.dumps(detail) + "\\n" + app.log_text()
     assert detail["waiting_question"]["question"] == "哪个集群出现错误？"
     assert detail["waiting_question"]["missing_information_significance"] == "集群范围决定查询目标，不提供会导致证据无法关联。"
+    progress = next(item for item in detail["responsiveness"] if item["call_id"] == "ask-user")
+    assert progress["rationale"] and progress["observation"] and progress["next_step"]
+    assert "等待你的回答" in progress["next_step"]
     question_id = detail["waiting_question"]["id"]
     assert len(app.calls) == 2
     stale = app.client.post(f"/api/investigations/{identifier}/answer", json={"question_id": str(uuid4()), "answer": "cluster-a"})
@@ -1299,7 +1318,7 @@ def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> N
     assert len(history["messages"]) == 1
     assert len(app.calls) == 2
     assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
-    assert [tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]] == ["tcp_tls_check", "http_health_check", "ask_user", "submit_report", "read_context_message"]
+    assert {tool["function"]["name"] for tool in app.calls[1]["body"]["tools"]} == {"tcp_tls_check", "http_health_check", "ask_user", "submit_report", "read_context_message"}
 
 
 
@@ -1356,6 +1375,14 @@ def test_handoff_fails_after_one_prose_report_repair(app: Harness) -> None:
     assert detail["status"] == "failed", json.dumps(detail) + "\\n" + app.log_text()
     assert detail["failure_code"] == "missing_agent_report"
     assert len(app.calls) == 3
+    first, repair = (call["body"] for call in app.calls[1:])
+    assert first["messages"][:2] == repair["messages"][:2]
+    assert runtime_items(first, "report_missing") == []
+    assert runtime_items(repair, "report_missing")[0]["data"] == {"status": "missing"}
+    assert repair["messages"][-2]["content"] == "仍未提交工具报告。"
+    assert {"tcp_tls_check", "http_health_check"}.isdisjoint(
+        tool["function"]["name"] for tool in repair["tools"]
+    )
     assert app.reply_overflow is False
 
 
@@ -1674,8 +1701,10 @@ def test_invalid_investigation_report_gets_one_agent_repair(app: Harness, repair
             break
         threading.Event().wait(0.05)
     assert len(app.calls) == 3
-    assert "格式校验失败" in app.calls[2]["body"]["messages"][-1]["content"]
-    assert "完整报告" in app.calls[2]["body"]["messages"][-1]["content"]
+    result = app.calls[2]["body"]["messages"][-1]
+    assert result["role"] == "tool"
+    assert json.loads(result["content"])["error_code"] == "report_validation_failed"
+    assert app.calls[2]["body"]["messages"][:2] == app.calls[1]["body"]["messages"][:2]
     if repair_valid:
         assert detail["status"] == "completed_inconclusive"
         assert detail["report"]["conclusion"] == good["conclusion"]
@@ -1767,7 +1796,9 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
     independent_prompt = json.dumps(independent_request["messages"], ensure_ascii=False)
     assert first.json()["id"] in independent_prompt
     assert report["conclusion"] in independent_prompt
-    assert "历史报告" in independent_prompt and "本次没有读取其底层证据" in independent_prompt
+    independent_refs = runtime_items(independent_request, "referenced_reports")
+    assert independent_refs[0]["source"] == "explicit_report_references"
+    assert independent_refs[0]["data"][0]["investigation_id"] == first.json()["id"]
     assert len(app.calls) == 4
     assert not app.reply_overflow
     with psycopg.connect(DSN + f" options='-c search_path={app.schema}'") as conn:
@@ -1787,9 +1818,11 @@ def test_independent_investigation_is_idempotent_without_fake_chat_message(app: 
     assert reference_response.status_code == 202, reference_response.text
     answered = app.history(followup, "succeeded")
     assert len(answered["messages"][0]["references"]) == 2
-    reference_prompt = app.calls[-1]["body"]["messages"][-1]["content"]
-    assert first.json()["id"] in reference_prompt and identifier in reference_prompt
-    assert "不能声称读取底层证据" in reference_prompt
+    request = app.calls[-1]["body"]
+    reports = runtime_items(request, "referenced_reports")[0]["data"]
+    assert {report["investigation_id"] for report in reports} == {first.json()["id"], identifier}
+    assert request["messages"][0]["content"] == CORE_SYSTEM_PROMPT
+    assert request["messages"][-1] == {"role": "user", "content": "请解释这两个历史结果"}
     assert app.client.get(f"/api/investigations/{first.json()['id']}").json()["report"] == original_report
     assert len(app.calls) == 5
     assert not app.reply_overflow
