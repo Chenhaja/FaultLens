@@ -7,7 +7,7 @@ from faultlens.supervisor import supervise
 
 
 def main() -> None:
-    raise SystemExit(supervise([sys.executable, "-s", "-m", "faultlens.rcaeval_worker"]))
+    raise SystemExit(supervise([sys.executable, "-s", "-m", "faultlens.rcaeval_worker"], evaluator=True))
 
 
 if __name__ == "__main__":
