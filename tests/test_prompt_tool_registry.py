@@ -13,7 +13,7 @@ from faultlens.prompt import (
 )
 from faultlens.tool_registry import (
     AgentTool, ToolRegistry, ToolSet, validate_tool_call,
-    CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET, toolset_for_schemas,
+    CHAT_TOOLSET, CONVERSATION_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET, toolset_for_schemas,
 )
 
 
@@ -174,9 +174,11 @@ def test_rcaeval_toolset_is_exactly_case_tools_plus_report():
 
 def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
     registry = ToolRegistry([AgentTool(name, schema(name), lambda **_: None) for name in
-                             ("create_investigation", "prometheus_query", "describe_case")])
+                             ("create_investigation", "prometheus_query", "describe_case", "submit_report")])
     assert CHAT_TOOLSET.tool_names == frozenset()
     assert "prometheus_query" in INVESTIGATION_TOOLSET.tool_names
+    with pytest.raises(ValueError, match="outside ToolSet conversation"):
+        validate_tool_call(registry, CONVERSATION_TOOLSET, "submit_report", {})
     assert "describe_case" in RCA_EVAL_TOOLSET.tool_names
     assert CHAT_TOOLSET.schemas(registry) == []
     with pytest.raises(ValueError, match="outside ToolSet chat"):

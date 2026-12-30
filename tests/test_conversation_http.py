@@ -1862,6 +1862,7 @@ def test_conversation_turn_delivers_report_on_final_round_without_compensation(a
     assert len(app.calls) == 30 and not app.reply_overflow
     requests = [call["body"] for call in app.calls]
     assert all(request["tools"] for request in requests[:-1])
+    assert all(tool["function"]["name"] != "submit_report" for request in requests for tool in request["tools"])
     final_round = requests[-1]
     assert final_round["tools"] == [] and final_round["max_tokens"] == 128
     instruction, = [message["content"] for message in final_round["messages"]

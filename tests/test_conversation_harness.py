@@ -199,6 +199,8 @@ def test_claimed_turn_delivers_scoped_read_results_in_model_order_and_redacts():
         ("invalid-offset", "read_context_message", {"message_id": str(own_id), "offset": 2**63}),
     ), {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Scoped report"}}]})
     assert result.status is AgentRunStatus.REPORT and len(requests) == 2
+    assert all("submit_report" not in tools for _, tools in requests)
+    assert result.report == "Scoped report"
     expected = [
         ("foreign", {"message_id": str(foreign_id), "status": "unavailable"}),
         ("own", {"message_id": str(own_id), "source": "user", "content": "original [REDACTED]", "offset": 0,
