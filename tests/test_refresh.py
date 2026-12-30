@@ -507,7 +507,7 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
     app.spawn("rcaeval-worker", ["-m", "faultlens.rcaeval_worker"])
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        detail = app.client.get(f"/api/investigations/{created.json()['id']}").json()
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
         if detail["status"] not in {"queued", "running"}:
             break
         threading.Event().wait(0.05)
