@@ -1484,29 +1484,38 @@ def test_schema_five_upgrade_retains_formal_history(app: Harness, version: int) 
 
 def test_upgrade_backfills_lifecycle_for_legacy_pending_tool_batch(app: Harness) -> None:
     """Schema 31 upgrades preserve every pending logical call identity."""
-    app.start()
-    investigation_id = seed_legacy_independent_job(app, "Legacy pending batch")
+    from procrastinate.schema import SchemaManager
+
+    investigation_id = uuid4()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version(version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for migration in sorted((ROOT / "migrations").glob("*.sql")):
+            version = int(migration.name.split("_", 1)[0])
+            if version > 31:
+                break
+            conn.execute(migration.read_text(encoding="utf-8"))
+            conn.execute("UPDATE faultlens_schema_version SET version=%s", (version,))
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (31,)
+
+        # The current submission helper writes columns that did not exist in schema 31.
+        job_id = conn.execute(
+            "INSERT INTO procrastinate_jobs(queue_name,task_name,args) "
+            "VALUES ('investigations','faultlens.investigate',%s) RETURNING id",
+            (json.dumps({"investigation_id": str(investigation_id)}),),
+        ).fetchone()[0]
+        pending_batch = {"role": "assistant", "tool_calls": [
+            {"id": "legacy-a", "function": {"name": "prometheus_query", "arguments": '{"query":"up"}'}},
+            {"id": "legacy-b", "function": {"name": "loki_query_logs", "arguments": '{"limit":2}'}},
+        ]}
         conn.execute(
-            "UPDATE investigations SET model_round=7,pending_tool_call=%s WHERE id=%s",
-            (json.dumps({"role": "assistant", "tool_calls": [
-                {"id": "legacy-a", "function": {"name": "prometheus_query", "arguments": '{"query":"up"}'}},
-                {"id": "legacy-b", "function": {"name": "loki_query_logs", "arguments": '{"limit":2}'}},
-            ]}), investigation_id),
+            "INSERT INTO investigations(id,request_id,request_fingerprint,job_id,status, "
+            "model_context,model_round,pending_tool_call) "
+            "VALUES (%s,%s,'legacy-pending-batch',%s,'queued',%s,7,%s)",
+            (investigation_id, uuid4(), job_id,
+             json.dumps([{"role": "user", "content": "Legacy pending batch"}]), json.dumps(pending_batch)),
         )
-        # This random schema belongs solely to this regression. Reconstruct 31:
-        # remove the lifecycle table added by 32 and the columns added by 33 to
-        # existing tables, preserving their legacy rows and constraints.
-        conn.execute("DROP TABLE investigation_tool_lifecycle")
-        conn.execute(
-            "ALTER TABLE investigation_tool_calls DROP COLUMN rationale, "
-            "DROP COLUMN observation, DROP COLUMN next_step, DROP COLUMN user_visible"
-        )
-        conn.execute(
-            "ALTER TABLE turns DROP COLUMN rationale, "
-            "DROP COLUMN observation, DROP COLUMN next_step, DROP COLUMN user_visible"
-        )
-        conn.execute("UPDATE faultlens_schema_version SET version=31")
     result = subprocess.run(
         [sys.executable, "-s", "-m", "faultlens.migrate"],
         cwd=ROOT, env=app.env, capture_output=True, timeout=20,
