@@ -43,7 +43,7 @@ from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
 from faultlens.supervisor import register_worker
 from faultlens.tools import legacy_passive
-from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls, probe_lifecycle_completion
+from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls
 
 logger = logging.getLogger("faultlens.worker")
 
@@ -110,7 +110,7 @@ async def _admit_tool_call(
         call, registry, toolset, invoke,
         record=record, defer_settlement=True, propagate_executor_errors=True,
     )
-    settlement = probe_lifecycle_completion(call) or legacy_passive.lifecycle_completion(call)
+    settlement = legacy_passive.lifecycle_completion(call)
     if settlement is not None:
         state, result = settlement
         investigations.set_tool_lifecycle(
@@ -473,16 +473,10 @@ async def run() -> None:
                 if validation_errors and any(
                     item["function"]["name"] != "submit_report" for item in validation_errors
                 ) and (
-                    len(calls) == 1 or any(
-                        not legacy_passive.handles(item["function"]["name"])
-                        and item["function"]["name"] not in probe_executors for item in calls
-                    )
+                    len(calls) == 1 or any(not legacy_passive.handles(item["function"]["name"]) for item in calls)
                 ):
                     raise ModelFailure("unsupported_investigation_tool")
-                if len(calls) != 1 and (not calls or any(
-                    not legacy_passive.handles(item["function"]["name"])
-                    or item["function"]["name"] in probe_executors for item in calls
-                )):
+                if len(calls) != 1 and (not calls or any(not legacy_passive.handles(item["function"]["name"]) for item in calls)):
                     raise ModelFailure("unsupported_investigation_tool")
                 agent_message.setdefault("content", None)
                 if pending_tool_call is None:
@@ -555,12 +549,14 @@ async def run() -> None:
                     pending_tool_call = None
                     model_round += 1
                     continue
-                if name != "submit_report" and name not in probe_executors and call.get("id") in invalid_calls:
+                if name != "submit_report" and call.get("id") in invalid_calls:
                     call = executable_calls[0]
                     name = call["function"]["name"]
                     arguments = admitted_calls[call["id"]].arguments
                 result = admitted_calls[call["id"]].result
                 if isinstance(result, LegacyControlOutcome):
+                    if result.discarded:
+                        return
                     if result.committed:
                         logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
                         return
@@ -575,19 +571,6 @@ async def run() -> None:
                         input_count += supplement_count
                         supplement_seq = max(item["seq"] for item in result.supplements)
                     investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name in probe_executors:
-                    if not isinstance(result, LegacyControlOutcome):
-                        raise ModelFailure("probe_execution_failed")
-                    if result.discarded:
-                        return
-                    messages = tool_result_transition(messages, agent_message, call["id"], result.tool_result)
-                    investigations.save_tool_transition(
-                        pool, identifier, job_id, messages, call["id"], supplement_seq,
-                        worker_run_id=worker_run_id,
-                    )
                     if result.after_checkpoint is not None:
                         result.after_checkpoint()
                     pending_tool_call = None

@@ -31,15 +31,6 @@ class LegacyControlOutcome:
     after_checkpoint: Callable[[], None] | None = None
 
 
-def probe_lifecycle_completion(call: ToolCall) -> tuple[str, dict[str, Any]] | None:
-    """Map a safely returned probe result onto the legacy durable lifecycle."""
-    if call.name not in {"tcp_tls_check", "http_health_check"} or call.state.value != "running":
-        return None
-    result = call.result if isinstance(call.result, dict) else {"status": "failed", "error_code": "tool_execution_failed"}
-    state = "failed" if result.get("status") in {"failed", "denied", "rejected"} else "completed"
-    return state, result
-
-
 @dataclass(frozen=True, slots=True)
 class LegacyInvestigationControls:
     pool: ConnectionPool[Any]
@@ -152,12 +143,14 @@ class LegacyInvestigationControls:
             return LegacyControlOutcome({}, discarded=True)
         result = {key: value for key, value in result.items() if key not in {"body", "response_body"}}
         result["evidence_ids"] = [evidence_id]
-        progress = partial(self._record_progress, model_round, call, result)
+        def publish_progress() -> None:
+            self._record_progress(model_round, call, result)
+
         if progress_after_checkpoint:
-            return LegacyControlOutcome(result, after_checkpoint=progress)
+            return LegacyControlOutcome(result, after_checkpoint=publish_progress)
         if investigations.is_cancelled(self.pool, self.investigation_id):
             return LegacyControlOutcome({}, discarded=True)
-        progress()
+        publish_progress()
         return LegacyControlOutcome(result)
 
     def bind_admitted(
