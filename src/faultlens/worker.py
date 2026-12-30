@@ -43,7 +43,7 @@ from faultlens.queue import create_queue
 from faultlens.realtime import save_fragment
 from faultlens.supervisor import register_worker
 from faultlens.tools import legacy_passive
-from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls
+from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls, probe_lifecycle_completion
 
 logger = logging.getLogger("faultlens.worker")
 
@@ -110,7 +110,7 @@ async def _admit_tool_call(
         call, registry, toolset, invoke,
         record=record, defer_settlement=True, propagate_executor_errors=True,
     )
-    settlement = legacy_passive.lifecycle_completion(call)
+    settlement = probe_lifecycle_completion(call) or legacy_passive.lifecycle_completion(call)
     if settlement is not None:
         state, result = settlement
         investigations.set_tool_lifecycle(
@@ -436,9 +436,15 @@ async def run() -> None:
                 legacy_executors = legacy_controls.bind(registry, model_round, agent_message, frozenset(
                     item["id"] for item in messages if "id" in item
                 ))
+                probe_context, probe_executors = legacy_controls.bind_probes(
+                    registry, model_round, observations_allowed=observations_allowed,
+                )
+
+                def batch_context(call: ToolCall):
+                    return probe_context(call) if call.name in probe_executors else context_for_tool(call)
 
                 async def execute_pipeline_domain(call: ToolCall) -> Any:
-                    legacy_executor = legacy_executors.get(call.name)
+                    legacy_executor = legacy_executors.get(call.name) or probe_executors.get(call.name)
                     if legacy_executor is not None:
                         return await legacy_executor(call)
                     outcome = await execute_admitted_control(model_round, call)
@@ -467,10 +473,16 @@ async def run() -> None:
                 if validation_errors and any(
                     item["function"]["name"] != "submit_report" for item in validation_errors
                 ) and (
-                    len(calls) == 1 or any(not legacy_passive.handles(item["function"]["name"]) for item in calls)
+                    len(calls) == 1 or any(
+                        not legacy_passive.handles(item["function"]["name"])
+                        and item["function"]["name"] not in probe_executors for item in calls
+                    )
                 ):
                     raise ModelFailure("unsupported_investigation_tool")
-                if len(calls) != 1 and (not calls or any(not legacy_passive.handles(item["function"]["name"]) for item in calls)):
+                if len(calls) != 1 and (not calls or any(
+                    not legacy_passive.handles(item["function"]["name"])
+                    or item["function"]["name"] in probe_executors for item in calls
+                )):
                     raise ModelFailure("unsupported_investigation_tool")
                 agent_message.setdefault("content", None)
                 if pending_tool_call is None:
@@ -492,7 +504,9 @@ async def run() -> None:
                         admitted = await _admit_tool_call(
                             pool, identifier, model_round, item, registry, active_set,
                             execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
-                            call=tool_call, defer_execution_failure=tool_call.name in legacy_executors,
+                            call=tool_call, defer_execution_failure=(
+                                tool_call.name in legacy_executors or tool_call.name in probe_executors
+                            ),
                         )
                     except Exception as exc:
                         pipeline_errors.append(exc)
@@ -504,7 +518,7 @@ async def run() -> None:
                     pipeline_calls,
                     execute_pipeline_domain,
                     concurrency_limit=max(1, settings.conversation_concurrency),
-                    runner=admit_in_pipeline, context_factory=context_for_tool,
+                    runner=admit_in_pipeline, context_factory=batch_context,
                 )
                 if pipeline_errors:
                     # Batch isolation must not turn persistence or ownership failures
@@ -541,7 +555,7 @@ async def run() -> None:
                     pending_tool_call = None
                     model_round += 1
                     continue
-                if name != "submit_report" and call.get("id") in invalid_calls:
+                if name != "submit_report" and name not in probe_executors and call.get("id") in invalid_calls:
                     call = executable_calls[0]
                     name = call["function"]["name"]
                     arguments = admitted_calls[call["id"]].arguments
@@ -564,71 +578,18 @@ async def run() -> None:
                     pending_tool_call = None
                     model_round += 1
                     continue
-                if name == "http_health_check":
-                    if not observations_allowed:
-                        raise ModelFailure("observation_not_allowed")
-                    if set(arguments) != {"authorization_id", "fingerprint"} or not isinstance(arguments.get("authorization_id"), str) or not isinstance(arguments.get("fingerprint"), str):
-                        raise ModelFailure("invalid_http_health_arguments")
-                    try:
-                        authorization_id = UUID(arguments["authorization_id"])
-                    except ValueError as exc:
-                        raise ModelFailure("invalid_http_health_arguments") from exc
-                    if investigations.is_cancelled(pool, identifier):
+                if name in probe_executors:
+                    if not isinstance(result, LegacyControlOutcome):
+                        raise ModelFailure("probe_execution_failed")
+                    if result.discarded:
                         return
-                    saved = await asyncio.to_thread(investigations.saved_http_health_result, pool, identifier, call["id"], arguments, model_round=model_round)
-                    if saved is None:
-                        try:
-                            tool_result = await asyncio.to_thread(validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier, authorization_id, arguments["fingerprint"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
-                        except http_health.HttpHealthFailure as exc:
-                            if exc.code in {"operation_in_progress", "worker_owner_lost", "call_identity_conflict"}:
-                                raise
-                            tool_result = {"status": "denied", "error_code": exc.code, "network_view": "worker"}
-                    else:
-                        tool_result = saved
-                    evidence_id = await asyncio.to_thread(investigations.record_http_health_evidence, pool, identifier, call["id"], arguments, tool_result, model_round=model_round)
-                    if not await asyncio.to_thread(investigations.execution_owner_active, pool, identifier, job_id, worker_run_id):
-                        return
-                    tool_result = {key: value for key, value in tool_result.items() if key not in {"body", "response_body"}}
-                    tool_result["evidence_ids"] = [evidence_id]
-                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result, job_id=job_id, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name == "tcp_tls_check":
-                    if not observations_allowed:
-                        # Repair may read existing material, never create a new probe.
-                        raise ModelFailure("observation_not_allowed")
-                    if set(arguments) != {"authorization_id", "host", "port", "tls"} or not isinstance(arguments.get("authorization_id"), str) or not isinstance(arguments.get("host"), str) or not isinstance(arguments.get("port"), int) or isinstance(arguments.get("port"), bool) or not isinstance(arguments.get("tls"), bool):
-                        raise ModelFailure("invalid_tcp_tls_arguments")
-                    try:
-                        authorization_id = UUID(arguments["authorization_id"])
-                    except ValueError as exc:
-                        raise ModelFailure("invalid_tcp_tls_arguments") from exc
-                    if investigations.is_cancelled(pool, identifier):
-                        return
-                    saved_tcp_result = await asyncio.to_thread(investigations.saved_tcp_tls_result, pool, identifier, call["id"], arguments, model_round=model_round)
-                    if saved_tcp_result is None:
-                        try:
-                            tool_result = await asyncio.to_thread(validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier, authorization_id, arguments["host"], arguments["port"], arguments["tls"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
-                        except tcp_tls.TcpTlsFailure as exc:
-                            if exc.code in {"operation_in_progress", "worker_owner_lost", "call_identity_conflict"}:
-                                raise
-                            tool_result = {"status": "denied", "error_code": exc.code, "host": arguments["host"], "port": arguments["port"], "tls": arguments["tls"], "network_view": "worker"}
-                    else:
-                        tool_result = saved_tcp_result
-                    evidence_id = await asyncio.to_thread(investigations.record_tcp_tls_evidence, pool, identifier, call["id"], arguments, tool_result, model_round=model_round)
-                    if not await asyncio.to_thread(investigations.execution_owner_active, pool, identifier, job_id, worker_run_id):
-                        return
-                    if investigations.is_cancelled(pool, identifier):
-                        with pool.connection() as conn:
-                            conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status='cancelling'", (identifier,))
-                        return
-                    tool_result["evidence_ids"] = [evidence_id]
-                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result, job_id=job_id, worker_run_id=worker_run_id)
-                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
+                    messages = tool_result_transition(messages, agent_message, call["id"], result.tool_result)
+                    investigations.save_tool_transition(
+                        pool, identifier, job_id, messages, call["id"], supplement_seq,
+                        worker_run_id=worker_run_id,
+                    )
+                    if result.after_checkpoint is not None:
+                        result.after_checkpoint()
                     pending_tool_call = None
                     model_round += 1
                     continue
