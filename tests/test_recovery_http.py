@@ -757,6 +757,153 @@ worker.main()
         upstream.close()
 
 
+def test_supervised_replacement_resumes_same_turn_from_partial_mixed_passive_batch(app: Harness) -> None:
+    """Recover exact observations from both sources and spend only one reread across the batch."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from test_loki_http import LokiFixture
+    from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
+
+    metrics, logs = PrometheusFixture(), LokiFixture()
+    try:
+        configure_conversation_metric(app, metrics)
+        app.env["FAULTLENS_LOKI_URL"] = logs.url
+        original_stats = {"streams": 2, "entries": 4, "bytes": 28}
+        logs.payload = {"status": "success", "data": original_stats, "warnings": []}
+        first = conversation_metric_reply(call_id="saved-metric")
+        calls = first["choices"][0]["message"]["tool_calls"]
+        calls.extend({"id": call_id, "type": "function", "function": {
+            "name": "loki_query_stats", "arguments": json.dumps({
+                "query": f'{{app="{app_name}"}}', "start": "2023-11-14T22:13:20Z", "end": "2023-11-14T22:14:20Z",
+            }),
+        }} for call_id, app_name in (("saved-stats", "api"), ("refresh-stats", "worker")))
+        calls.extend(conversation_metric_reply(query="process_start_time_seconds", call_id="bounded-metric")
+                     ["choices"][0]["message"]["tool_calls"])
+        question, report = "请读取服务指标和日志统计。", "已续接原轮次的指标和日志统计观察。"
+        app.replies = [first, {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": report,
+        }}]}]
+        bounded_worker = ONCE + '''
+import os
+from threading import Lock
+from faultlens import bootstrap
+from faultlens.loki import LokiAdapter
+from faultlens.prometheus import PrometheusAdapter
+
+lock = Lock()
+def one_call(operation):
+    used = False
+    def invoke(*args, **kwargs):
+        nonlocal used
+        with lock:
+            if used:
+                os._exit(76)
+            used = True
+        return operation(*args, **kwargs)
+    return invoke
+
+bootstrap.complete = one_call(bootstrap.complete)
+LokiAdapter._request = one_call(LokiAdapter._request)
+PrometheusAdapter._request = one_call(PrometheusAdapter._request)
+'''
+        crash = bounded_worker + '''
+from faultlens.tool_pipeline import ToolWalEventKind
+from faultlens.tool_registry import ExecutionMode
+
+assemble = worker.assemble_claimed_turn
+def serial_turn(**kwargs):
+    turn = assemble(**kwargs)
+    # Force a real partial batch: only the first two calls can commit evidence.
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    return turn
+worker.assemble_claimed_turn = serial_turn
+
+wal = bootstrap.record_tool_wal
+def crash_before_end(pool, event, *, attempt_id):
+    if event.kind is ToolWalEventKind.END and event.identity.call_id == "saved-stats":
+        os._exit(74)
+    return wal(pool, event, attempt_id=attempt_id)
+bootstrap.record_tool_wal = crash_before_end
+worker.main()
+'''
+        app.start()
+        conversation = app.create()
+        response = app.send(conversation, question)
+        assert response.status_code == 202, response.text
+        turn_id = response.json()["id"]
+        job, = queue_jobs(app)
+        assert job["status"] == "todo"
+
+        assert supervised(app, crash).wait(timeout=25) == 74, app.log_text()
+        assert metrics.calls == ["/api/v1/query?query=up"] and len(logs.calls) == 1
+        assert len(app.calls) == 1
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            retained = dict(conn.execute(
+                "SELECT call_id,id::text FROM turn_evidence WHERE turn_id=%s AND model_turn=1", (turn_id,),
+            ).fetchall())
+            assert set(retained) == {"saved-metric", "saved-stats"}
+            assert conn.execute(
+                "SELECT call_id,status FROM investigation_tool_calls WHERE turn_id=%s ORDER BY call_index", (turn_id,),
+            ).fetchall() == [("saved-metric", "completed"), ("saved-stats", "running"),
+                             ("refresh-stats", "pending"), ("bounded-metric", "pending")]
+            dead, = conn.execute(
+                "SELECT id FROM worker_runs WHERE child_started AND exit_code=74 "
+                "AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL",
+            ).fetchone()
+        queued, = app.history(conversation)["turns"]
+        assert (queued["id"], queued["status"]) == (turn_id, "queued"), (queued, app.log_text())
+        assert queue_jobs(app) == [job]
+
+        logs.payload = None  # Fresh stats differ from the retained snapshot.
+        assert supervised(app, bounded_worker + "\nworker.main()\n").wait(timeout=25) == 0, app.log_text()
+        delivered = app.history(conversation)
+        turn, = delivered["turns"]
+        assert (turn["id"], turn["status"], turn["result_type"]) == (turn_id, "handed_off", "report"), delivered
+        assert [(message["role"], message["content"]) for message in delivered["messages"]] == [
+            ("user", question), ("assistant", report),
+        ]
+        assert queue_jobs(app) == [{**job, "status": "succeeded"}]
+        assert len(app.calls) == 2 and not app.reply_overflow
+        assert metrics.calls == ["/api/v1/query?query=up"]
+        assert [(url.path, parse_qs(url.query)) for url in map(urlsplit, logs.calls)] == [
+            ("/loki/api/v1/index/stats", {"query": [f'{{app="{app_name}"}}'],
+                                         "start": ["1700000000000000000"], "end": ["1700000060000000000"]})
+            for app_name in ("api", "worker")
+        ]
+        resumed = app.calls[1]["body"]["messages"]
+        assert [message["tool_calls"] for message in resumed if message.get("tool_calls")] == [calls]
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in resumed if message["role"] == "tool"]
+        assert [identifier for identifier, _ in results] == [call["id"] for call in calls]
+        saved_metric, saved_stats, fresh, bounded = [result for _, result in results]
+        for (identifier, _), saved in zip(results[:2], (saved_metric, saved_stats), strict=True):
+            assert saved["status"] == "success" and saved["evidence_ids"] == [retained[identifier]]
+            assert "recovery_observation" not in saved
+        assert saved_metric["data"]["data"]["result"] == [{"metric": {"job": "api"}, "value": [1700000000, "1"]}]
+        assert saved_stats["data"]["data"] == original_stats
+        assert fresh["status"] == "success" and fresh["recovery_observation"] == "new"
+        assert fresh["data"]["data"] == {"streams": 1, "entries": 1, "bytes": 7}
+        fresh_id, = fresh["evidence_ids"]
+        assert fresh_id not in retained.values()
+        assert bounded == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT call_id,id::text,model_turn,source,connection_id FROM turn_evidence WHERE turn_id=%s ORDER BY call_id",
+                (turn_id,),
+            ).fetchall() == [("refresh-stats", fresh_id, 1, "loki", logs.url),
+                             ("saved-metric", retained["saved-metric"], 1, "prometheus", metrics.url),
+                             ("saved-stats", retained["saved-stats"], 1, "loki", logs.url)]
+            owner = conn.execute(
+                "SELECT worker_run_id,recovered_run_id,recovery_count,model_turn,recovery_frontier,job_id FROM turns WHERE id=%s",
+                (turn_id,),
+            ).fetchone()
+        assert owner is not None and owner[0] != dead
+        assert owner[1:] == (dead, 1, 2, None, job["id"])
+    finally:
+        metrics.close()
+        logs.close()
+
+
 @pytest.mark.parametrize("tool_name", ["tempo_search", "tempo_read_trace"], ids=["search", "trace-by-id"])
 def test_supervised_replacement_resumes_same_turn_from_partial_tempo_search_batch(app: Harness, tool_name: str) -> None:
     """A native exit before WAL End preserves the exact Tempo result and permits one new read."""

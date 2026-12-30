@@ -416,8 +416,8 @@ def loopback_loki():
 
 
 @pytest.mark.parametrize("replacement_case", [
-    "match", "disconnect", "changed-origin", "egress-denied", "mixed-source", "retired", "retired-during-reread",
-    "changed-sensitive-policy",
+    "match", "disconnect", "changed-origin", "egress-denied", "mixed-source-changed-origin",
+    "retired", "retired-during-reread", "changed-sensitive-policy",
 ])
 def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_loki_stats_call(
     delivery_db, _local_tokenizer, loopback_loki, replacement_case,
@@ -429,9 +429,9 @@ def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_loki_s
         "end": "2023-11-14T22:12:20Z" if call == "rejected" else "2023-11-14T22:14:20Z",
     }) for call in ("saved", "rejected", "refresh", "bounded")]
     settings = {"loki_url": upstream.url, "prometheus_url": None}
-    if replacement_case == "mixed-source":
-        # Both tools are configured, so rejecting the recovery is a proof
-        # boundary, not a side effect of schema admission rejecting the batch.
+    if replacement_case == "mixed-source-changed-origin":
+        # Both tools are configured initially; even the pending sibling must
+        # still have its original connection on the replacement Worker.
         settings["prometheus_url"] = upstream.url
         calls[-1] = _request("bounded", args=_METRIC_ARGS)
     original = _claimed_turn(delivery_db, None, model_turn=0)
@@ -465,6 +465,8 @@ def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_loki_s
     elif replacement_case == "changed-origin":
         # Same loopback endpoint, different configured connection identity.
         settings["loki_url"] += "/"
+    elif replacement_case == "mixed-source-changed-origin":
+        settings["prometheus_url"] += "/"
     elif replacement_case == "egress-denied":
         settings["allow_egress"] = False
     elif replacement_case == "retired":
