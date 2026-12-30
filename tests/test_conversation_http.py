@@ -1299,18 +1299,27 @@ def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harne
     assert len(app.calls) == 1
 
 
-def test_conversation_turn_delivers_question_without_second_job(app: Harness) -> None:
+@pytest.mark.parametrize("rejected_arguments", [
+    None,
+    {"question": "Unadmitted question?"},
+    {"question": " ", "missing_information_significance": "Scope"},
+], ids=["valid-first", "schema-rejection", "domain-rejection"])
+def test_conversation_turn_delivers_question_without_second_job(app: Harness, rejected_arguments: dict[str, str] | None) -> None:
     question = "哪个集群出现错误？"
-    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
-        "role": "assistant", "content": None, "tool_calls": [{
-            "id": "same-turn-question", "type": "function", "function": {
-                "name": "ask_user", "arguments": json.dumps({
-                    "question": question,
-                    "missing_information_significance": "集群范围决定查询目标。",
-                }),
-            },
-        }],
-    }}]}]
+
+    def ask(call_id: str, arguments: dict[str, str]) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": "ask_user", "arguments": json.dumps(arguments)},
+            }],
+        }}]}
+
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768")
+    app.replies = [] if rejected_arguments is None else [ask("rejected-question", rejected_arguments)]
+    app.replies.append(ask("same-turn-question", {
+        "question": question, "missing_information_significance": "集群范围决定查询目标。",
+    }))
     app.start(worker=True)
     conversation = app.create()
     accepted = app.send(conversation, "调查服务错误")
@@ -1337,21 +1346,33 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness) ->
     }]
     for payload in (response.text, json.dumps(history, ensure_ascii=False)):
         assert "question_receipt" not in payload and "same-turn-question" not in payload
-        assert "集群范围决定查询目标。" not in payload
-    request, = app.calls
-    assert {tool["function"]["name"] for tool in request["body"]["tools"]} >= {"ask_user"}
-    assert "create_investigation" not in {tool["function"]["name"] for tool in request["body"]["tools"]}
-    # Queue and checkpoint ownership are durable invariants without an HTTP read model.
+        assert "集群范围决定查询目标。" not in payload and "Unadmitted question?" not in payload
+    assert len(app.calls) == (1 if rejected_arguments is None else 2)
+    request = app.calls[0]["body"]
+    assert {tool["function"]["name"] for tool in request["tools"]} == {"ask_user", "read_context_message"}
+    # Queue, WAL and checkpoint ownership are durable invariants without an HTTP read model.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
         assert conn.execute("SELECT result_type FROM investigation_turns WHERE investigation_id=%s AND turn_id=%s",
                             (investigation, turn["id"])).fetchone() == ("handoff",)
         checkpoint, = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn["id"],)).fetchone()
+        wal = conn.execute(
+            "SELECT model_turn,call_id,status,result FROM investigation_tool_calls "
+            "WHERE turn_id=%s AND tool_name='ask_user' ORDER BY model_turn", (turn["id"],),
+        ).fetchall()
     receipt = json.loads(checkpoint[-2]["content"])
     assert checkpoint[-2]["tool_call_id"] == receipt["call_id"] == "same-turn-question"
     assert receipt["question"] == question
     assert receipt["missing_information_significance"] == "集群范围决定查询目标。"
     UUID(receipt["question_id"])
+    expected = []
+    if rejected_arguments is not None:
+        rejected = {"status": "failed", "error_code": "invalid_arguments"}
+        tool_message, = [item for item in app.calls[1]["body"]["messages"] if item["role"] == "tool"]
+        assert tool_message["tool_call_id"] == "rejected-question"
+        assert json.loads(tool_message["content"]) == rejected
+        expected.append((1, "rejected-question", "failed", rejected))
+    assert wal == [*expected, (len(app.calls), "same-turn-question", "completed", receipt)]
     assert not app.reply_overflow
 
 
