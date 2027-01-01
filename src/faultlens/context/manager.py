@@ -239,6 +239,18 @@ READ_CONTEXT_TOOL = {"type": "function", "function": {
 
 
 def _evidence_reference_card(message: dict[str, Any], messages: list[dict[str, Any]]) -> str | None:
+    call_id = message.get("tool_call_id")
+    for previous in reversed(messages):
+        if previous.get("role") != "assistant":
+            continue
+        call = next((item for item in previous.get("tool_calls", []) if isinstance(item, dict) and item.get("id") == call_id), None)
+        if call is not None:
+            return evidence_reference_card(message, call.get("function", {}).get("name"))
+    return None
+
+
+def evidence_reference_card(message: dict[str, Any], tool_name: str | None) -> str | None:
+    """Build the explicit-read view for a retained observation, never for a read page."""
     try:
         result = json.loads(message["content"])
     except (KeyError, TypeError, json.JSONDecodeError):
@@ -248,15 +260,6 @@ def _evidence_reference_card(message: dict[str, Any], messages: list[dict[str, A
     evidence_ids = result.get("evidence_ids")
     if not isinstance(evidence_ids, list) or not evidence_ids or not all(isinstance(item, str) for item in evidence_ids):
         return None
-    tool_name = None
-    call_id = message.get("tool_call_id")
-    for previous in reversed(messages):
-        if previous.get("role") != "assistant":
-            continue
-        call = next((item for item in previous.get("tool_calls", []) if isinstance(item, dict) and item.get("id") == call_id), None)
-        if call is not None:
-            tool_name = call.get("function", {}).get("name")
-            break
     read_tool = next((name + "_read_evidence" for name in ("prometheus", "loki", "tempo") if isinstance(tool_name, str) and tool_name.startswith(name + "_")), None)
     if read_tool is None or tool_name == read_tool or result.get("kind") == "evidence_reference":
         return None

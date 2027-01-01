@@ -54,9 +54,9 @@ def loki_stats_argument_rejection(registry: ToolRegistry, arguments: dict[str, A
         validate_arguments(registry, CONVERSATION_TOOLSET, "loki_query_stats", arguments)
         _checked_stats_scope(arguments)
     except LokiFailure as exc:
-        return _failure(exc.code).value
+        return dict(_failure(exc.code).value)
     except (ValueError, TypeError, OverflowError):
-        return _failure("invalid_observation_arguments").value
+        return dict(_failure("invalid_observation_arguments").value)
     return None
 
 

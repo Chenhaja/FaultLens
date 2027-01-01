@@ -16,7 +16,7 @@ import psycopg
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from legacy_handoff_fixture import seed_legacy_independent_job  # noqa: E402
+from legacy_handoff_fixture import LegacyEvidence, seed_legacy_completed_investigation  # noqa: E402
 from test_conversation_http import Harness, runtime_items  # noqa: E402
 from test_prometheus_http import PrometheusFixture  # noqa: E402
 
@@ -140,41 +140,36 @@ def run_shared_entry(app: Harness, env: dict[str, str], cli: Path, config: Path)
 
 
 def run_legacy_details(app: Harness, prometheus: PrometheusFixture, env: dict[str, str], cli: Path, config: Path) -> None:
-    """Keep structured-report and evidence coverage on the legacy API and Worker."""
-    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-        "id": "browser-independent-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-            "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
-            "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
-            "risks": ["不构成根因确认"], "recovery_status": "未验证",
-        })},
-    }]}}]}]
+    """Read completed pre-cutover reports and snapshots without running a legacy job."""
     calls_before = len(app.calls)
-    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
+    investigation_id = seed_legacy_completed_investigation(app, "服务为什么变慢？", report={
+        "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因",
+        "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
+        "risks": ["不构成根因确认"], "recovery_status": "未验证",
+    })
     subprocess.run(["node", str(cli), "test", "--config", str(config),
                     "--grep", "旧版独立调查详情可刷新读取报告且不生成会话消息$"],
                    cwd=ROOT / "frontend", env=dict(env, FAULTLENS_BROWSER_LEGACY_INVESTIGATION_ID=investigation_id),
                    check=True, timeout=120)
-    assert len(app.calls) == calls_before + 1 and not app.reply_overflow
+    assert len(app.calls) == calls_before and not app.reply_overflow
     assert not prometheus.calls
-    app.replies = [
-        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "browser-prom-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
-        }]}}]},
-        lambda body: {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "browser-prom-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-                "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断", "evidence": [json.loads(body["messages"][-1]["content"])["evidence_ids"][0]],
-                "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"], "risks": ["快照有限"], "recovery_status": "未验证",
-            })},
-        }]}}]},
-    ]
-    calls_before = len(app.calls)
-    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
+    snapshot = LegacyEvidence(
+        tool_name="prometheus_query", source="prometheus", target="query", query="up",
+        value={"status": "success", "data": {"resultType": "vector", "result": [
+            {"metric": {"job": "historical-browser"}, "value": [1700000000, "1"]},
+        ]}},
+    )
+    investigation_id = seed_legacy_completed_investigation(app, "服务为什么变慢？", evidence=[snapshot], report={
+        "coverage": "Prometheus 即时查询", "certainty": "conclusive", "conclusion": "快照支持当前判断",
+        "alternatives": ["其他原因"], "gaps": ["缺少区间趋势"], "recommendations": ["继续观察"],
+        "risks": ["快照有限"], "recovery_status": "未验证",
+    })
     subprocess.run(["node", str(cli), "test", "--config", str(config),
                     "--grep", "Prometheus证据报告提供可点击历史快照$"],
                    cwd=ROOT / "frontend", env=dict(env, FAULTLENS_BROWSER_LEGACY_INVESTIGATION_ID=investigation_id),
                    check=True, timeout=120)
-    assert len(app.calls) == calls_before + 2 and not app.reply_overflow
-    assert prometheus.calls == ["/api/v1/query?query=up"]
+    assert len(app.calls) == calls_before and not app.reply_overflow
+    assert not prometheus.calls, "Reading historical snapshots must not query Prometheus"
 
 
 def run() -> None:
@@ -209,7 +204,10 @@ def run() -> None:
                         content = "Acknowledged. " + "ordinary background detail " * 40
                     return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
                 app.reply = context_reply
-            app.start(worker=True)
+            ui_only = os.environ.get("FAULTLENS_BROWSER_UI_ONLY") == "1"
+            http_health_only = os.environ.get("FAULTLENS_BROWSER_HTTP_HEALTH_ONLY") == "1"
+            legacy_history_only = os.environ.get("FAULTLENS_BROWSER_LEGACY_HISTORY_ONLY") == "1"
+            app.start(worker=not (ui_only or http_health_only or legacy_history_only))
             env = dict(os.environ, FAULTLENS_BROWSER_URL=app.origin,
                        FAULTLENS_AUTH_USER=app.env["FAULTLENS_AUTH_USER"],
                        FAULTLENS_AUTH_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"])
@@ -219,7 +217,7 @@ def run() -> None:
                 run_shared_entry(app, env, cli, config)
                 run_conversation_handoff(app, env, cli, config)
                 run_legacy_details(app, prometheus, env, cli, config)
-                assert len(app.calls) == 7 and not app.reply_overflow
+                assert len(app.calls) == 4 and not app.reply_overflow
                 print(json.dumps({"event": "shared_composer_browser_completed", "scenarios": 4,
                                   "model_stub_calls": len(app.calls), "prometheus_stub_calls": len(prometheus.calls),
                                   "paid_model_calls": 0}), flush=True)
@@ -228,14 +226,19 @@ def run() -> None:
                 run_conversation_handoff(app, env, cli, config)
                 assert not prometheus.calls
                 return
-            if os.environ.get("FAULTLENS_BROWSER_HTTP_HEALTH_ONLY") == "1":
+            if legacy_history_only:
+                run_legacy_details(app, prometheus, env, cli, config)
+                return
+            if http_health_only:
                 subprocess.run(["node", str(cli), "test", "--config", str(config),
                                 "--grep", "HTTP health approval binds"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
                 assert app.calls == [], "HTTP health authorization UI must not call the model"
                 return
-            if os.environ.get("FAULTLENS_BROWSER_UI_ONLY") == "1":
+            if ui_only:
                 subprocess.run(["node", str(cli), "test", "--config", str(config),
-                                "--grep", "持久纳入回执|等待问题显示|取消调查显示取消进度"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                                "--grep", "持久纳入回执|历史调查问题|旧问题回答可显式重传|旧版未确认提交|取消调查显示取消进度"],
+                               cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                assert not app.calls, "Mocked UI checks must not call the model"
                 return
             if context_only:
                 subprocess.run(["node", str(cli), "test", "--config", str(config),
@@ -313,14 +316,14 @@ def run() -> None:
             issue21_calls = len(app.calls)
             run_legacy_details(app, prometheus, env, cli, config)
             run_conversation_handoff(app, env, cli, config)
-            assert len(prometheus.calls) == 1, "普通会话调查续接只读取原文，不查询 Prometheus"
+            assert not prometheus.calls, "Reading historical reports and continuing the canonical investigation must not query Prometheus"
             loki_calls_before = len(app.calls)
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "Loki connection capabilities"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == loki_calls_before, "Loki capability UI must not trigger model calls"
             shared_composer_calls_before = len(app.calls)
             run_shared_entry(app, env, cli, config)
-            assert len(prometheus.calls) == 1, "A plain conversation must not query Prometheus"
+            assert not prometheus.calls, "A plain conversation must not query Prometheus"
             assert not app.reply_overflow
             print(json.dumps({"event": "browser_acceptance_completed", "scenarios": 41,
                               "issue20_scenarios": 18, "issue21_scenarios": 20, "issue23_scenarios": 2, "issue24_scenarios": 1, "issue25_scenarios": 3, "shared_scenarios": 4,

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -120,6 +120,7 @@ def derive(acquisition: Acquisition, row: Mapping[str, Any]) -> DerivedObservati
         instant = True
     if not _window(start, end, instant=instant):
         return None
+    labels: Iterator[Any]
     if acquisition.tool == "tempo_search" and target == "search" and isinstance(data, dict):
         labels = (row.get("rootServiceName") for row in _dicts(data.get("traces")))
     elif acquisition.tool == "prometheus_query" and target == "query" and isinstance(data, dict):
@@ -136,7 +137,7 @@ def derive(acquisition: Acquisition, row: Mapping[str, Any]) -> DerivedObservati
         labels = iter(data[:MAX_ITEMS])
     else:
         return None
-    services = tuple(sorted({service for service in labels if _service(service)}))
+    services = tuple(sorted({service for service in labels if isinstance(service, str) and _service(service)}))
     return DerivedObservation(start, end, services) if services else None
 
 
@@ -185,16 +186,26 @@ def _trace(value: dict[str, Any], trace_id: str, completeness: str) -> DerivedOb
     item = {"kind": "trace", "value": value, "target": "trace:" + trace_id,
             "completeness": completeness, "warnings": []}
     _parse(item, "tempo", RefreshRequest("investigation", None, None, ("tempo",), start, end, MAX_ITEMS))
-    edges = tuple({"caller": edge["caller"], "callee": edge["callee"]} for edge in item["edges"]
-                  if _service(edge["caller"]) and _service(edge["callee"]))
-    limits = list(item["limitations"])
-    if len(edges) != len(item["edges"]) or len(edges) > MAX_ITEMS:
+    raw_edges = item.get("edges")
+    raw_services = item.get("services")
+    raw_limits = item.get("limitations")
+    if not isinstance(raw_edges, list) or not isinstance(raw_services, list) or not isinstance(raw_limits, list):
+        return None
+    edges = tuple({"caller": edge["caller"], "callee": edge["callee"]} for edge in raw_edges
+                  if isinstance(edge, dict) and isinstance(edge.get("caller"), str)
+                  and isinstance(edge.get("callee"), str)
+                  and _service(edge["caller"]) and _service(edge["callee"]))
+    limits = [limit for limit in raw_limits if isinstance(limit, str)]
+    if len(edges) != len(raw_edges) or len(edges) > MAX_ITEMS:
         item["completeness"] = "partial"
         limits.append("derived_edge_limit_or_invalid_identifier")
-    services = tuple(service for service in item["services"] if _service(service))
+    services = tuple(service for service in raw_services if isinstance(service, str) and _service(service))
     if not (services or edges):
         return None
-    return DerivedObservation(start, end, services, trace_id, edges[:MAX_ITEMS], item["completeness"], tuple(limits))
+    completeness_value = item.get("completeness")
+    if not isinstance(completeness_value, str):
+        return None
+    return DerivedObservation(start, end, services, trace_id, edges[:MAX_ITEMS], completeness_value, tuple(limits))
 
 
 def _span_time(value: Any) -> datetime:

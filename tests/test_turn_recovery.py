@@ -1668,3 +1668,162 @@ def test_owner_replacement_after_snapshot_prevents_model_or_replay_and_delivery(
     assert _row(delivery_db, "SELECT status,worker_run_id,error_code,turn_checkpoint FROM turns WHERE id=%s", (original[1],)) == {
         "status": "running", "worker_run_id": latest[3], "error_code": None, "turn_checkpoint": messages,
     }
+
+
+@pytest.mark.parametrize("change", [None, "prior-retired", "prior-body-changed", "prior-authority-missing",
+                                    "session-checkpoint-changed", "session-checkpoint-after-load",
+                                    "prior-body-during-reread"])
+def test_claimed_turn_resumes_second_passive_batch_only_with_verified_prefix(
+    delivery_db, monkeypatch, _local_tokenizer, change,
+):
+    queries = []
+    prior_id = None
+
+    def change_prior_body(conn):
+        changed = conn.execute("UPDATE turn_evidence SET value=jsonb_set(value,'{data,result,0,value,1}', '\"99\"') "
+                               "WHERE id=%s", (prior_id,))
+        assert changed.rowcount == 1
+
+    def upstream(request):
+        query = request.url.params["query"]
+        queries.append(query)
+        if change == "prior-body-during-reread" and query == "scrape_duration_seconds":
+            with delivery_db.connection() as conn:
+                change_prior_body(conn)
+        return httpx.Response(200, json={"status": "success", "data": {"result": [{"value": [1700000000, "42"]}]}})
+
+    _metric_transport(monkeypatch, upstream)
+    early = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def earlier(_settings, messages, *, tools):
+        return _response()
+
+    assert asyncio.run(run_turn(_assembled(delivery_db, early, _local_tokenizer, earlier))).status is AgentRunStatus.NONE
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=0,reconciled_at=now() WHERE id=%s", (early[3],))
+    original = _claimed_turn(delivery_db, None, model_turn=0, conversation_id=early[0])
+    first = _request("observation", args=_METRIC_ARGS)
+    second = _request("observation-again", args={**_METRIC_ARGS, "query": "process_start_time_seconds"})
+    sibling = _request("unfinished", args={**_METRIC_ARGS, "query": "scrape_duration_seconds"})
+    initial_requests = []
+
+    async def initial(_settings, messages, *, tools):
+        initial_requests.append(messages)
+        return _tool_response(first) if len(initial_requests) == 1 else _tool_response(second, sibling)
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    turn.tool_execution_mode = lambda _: ExecutionMode.SERIAL
+    wal = turn.tool_wal
+
+    async def interrupt(event):
+        # Round 1 deliberately has no WAL. It must not be inferred from WAL or
+        # lose its independent observation when the next model is admitted.
+        if event.identity.model_turn == 1:
+            return
+        if event.kind is ToolWalEventKind.END:
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = interrupt
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    assert queries == ["up", "process_start_time_seconds"]
+    prior_result = json.loads(initial_requests[1][-1]["content"])
+    prior_id, = prior_result["evidence_ids"]
+    with delivery_db.connection() as conn:
+        if change == "prior-retired":
+            conn.execute("INSERT INTO turn_evidence_retired(id,reason) VALUES (%s,'capacity')", (prior_id,))
+        elif change == "prior-body-changed":
+            change_prior_body(conn)
+        elif change == "prior-authority-missing":
+            conn.execute("UPDATE turns SET recovery_frontier=recovery_frontier-'prior_batch' WHERE id=%s", (original[1],))
+        elif change == "session-checkpoint-changed":
+            conn.execute("UPDATE turns SET turn_checkpoint=jsonb_set(turn_checkpoint,'{-1,content}', '\"not Continued\"') "
+                         "WHERE id=%s", (early[1],))
+
+    replacement = _replace_owner(delivery_db, original)
+    if change == "session-checkpoint-after-load":
+        load = PostgresTurnRecovery.load
+
+        async def remove_checkpoint(self):
+            snapshot = await load(self)
+            assert snapshot.frontier is not None
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE turns SET turn_checkpoint=NULL WHERE id=%s", (early[1],))
+            return snapshot
+
+        monkeypatch.setattr(PostgresTurnRecovery, "load", remove_checkpoint)
+    resumed = []
+
+    async def final(_settings, messages, *, tools):
+        resumed.append(messages)
+        return _response()
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, final, recovering=True)))
+    if change:
+        assert result.error_code == "turn_recovery_unproven"
+        expected_queries = ["up", "process_start_time_seconds"]
+        if change == "prior-body-during-reread":
+            expected_queries.append("scrape_duration_seconds")
+        assert not resumed and queries == expected_queries
+        assert _row(delivery_db, "SELECT turn_checkpoint FROM turns WHERE id=%s", (original[1],))["turn_checkpoint"] is None
+        return
+
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 3
+    assert queries == ["up", "process_start_time_seconds", "scrape_duration_seconds"]
+    messages, = resumed
+    assert messages[:len(initial_requests[0])] == initial_requests[0]
+    results = [(message["tool_call_id"], json.loads(message["content"])) for message in messages if message["role"] == "tool"]
+    assert [identifier for identifier, _ in results] == ["observation", "observation-again", "unfinished"]
+    assert results[0][1] == prior_result
+    assert results[1][1]["evidence_ids"] != [prior_id] and "recovery_observation" not in results[1][1]
+    assert results[2][1]["recovery_observation"] == "new"
+    assert [item["id"] for item in history(delivery_db, original[0])["turns"]] == [early[1], original[1]]
+
+
+def test_recovery_rechecks_ordinary_session_checkpoint_after_consuming_first_batch(
+    delivery_db, monkeypatch, _local_tokenizer,
+):
+    _metric_transport(monkeypatch, lambda _request: httpx.Response(200, json={"status": "success", "data": []}))
+    early = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def earlier(_settings, messages, *, tools):
+        return _response()
+
+    assert asyncio.run(run_turn(_assembled(delivery_db, early, _local_tokenizer, earlier))).status is AgentRunStatus.NONE
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=0,reconciled_at=now() WHERE id=%s", (early[3],))
+    original = _claimed_turn(delivery_db, None, model_turn=0, conversation_id=early[0])
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("saved", args=_METRIC_ARGS))
+
+    interrupted = _assembled(delivery_db, original, _local_tokenizer, initial)
+
+    async def stop(event):
+        if event.kind is ToolWalEventKind.END:
+            raise _Interrupted
+
+    interrupted.tool_wal = stop
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(interrupted))
+    replacement = _replace_owner(delivery_db, original)
+    consume = PostgresTurnRecovery.begin_continuation
+    invalidated = []
+
+    @contextmanager
+    def change_session_after_consumption(self, snapshot):
+        with consume(self, snapshot):
+            yield
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turns SET turn_checkpoint=NULL WHERE id=%s", (early[1],))
+        invalidated.append(True)
+
+    monkeypatch.setattr(PostgresTurnRecovery, "begin_continuation", change_session_after_consumption)
+
+    async def forbidden_model(*args, **kwargs):
+        pytest.fail("the model must not see a Q&A whose Session checkpoint disappeared")
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, forbidden_model, recovering=True)))
+    assert invalidated == [True]
+    assert result.error_code == "turn_recovery_unproven"

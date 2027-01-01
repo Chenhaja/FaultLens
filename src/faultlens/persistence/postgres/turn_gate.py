@@ -23,7 +23,7 @@ def claim_queued_turn(
     """Claim only the queued Turn for this job and live Worker."""
     with pool.connection() as conn:
         _lock_turn_conversation(conn, turn_id)
-        return conn.execute(
+        row = conn.execute(
             "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
             "WHERE id=%s AND job_id=%s AND status='queued' "
             "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL "
@@ -31,6 +31,7 @@ def claim_queued_turn(
             "recovery_frontier IS NOT NULL AS recovering",
             (attempt_id, worker_run_id, turn_id, job_id, worker_run_id),
         ).fetchone()
+        return dict(row) if row is not None else None
 
 
 def read_owned_turn(

@@ -76,12 +76,12 @@ def _response_receipt(response: dict[str, Any]) -> dict[str, Any]:
     if finish == "tool_calls":
         # Use the same protocol-safe argument representation as ReAct for
         # deferred/malformed input, without keeping arbitrary provider fields.
-        _, calls = prepare_model_tool_batch(message["tool_calls"], None)
+        calls, history_calls = prepare_model_tool_batch(message["tool_calls"], None)
         assistant["tool_calls"] = [{
-            "id": call["id"], "type": "function", "function": {
-                "name": call["function"]["name"], "arguments": call["function"]["arguments"],
+            "id": call.call_id, "type": "function", "function": {
+                "name": call.name, "arguments": history_call["function"]["arguments"],
             },
-        } for call in calls]
+        } for call, history_call in zip(calls, history_calls, strict=True)]
     body = validate_response({"choices": [{"finish_reason": finish, "message": assistant}]})
     size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if size > _MAX_RESPONSE_RECEIPT_BYTES:
@@ -171,7 +171,7 @@ class PostgresTurnSupplements:
             self._delete_window(conn, investigation_id)
             if not window["pending"]:
                 self._invalidate_empty_window(conn)
-            return window["pending"]
+            return bool(window["pending"])
 
     def freeze_for_request(self, investigation_id: UUID, model_turn: int, *, keep_empty_window: bool) -> FrozenSupplement | None:
         # Serialize against HTTP submission and cancellation in the very same

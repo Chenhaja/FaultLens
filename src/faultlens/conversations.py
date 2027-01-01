@@ -1,12 +1,10 @@
 """普通会话短事务与历史查询。"""
 from __future__ import annotations
 
-import json
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
@@ -294,7 +292,7 @@ def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id:
         return _accepted({"id": new_id, "user_message_id": original["user_message_id"]})
 
 
-def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None, investigation_task: Task[Any, Any, Any] | None = None, investigation_id: UUID | None = None, question_id: str | None = None, *, supplement_turn_id: UUID | None = None) -> dict[str, Any]:
+def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, content: str, submission_id: UUID, fingerprint: str, sensitive_processed: bool = False, reference_ids: list[UUID] | None = None, investigation_id: UUID | None = None, question_id: str | None = None, *, supplement_turn_id: UUID | None = None) -> dict[str, Any]:
     """用同一连接原子保存用户输入、处理与队列任务。
 
     Args:
@@ -327,8 +325,10 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                 if receipt["fingerprint"] != fingerprint:
                     raise HTTPException(409, "提交身份已用于不同内容或操作")
                 return _supplement_receipt(receipt["user_message_id"], receipt["investigation_id"], receipt["turn_id"])
+            if investigation_id is not None or question_id is not None:
+                raise HTTPException(410, "旧调查已停止执行。输入未发送，请保留草稿并作为普通会话消息发送。")
             active_id = row["active_investigation_id"]
-            if active_id is not None and investigation_id is None and question_id is None and not reference_ids:
+            if active_id is not None and not reference_ids:
                 supplement_turn = accept_supplement(
                     conn, conversation_id, active_id, message_id=message_id, submission_id=submission_id,
                     fingerprint=fingerprint, content=content, seq=row["next_seq"], expected_turn_id=supplement_turn_id,
@@ -337,40 +337,6 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                     return _supplement_receipt(message_id, active_id, supplement_turn)
             if supplement_turn_id is not None:
                 raise HTTPException(409, "原轮次暂不可接纳此补充；输入未发送，草稿已保留。")
-            # Do not take the canonical Investigation lock ahead of the Turn.
-            # Its own input path above already fenced the exact running claim.
-            selected = conn.execute(
-                "SELECT i.id,i.status,i.waiting_question,i.model_context,i.job_id FROM investigations i "
-                "WHERE i.id=(SELECT active_investigation_id FROM conversations WHERE id=%s) "
-                "AND i.conversation_id=%s AND i.job_id IS NOT NULL FOR UPDATE", (conversation_id, conversation_id),
-            ).fetchone()
-            # The legacy execution may still accept supplements or answers
-            # against its own Investigation job. Canonical has no such job.
-            investigation = (
-                selected if selected is not None and selected["job_id"] is not None
-                and selected["status"] in {"running", "waiting_user"} else None
-            )
-            if investigation_id is not None and (investigation is None or investigation["id"] != investigation_id):
-                raise HTTPException(409, "原调查已不可接纳此回答；输入未发送，请保留草稿")
-            if question_id is not None and investigation_id is None:
-                raise HTTPException(422, "回答必须关联原调查")
-            if investigation is not None:
-                if investigation["status"] == "cancelling":
-                    raise HTTPException(409, "调查正在取消，输入未发送")
-                if conn.execute("SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status IN ('pending','in_flight') LIMIT 1", (investigation["id"],)).fetchone():
-                    raise HTTPException(409, "上一条调查补充仍待纳入或明确处理")
-                conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq,investigation_id) VALUES (%s,%s,'user',%s,%s,%s)", (message_id, conversation_id, content, row["next_seq"], investigation["id"]))
-                conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
-                conn.execute("INSERT INTO investigation_supplements(conversation_id,submission_id,fingerprint,user_message_id,investigation_id) VALUES (%s,%s,%s,%s,%s)", (conversation_id, submission_id, fingerprint, message_id, investigation["id"]))
-                if investigation["status"] == "waiting_user":
-                    question = investigation["waiting_question"]
-                    if investigation_task is None or not isinstance(question, dict):
-                        raise ValueError("等待问题缺少可靠续跑依据")
-                    context = list(investigation["model_context"])
-                    context.append({"role": "tool", "tool_call_id": question["tool_call_id"], "content": json.dumps({"status": "answered" if question_id is None or question_id == question["id"] else "supplement_received", "question_id": question["id"], "submitted_question_id": question_id}, ensure_ascii=False)})
-                    resume_job = investigation_task.configure(connection=conn).defer(investigation_id=str(investigation["id"]))
-                    conn.execute("UPDATE investigations SET model_context=%s,waiting_question=NULL,job_id=%s,status='queued' WHERE id=%s", (Jsonb(context), resume_job, investigation["id"]))
-                return {"status": "pending_supplement", "user_message_id": message_id, "investigation_id": investigation["id"]}
             _check_gate(conn, conversation_id)
             refs = list(dict.fromkeys(reference_ids or []))
             if refs:

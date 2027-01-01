@@ -6,7 +6,8 @@ import json
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -32,8 +33,8 @@ _MAX_FRONTIER_BYTES = 128 * 1024
 _MAX_BATCH_CALLS = 8
 _MAX_OBSERVATION_BYTES = 1024 * 1024
 _MAX_ARGUMENT_BYTES = 8 * 1024
-# The only first-round proof scopes. A batch may use more than one, but must
-# prove the configured connection of each. Keep the persisted keys intact.
+# Passive scopes with independent domain receipts. Batches can mix scopes
+# as long as each proves the currently configured connection.
 # A None target is validated against the receipt's exact trace ID by the restorer.
 _PROOF_SCOPES = {
     "prometheus_query": ("prometheus", "query", "prometheus_connection_id"),
@@ -44,17 +45,23 @@ _PROOF_SCOPES = {
 _EMPTY_REQUEST_CONTEXT = request_context_message([])
 
 
-def _single_input_request(messages: list[dict[str, Any]]) -> bool:
-    # Persist only the fresh conversation shape: system instructions, the
-    # empty runtime envelope, this Turn's user input, and the admitted batch.
-    # Neither model role alone nor a missing `tool` role excludes report text,
-    # referenced reports, summaries, or other independently retained material.
-    prefix = messages[:-1]
-    first_dialogue = next((i for i, message in enumerate(prefix) if message.get("role") != "system"), 0)
-    dialogue = prefix[first_dialogue:]
-    return (first_dialogue > 0 and len(dialogue) == 2 and dialogue[0] == _EMPTY_REQUEST_CONTEXT
-            and dialogue[1].get("role") == "user" and isinstance(dialogue[1].get("content"), str)
-            and set(dialogue[1]) == {"role", "content"})
+def _plain_message(message: Any, role: str) -> bool:
+    return (isinstance(message, dict) and message.get("role") == role
+            and isinstance(message.get("content"), str) and set(message) == {"role", "content"})
+
+
+def _base_request(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only plain dialogue is bounded here; nothing with independent retention."""
+    if not messages or not all(isinstance(message, dict) for message in messages):
+        raise RecoveryRefused
+    first_dialogue = next((i for i, message in enumerate(messages) if message.get("role") != "system"), 0)
+    envelope = messages[first_dialogue]
+    dialogue = messages[first_dialogue + 1:]
+    roles = ("user",) if len(dialogue) == 1 else ("user", "assistant", "user")
+    if (first_dialogue == 0 or envelope != _EMPTY_REQUEST_CONTEXT or len(dialogue) != len(roles)
+            or not all(_plain_message(message, role) for message, role in zip(dialogue, roles, strict=True))):
+        raise RecoveryRefused
+    return dialogue
 
 
 def _bounded_json(value: Any, limit: int) -> bool:
@@ -63,6 +70,10 @@ def _bounded_json(value: Any, limit: int) -> bool:
 
 def _canonical_arguments(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def _digest(value: Any) -> str:
+    return sha256(_canonical_arguments(value).encode("utf-8")).hexdigest()
 
 
 def _observation_batch_tools(messages: list[dict[str, Any]]) -> dict[str, str]:
@@ -167,13 +178,13 @@ def stage_interrupted_turn(conn: Any, job_id: int, run_id: UUID) -> bool:
         "recovery_count=1,recovered_run_id=%s "
         "WHERE job_id=%s AND status='running' AND recovery_count=0 AND attempt_id IS NOT NULL "
         "AND worker_run_id=%s AND recovery_frontier->>'worker_run_id'=%s "
-        "AND recovery_frontier->'recovery_count'='0'::jsonb AND recovery_frontier->'model_turn'='1'::jsonb "
+        "AND recovery_frontier->'recovery_count'='0'::jsonb AND recovery_frontier->'model_turn' IN ('1'::jsonb, '2'::jsonb) "
         "AND EXISTS (SELECT 1 FROM worker_runs w WHERE w.id=%s AND w.exited_at IS NOT NULL) "
         "RETURNING id", (run_id, job_id, run_id, str(run_id), run_id),
     ).fetchone() is not None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class PostgresTurnRecovery:
     pool: ConnectionPool[Any]
     conversation_id: UUID
@@ -191,6 +202,9 @@ class PostgresTurnRecovery:
     tempo_search_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
     tempo_trace_connection_id: str | None = None
     tempo_trace_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    # Claim-local only. A crash during model 2 cannot fall back to batch 1:
+    # the previous in-flight authority was removed before that request.
+    _previous: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
 
     def _reject_replay(self, call: RecoveryCall) -> dict[str, Any] | None:
         rejection = (self.prometheus_argument_rejection if call.tool_name == "prometheus_query"
@@ -229,14 +243,20 @@ class PostgresTurnRecovery:
                              str(self.worker_run_id), row["recovery_count"])
 
     async def invalidate(self) -> None:
-        await asyncio.to_thread(self._invalidate)
+        self._previous = await asyncio.to_thread(self._invalidate)
 
-    def _invalidate(self) -> None:
+    def _invalidate(self) -> dict[str, Any] | None:
         with self.pool.connection(timeout=1) as conn:
             conn.execute("SET LOCAL statement_timeout = '1s'")
             current = self._lock_claim(conn, recovered=False)
-            if current["recovery_frontier"] is not None:
+            authority = current["recovery_frontier"]
+            if authority is not None:
                 self._write(conn, None)
+            if (isinstance(authority, dict) and type(authority.get("model_turn")) is int and authority["model_turn"] == 1
+                    and type(authority.get("recovery_count")) is int and authority["recovery_count"] == current["recovery_count"] == 0
+                    and authority.get("worker_run_id") == str(self.worker_run_id)):
+                return authority
+        return None
 
     def _write(self, conn: Any, authority: dict[str, Any] | None) -> None:
         conn.execute("UPDATE turns SET recovery_frontier=%s WHERE conversation_id=%s AND id=%s",
@@ -254,61 +274,118 @@ class PostgresTurnRecovery:
 
     async def record(self, model_turn: int, messages: list[dict[str, Any]],
                      selected_investigation_id: UUID | None, sensitive_processed: bool) -> bool:
-        # This slice proves the first in-Turn batch only. A later transcript
-        # can contain observations from earlier rounds with independent retention.
-        if model_turn != 1:
+        previous, self._previous = self._previous, None
+        if model_turn not in (1, 2) or (model_turn == 2 and previous is None):
             return False
         # False certifies no write was attempted. True can mean an ambiguous
         # commit; require a fenced invalidation even after a returned PG error.
         try:
-            connections = self._batch_connections(_observation_batch_tools(messages))
-            if not _single_input_request(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES):
+            if not _bounded_json(messages, _MAX_FRONTIER_BYTES):
                 return False
-        except (RecoveryRefused, ValueError, TypeError, RecursionError):
+            connections = self._batch_connections(_observation_batch_tools(messages))
+            if previous is not None:
+                first = previous["messages"]
+                earlier_tools = _observation_batch_tools(first)
+                if messages[:len(first)] != first or len(messages) != len(first) + len(earlier_tools) + 1:
+                    return False
+            else:
+                first = messages
+            dialogue = _base_request(first[:-1])
+        except (RecoveryRefused, KeyError, ValueError, TypeError, IndexError, RecursionError):
             return False
         try:
             return await asyncio.to_thread(self._record, model_turn, messages, selected_investigation_id,
-                                           sensitive_processed, connections)
+                                           sensitive_processed, connections, dialogue, previous)
         except (PostgresError, PoolTimeout) as exc:
             logger.warning("Turn frontier persistence failed: %s", type(exc).__name__)
             return True
 
-    def _record(self, model_turn: int, messages: list[dict[str, Any]],
-                selected: UUID | None, sensitive_processed: bool, connections: dict[str, str]) -> bool:
+    def _record(self, model_turn: int, messages: list[dict[str, Any]], selected: UUID | None,
+                sensitive_processed: bool, connections: dict[str, str], dialogue: list[dict[str, Any]],
+                previous: dict[str, Any] | None) -> bool:
         with self.pool.connection(timeout=1) as conn:
             conn.execute("SET LOCAL statement_timeout = '1s'")
             current = self._lock_claim(conn, recovered=False)
             if current["recovery_frontier"] is not None:
                 # Never silently replace an authority for unaccounted work.
                 raise RecoveryRefused
-            if not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"], selected):
+            if current["recovery_count"] != 0 or not observation_selection_matches(
+                conn, self.conversation_id, current["active_investigation_id"], selected,
+            ):
                 return False
-            self._write(conn, {
+            authority = {
                 "proof_id": str(uuid4()), "model_turn": model_turn, "messages": messages, "committed_evidence_ids": [],
                 "selected_investigation_id": str(selected) if selected else None,
                 "worker_run_id": str(self.worker_run_id), "recovery_count": current["recovery_count"],
                 **connections,
                 "sensitive_processed": sensitive_processed,
-            })
+            }
+            try:
+                if len(dialogue) == 3:
+                    authority["session_turn_id"] = str(self._ordinary_session_turn(dialogue, self._session_checkpoint(conn)))
+                if previous is not None:
+                    self._check_supplements(conn, model_turn)
+                    if (authority["selected_investigation_id"] != previous["selected_investigation_id"]
+                            or authority.get("session_turn_id") != previous.get("session_turn_id")):
+                        raise RecoveryRefused
+                    first = previous["messages"]
+                    earlier = {
+                        "proof_id": previous["proof_id"], "committed_evidence_ids": previous["committed_evidence_ids"],
+                        **{key: previous[key] for key in self._batch_connections(_observation_batch_tools(first))},
+                    }
+                    first_frontier = RecoveryFrontier(self._claim(current), 1, first, len(first) - 1,
+                                                      UUID(earlier["proof_id"]), selected)
+                    receipts, _ = self._prior_receipts(conn, first_frontier, earlier)
+                    for receipt, result in zip(receipts, messages[len(first):-1], strict=True):
+                        if (set(result) != {"role", "tool_call_id", "content"} or result["role"] != "tool"
+                                or result["tool_call_id"] != receipt.call.call_id
+                                or _digest(json.loads(result["content"])) != _digest(receipt.result)):
+                            raise RecoveryRefused
+                    authority["prior_batch"] = {**earlier, "results": [self._receipt_digest(receipt) for receipt in receipts]}
+                    authority["messages"] = [*first, messages[-1]]
+            except (RecoveryRefused, KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                return False
+            self._write(conn, authority)
         return True
 
     async def load(self) -> RecoverySnapshot:
         return await asyncio.to_thread(self._load)
 
+    def _session_checkpoint(self, conn: Any) -> Any:
+        return conn.execute("""
+            SELECT previous.id,previous.status,previous.turn_checkpoint,
+                   p.content AS question,a.content AS answer,c.content AS current_input,
+                   EXISTS (SELECT 1 FROM investigation_turns it WHERE it.turn_id=previous.id
+                           AND it.conversation_id=previous.conversation_id) AS investigation
+            FROM turns previous
+            JOIN messages p ON p.conversation_id=previous.conversation_id AND p.id=previous.user_message_id
+            JOIN turns current ON current.id=%s AND current.conversation_id=previous.conversation_id
+            JOIN messages c ON c.conversation_id=current.conversation_id AND c.id=current.user_message_id
+            LEFT JOIN messages a ON a.conversation_id=previous.conversation_id AND a.id=previous.assistant_message_id
+            WHERE previous.conversation_id=%s AND p.seq<c.seq
+              AND previous.status IN ('succeeded','handed_off')
+              AND jsonb_typeof(previous.turn_checkpoint)='array' AND previous.turn_checkpoint<>'[]'::jsonb
+            ORDER BY p.seq DESC LIMIT 1
+            FOR SHARE OF previous
+        """, (self.turn_id, self.conversation_id)).fetchone()
+
+    @staticmethod
+    def _ordinary_session_turn(dialogue: list[dict[str, Any]], prior: Any) -> UUID:
+        """Verify the checkpoint's own terminal dialogue, not just its existence."""
+        if (prior is None or prior["status"] != "succeeded" or prior["investigation"]
+                or len(dialogue) != 3 or prior["turn_checkpoint"][-2:] != dialogue[:2]
+                or [prior["question"], prior["answer"], prior["current_input"]] != [m["content"] for m in dialogue]):
+            raise RecoveryRefused
+        checkpoint = prior["turn_checkpoint"]
+        if (not _bounded_json(checkpoint, _MAX_FRONTIER_BYTES)
+                or _base_request(checkpoint[:-1]) != dialogue[:1]):
+            raise RecoveryRefused
+        return UUID(str(prior["id"]))
+
     def _load(self) -> RecoverySnapshot:
         with self.pool.connection() as conn:
             current = self._lock_claim(conn)
-            prior = conn.execute(
-                "SELECT previous.turn_checkpoint FROM turns previous "
-                "JOIN messages p ON p.conversation_id=previous.conversation_id AND p.id=previous.user_message_id "
-                "JOIN turns current ON current.id=%s AND current.conversation_id=previous.conversation_id "
-                "JOIN messages c ON c.conversation_id=current.conversation_id AND c.id=current.user_message_id "
-                "WHERE previous.conversation_id=%s AND p.seq<c.seq "
-                "AND previous.status IN ('succeeded','handed_off') "
-                "AND jsonb_typeof(previous.turn_checkpoint)='array' AND previous.turn_checkpoint<>'[]'::jsonb "
-                "ORDER BY p.seq DESC LIMIT 1",
-                (self.turn_id, self.conversation_id),
-            ).fetchone()
+            prior = self._session_checkpoint(conn)
             rows = conn.execute(
                 "SELECT model_turn,call_id,tool_name,arguments,status,result,call_index "
                 "FROM investigation_tool_calls WHERE conversation_id=%s AND turn_id=%s "
@@ -316,8 +393,8 @@ class PostgresTurnRecovery:
             ).fetchall()
             claim = self._claim(current)
             try:
-                frontier, receipts = self._load_frontier(conn, current, claim)
-            except (RecoveryRefused, KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                frontier, receipts = self._load_frontier(conn, current, claim, prior)
+            except (RecoveryRefused, KeyError, ValueError, TypeError, IndexError, OverflowError, RecursionError):
                 frontier, receipts = None, ()
         wal = tuple(ToolReceipt(
             RecoveryCall(claim.conversation_id, claim.turn_id, row["model_turn"], row["call_id"],
@@ -327,50 +404,82 @@ class PostgresTurnRecovery:
                                 wal, receipts, frontier, reject_replay=self._reject_replay)
 
     def _load_frontier(
-        self, conn: Any, current: Any, claim: RecoveryClaim,
+        self, conn: Any, current: Any, claim: RecoveryClaim, session: Any,
     ) -> tuple[RecoveryFrontier | None, tuple[ToolReceipt, ...]]:
-        verified = self._read_frontier(conn, current, claim)
-        if verified is None:
-            return None, ()
-        frontier, tools = verified
-        receipts, sensitive = self._read_observations(
-            conn, frontier, tools, current["recovery_frontier"]["committed_evidence_ids"],
-        )
-        return replace(frontier, sensitive_processed=frontier.sensitive_processed or sensitive), receipts
-
-    def _read_frontier(self, conn: Any, current: Any, claim: RecoveryClaim) -> tuple[RecoveryFrontier, dict[str, str]] | None:
         authority = current["recovery_frontier"]
         if authority is None:
-            return None
+            return None, ()
+        model_turn = authority["model_turn"]
         if (authority["worker_run_id"] != str(current["recovered_run_id"])
-                or authority["recovery_count"] != claim.recovery_count - 1
-                or type(authority["model_turn"]) is not int or authority["model_turn"] != 1):
+                or claim.recovery_count != 1 or type(authority["recovery_count"]) is not int
+                or authority["recovery_count"] != 0 or type(model_turn) is not int or model_turn not in (1, 2)):
             raise RecoveryRefused
-        # A durable Supplement receipt from a later model response means the
-        # old first-round frontier is no longer a complete continuation point.
-        # Refuse rather than replaying an older frontier and skipping it.
-        if conn.execute(
-            "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
-            "AND status='included' AND inclusion_model_round > %s LIMIT 1",
-            (self.conversation_id, self.turn_id, authority["model_turn"]),
-        ).fetchone() is not None:
-            raise RecoveryRefused
+        self._check_supplements(conn, model_turn)
         selected = authority["selected_investigation_id"]
         selected = UUID(selected) if selected is not None else None
         messages = authority["messages"]
         tools = _observation_batch_tools(messages)
-        connections = self._batch_connections(tools)
-        if (any(authority.get(key) != connection_id for key, connection_id in connections.items())
-                or not _single_input_request(messages) or not _bounded_json(messages, _MAX_FRONTIER_BYTES)
+        self._check_connections(authority, tools)
+        if (not _bounded_json(messages, _MAX_FRONTIER_BYTES)
                 or not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"], selected)):
             raise RecoveryRefused
-        # Only the final assistant message can supply calls for this frontier.
-        frontier = RecoveryFrontier(claim, authority["model_turn"], messages, len(messages) - 1,
-                                    UUID(authority["proof_id"]), selected, authority["sensitive_processed"])
-        return frontier, tools
+        turn_start = len(messages) - model_turn
+        dialogue = _base_request(messages[:turn_start])
+        session_turn_id = None
+        if len(dialogue) == 3:
+            session_turn_id = self._ordinary_session_turn(dialogue, session)
+        if authority.get("session_turn_id") != (str(session_turn_id) if session_turn_id else None):
+            raise RecoveryRefused
+        frontier = RecoveryFrontier(claim, model_turn, messages, turn_start, UUID(authority["proof_id"]),
+                                    selected, authority["sensitive_processed"], session_turn_id=session_turn_id)
+        receipts, sensitive = self._read_observations(conn, frontier, tools, authority["committed_evidence_ids"])
+        if model_turn == 2:
+            prior = authority["prior_batch"]
+            first = replace(frontier, model_turn=1, messages=messages[:-1], proof_id=UUID(prior["proof_id"]))
+            earlier, earlier_sensitive = self._prior_receipts(conn, first, prior)
+            if [self._receipt_digest(receipt) for receipt in earlier] != prior["results"]:
+                raise RecoveryRefused
+            completed = [*first.messages, *({"role": "tool", "tool_call_id": receipt.call.call_id,
+                                           "content": encode_result(receipt.result)} for receipt in earlier), messages[-1]]
+            if not _bounded_json(completed, _MAX_FRONTIER_BYTES):
+                raise RecoveryRefused
+            frontier = replace(frontier, messages=completed, prior_batch_id=first.proof_id)
+            receipts = earlier + receipts
+            sensitive = sensitive or earlier_sensitive
+        return replace(frontier, sensitive_processed=frontier.sensitive_processed or sensitive), receipts
+
+    def _check_supplements(self, conn: Any, model_turn: int) -> None:
+        # Do not let a resumed second batch claim it included an accepted
+        # Supplement; there is no recovery contract for those input windows.
+        condition = "TRUE" if model_turn == 2 else "status='included' AND inclusion_model_round > 1"
+        if conn.execute(
+            "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND turn_id=%s "
+            f"AND ({condition}) LIMIT 1", (self.conversation_id, self.turn_id),
+        ).fetchone() is not None:
+            raise RecoveryRefused
+
+    def _check_connections(self, authority: dict[str, Any], tools: dict[str, str]) -> None:
+        if any(authority.get(key) != connection_id for key, connection_id in self._batch_connections(tools).items()):
+            raise RecoveryRefused
+
+    @staticmethod
+    def _receipt_digest(receipt: ToolReceipt) -> str:
+        return _digest([receipt.call.call_id, receipt.call_index, receipt.call.arguments, receipt.result])
+
+    def _prior_receipts(self, conn: Any, frontier: RecoveryFrontier, authority: dict[str, Any]) -> tuple[tuple[ToolReceipt, ...], bool]:
+        tools = _observation_batch_tools(frontier.messages)
+        self._check_connections(authority, tools)
+        receipts, sensitive = self._read_observations(conn, frontier, tools, authority["committed_evidence_ids"], closed=True)
+        ordered = tuple(sorted(receipts, key=lambda receipt: receipt.call_index or 0))
+        for (index, call), receipt in zip(enumerate(frontier.messages[-1]["tool_calls"]), ordered, strict=True):
+            if (receipt.call_index != index or receipt.call.call_id != call["id"]
+                    or _digest(receipt.call.arguments) != _digest(json.loads(call["function"]["arguments"]))
+                    or self._reject_replay(receipt.call) is not None):
+                raise RecoveryRefused
+        return ordered, sensitive
 
     def _read_observations(
-        self, conn: Any, frontier: RecoveryFrontier, tools: dict[str, str], committed_ids: list[str],
+        self, conn: Any, frontier: RecoveryFrontier, tools: dict[str, str], committed_ids: list[str], *, closed: bool = False,
     ) -> tuple[tuple[ToolReceipt, ...], bool]:
         lock_turn_evidence_availability(conn)
         rows = conn.execute(
@@ -379,10 +488,10 @@ class PostgresTurnRecovery:
             "acquisition_succeeded,"
             "executed_at < clock_timestamp()-make_interval(secs => %s) AS expired,retired.id IS NOT NULL AS retired "
             "FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id "
-            "WHERE e.conversation_id=%s AND e.turn_id=%s AND e.model_turn>=%s "
+            "WHERE e.conversation_id=%s AND e.turn_id=%s AND e.model_turn>=%s AND (NOT %s OR e.model_turn=%s) "
             "ORDER BY e.model_turn,e.id LIMIT %s FOR SHARE OF e",
             (self.evidence_retention_seconds, self.conversation_id, self.turn_id, frontier.model_turn,
-             _MAX_BATCH_CALLS + 1),
+             closed, frontier.model_turn, _MAX_BATCH_CALLS + 1),
         ).fetchall()
         if (len(rows) > _MAX_BATCH_CALLS or not isinstance(committed_ids, list) or len(committed_ids) != len(rows)
                 or set(committed_ids) != {str(row["id"]) for row in rows}):
@@ -401,6 +510,7 @@ class PostgresTurnRecovery:
             source, target, connection_key = _PROOF_SCOPES[tool]
             proof = row["recovery_receipt"]
             if (row["expired"] or row["retired"] or row["model_turn"] != frontier.model_turn
+                    or (closed and row["acquisition_succeeded"] is not True)
                     or row["source"] != source or (target is not None and row["target"] != target)
                     or row["connection_id"] != getattr(self, connection_key)
                     or not isinstance(proof, dict) or proof["proof_id"] != str(frontier.proof_id)
@@ -435,9 +545,10 @@ class PostgresTurnRecovery:
             if self._claim(current) != frontier.claim:
                 raise RecoveryFenceLost
             try:
-                if self._load_frontier(conn, current, frontier.claim) != (frontier, snapshot.domain_receipts):
+                session = self._session_checkpoint(conn)
+                if self._load_frontier(conn, current, frontier.claim, session) != (frontier, snapshot.domain_receipts):
                     raise RecoveryRefused
-            except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            except (KeyError, ValueError, TypeError, IndexError, OverflowError, RecursionError):
                 raise RecoveryRefused from None
             self._write(conn, None)
             yield
@@ -453,14 +564,50 @@ class PostgresTurnRecovery:
         if not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"],
                                              frontier.selected_investigation_id):
             raise RecoveryRefused
+        if frontier.session_turn_id is not None:
+            try:
+                session_turn_id = self._ordinary_session_turn(
+                    _base_request(frontier.messages[:frontier.turn_start]), self._session_checkpoint(conn),
+                )
+            except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                raise RecoveryRefused from None
+            if session_turn_id != frontier.session_turn_id:
+                raise RecoveryRefused
+        if frontier.model_turn == 2:
+            self._check_supplements(conn, 2)
+            previous = tuple(receipt for receipt in snapshot.domain_receipts if receipt.call.model_turn == 1)
+            first = frontier.messages[:frontier.turn_start + 1]
+            # The consumed proof already pinned the exact set and arguments.
+            # Re-read those bounded prior receipts, not newly executed siblings.
+            try:
+                prior_ids = [receipt.result["evidence_ids"][0] for receipt in previous]
+                tools = _observation_batch_tools(first)
+                prior, _ = self._read_observations(
+                    conn, replace(frontier, model_turn=1, messages=first, proof_id=frontier.prior_batch_id),
+                    tools, prior_ids, closed=True,
+                )
+                if [self._receipt_digest(receipt) for receipt in sorted(prior, key=lambda receipt: receipt.call_index or 0)] != [
+                    self._receipt_digest(receipt) for receipt in previous
+                ]:
+                    raise RecoveryRefused
+            except (KeyError, ValueError, TypeError, IndexError, OverflowError, RecursionError):
+                raise RecoveryRefused from None
         if snapshot.domain_receipts:
             expected = {}
+            evidence_ids: set[UUID] = set()
             for receipt in snapshot.domain_receipts:
                 call = receipt.call
                 source, target, connection_key = _PROOF_SCOPES[call.tool_name]
                 if call.tool_name == "tempo_read_trace":
                     target = "trace:" + call.arguments["trace_id"]
-                expected[UUID(receipt.result["evidence_ids"][0])] = (
+                raw_ids = receipt.result.get("evidence_ids")
+                if not isinstance(raw_ids, list) or len(raw_ids) != 1:
+                    raise RecoveryRefused
+                evidence_id = UUID(raw_ids[0])
+                if evidence_id in evidence_ids:
+                    raise RecoveryRefused
+                evidence_ids.add(evidence_id)
+                expected[evidence_id] = (
                     call.model_turn, call.call_id, source, target, getattr(self, connection_key),
                 )
             lock_turn_evidence_availability(conn)

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 from faultlens.config import Settings
+from faultlens.context.manager import evidence_reference_card
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import fit_optional_service_mappings, fits_request
 from faultlens.prompt import REQUEST_CONTEXT_TYPE, request_context_message
@@ -42,20 +43,30 @@ class TemporaryEvidence:
         return pending
 
 
-def project_temporary_evidence(
+def project_evidence_request(
     settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
     pending: Mapping[int, tuple[dict[str, Any], TemporaryToolResult]],
 ) -> list[dict[str, Any]]:
+    """Fit authorized observations and the one-shot live overlay for this request only."""
     def render(view: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if tools == []:
             view = project_no_tool_request(view)
         return fit_optional_service_mappings(settings, view, tools)
 
-    request = render(messages)
+    base = messages
+    request = render(base)
+    cards = _retained_observation_cards(base)
+    if cards and not fits_request(settings, request, tools or []):
+        base = list(base)
+        for _, index, card in cards:
+            base[index] = {**base[index], "content": card}
+            request = render(base)
+            if fits_request(settings, request, tools or []):
+                break
     if not pending:
         return request
-    index = next((i for i, message in enumerate(messages) if message["role"] != "system"), len(messages))
-    projected = [*messages[:index], _TEMPORARY_GUIDANCE, *messages[index:]]
+    index = next((i for i, message in enumerate(base) if message["role"] != "system"), len(base))
+    projected = [*base[:index], _TEMPORARY_GUIDANCE, *base[index:]]
     for i, message in enumerate(projected):
         if (entry := pending.get(id(message))) is None:
             continue
@@ -67,6 +78,20 @@ def project_temporary_evidence(
         else:
             projected[i] = message
     return request
+
+
+def _retained_observation_cards(messages: list[dict[str, Any]]) -> list[tuple[int, int, str]]:
+    calls: dict[str, str] = {}
+    cards: list[tuple[int, int, str]] = []
+    for index, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            calls = {call["id"]: call["function"]["name"] for call in message.get("tool_calls") or []}
+        elif message.get("role") == "tool":
+            card = evidence_reference_card(message, calls.get(message["tool_call_id"]))
+            if card is not None and (savings := len(message["content"]) - len(card)) > 0:
+                cards.append((savings, index, card))
+    cards.sort(key=lambda item: -item[0])
+    return cards
 
 
 def evidence_id(value: Any) -> UUID | None:

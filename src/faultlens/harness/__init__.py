@@ -4,5 +4,6 @@ from .harness import (
     ClaimedTurnInput as ClaimedTurnInput,
     TurnInput as TurnInput,
     recover_turn as recover_turn,
+    run_claimed_attempt as run_claimed_attempt,
     run_turn as run_turn,
 )
