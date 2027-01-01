@@ -63,12 +63,19 @@ class PostgresConversationRepository:
             message_boundary = after.message_seq if incremental and after else 0
             segments = _load_segments(conn, self.conversation_id, turn_boundary, cursor.turn_seq)
             legacy = _load_legacy_messages(conn, self.conversation_id, message_boundary)
-            context = self._load_turn_context(conn, summary_needed=not incremental or bool(segments))
+            # Display selection is sampled with the admitted Turn, not written into
+            # its model history. The compatibility reader still restores old context.
+            running = _running_investigation(conn, self.conversation_id)
+            context = self._load_turn_context(
+                conn, summary_needed=not incremental or bool(segments),
+                running=running if not require_claim else None,
+            )
             current = TurnSegment(cursor.turn_seq, {
                 "id": str(row["user_message_id"]), "role": "user", "content": row["content"], "seq": row["user_seq"],
             }, input_note=row["input_note"])
             snapshot = ConversationSnapshot(**row["session_snapshot"]) if row["session_snapshot"] is not None else None
-        return SessionLoad(cursor, incremental, segments, legacy, current, context, snapshot)
+        return SessionLoad(cursor, incremental, segments, legacy, current, context, snapshot,
+                           selected_investigation_id=running["id"] if running is not None else None)
 
     async def freeze_snapshot(self, snapshot: ConversationSnapshot) -> ConversationSnapshot | None:
         return await asyncio.to_thread(self._freeze_snapshot, snapshot)
@@ -101,8 +108,9 @@ class PostgresConversationRepository:
             return ConversationHistory([], None, [])
         return replace(loaded.context, messages=Session.project(loaded.segments, loaded.legacy_messages, loaded.current))
 
-    def _load_turn_context(self, conn: Any, *, summary_needed: bool) -> ConversationHistory:
-        running = _running_investigation(conn, self.conversation_id)
+    def _load_turn_context(
+        self, conn: Any, *, summary_needed: bool, running: dict[str, Any] | None,
+    ) -> ConversationHistory:
         evidence = conn.execute(
             "SELECT e.id AS evidence_id,e.source,e.completeness,e.observed_at "
             "FROM investigation_turns it JOIN turn_evidence e "

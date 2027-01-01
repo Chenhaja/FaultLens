@@ -109,7 +109,10 @@ async def _assemble_turn(
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
 
     running = history.running_investigation
-    selected_investigation_id = running.investigation_id if running is not None else None
+    selected_investigation_id = (
+        loaded.selected_investigation_id if loaded is not None else
+        running.investigation_id if running is not None else None
+    )
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
     if session is not None and turn.snapshot_preparer is not None:
         prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)

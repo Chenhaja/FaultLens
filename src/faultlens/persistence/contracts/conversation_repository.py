@@ -61,6 +61,8 @@ class SessionLoad:
     current: TurnSegment
     context: ConversationHistory
     snapshot: ConversationSnapshot | None
+    # Snapshot of the display selection, used only by fenced delivery.
+    selected_investigation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
