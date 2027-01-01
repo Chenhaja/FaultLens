@@ -25,7 +25,7 @@ from faultlens.persistence.postgres.service_mapping_context import load_verified
 from faultlens.persistence.postgres.tool_progress import record_locked_tool_progress, record_tool_progress
 from faultlens.persistence.postgres.tool_wal import record_locked_tool_intent
 from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
-from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim, observation_selection_matches
+from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
@@ -120,11 +120,11 @@ def assemble_claimed_turn(
         submit_mapping=submit_turn_mapping if connections else None, dispatch_question=dispatch_question,
     )
 
-    def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
+    def bind_tool_context(selected_investigation_id: UUID | None, *, display_independent: bool = False) -> ToolContextFactory:
         nonlocal selected, observation
         selected = selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
-                                              worker_run_id, selected_investigation_id)
+                                              worker_run_id, selected_investigation_id, display_independent)
         mapping = PostgresTurnServiceMapping(observation, retention_seconds)
         evidence = PostgresTurnEvidence(observation, retention_seconds)
 
@@ -194,10 +194,11 @@ def assemble_claimed_turn(
         conn = gate.admission_connection
         if conn is None:
             raise ModelFailure("turn_execution_failed")
-        conversation = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s",
-                                    (conversation_id,)).fetchone()
-        if conversation is None or not observation_selection_matches(conn, conversation_id,
-                                                                     conversation["active_investigation_id"], selected):
+        if observation is None:
+            return set()
+        try:
+            observation.check_admission(conn)
+        except ObservationDenied:
             return set()
         return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
                                   selected_investigation_id=selected, retention_seconds=retention_seconds)

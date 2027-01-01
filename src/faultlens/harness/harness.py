@@ -71,7 +71,7 @@ class ClaimedTurnInput:
     delivery: ConversationDelivery
     execute_tool: PreparedToolExecutor
     publish_validated: Callable[[str], None] | None = None
-    bind_tool_context: Callable[[UUID | None], ToolContextFactory] | None = None
+    bind_tool_context: Callable[..., ToolContextFactory] | None = None
     tool_wal: ToolWalRecorder | None = None
     tool_finished: ToolProgressRecorder | None = None
     worker_run_id: str | None = None
@@ -111,7 +111,12 @@ async def _assemble_turn(
         loaded.selected_investigation_id if loaded is not None else
         running.investigation_id if running is not None else None
     )
-    tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
+    tool_context = None
+    if turn.bind_tool_context is not None:
+        # Legacy callers still use their explicit historical selection. The
+        # production tool claim never receives the display group identity.
+        tool_context = (turn.bind_tool_context(None, display_independent=True) if loaded is not None
+                        else turn.bind_tool_context(selected_investigation_id))
     if session is not None and turn.snapshot_preparer is not None:
         prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)
     else:
