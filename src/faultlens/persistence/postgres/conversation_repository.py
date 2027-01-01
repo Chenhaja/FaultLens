@@ -184,8 +184,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
             AND retired.report_id=t.assistant_message_id
         WHERE t.conversation_id=%s AND t.turn_seq>%s AND t.turn_seq<%s
           AND (t.status IN ('succeeded','handed_off') OR
-               (t.status='failed' AND t.assistant_message_id IS NOT NULL
-                AND t.error_code NOT IN ('execution_interrupted','investigation_context_stale')))
+               (t.status='failed' AND t.error_code<>'execution_interrupted'))
         ORDER BY t.turn_seq
     """, (conversation_id, after, before)).fetchall()
     return [TurnSegment(

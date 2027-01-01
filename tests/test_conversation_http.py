@@ -621,7 +621,7 @@ def test_retry_original_message_and_send_share_gate(app: Harness, winner: str) -
         assert app.client.post(url, json={"submission_id": retry_id}).status_code == 409
     assert len(app.calls) == 2
     assert app.calls[-1]["body"]["messages"][2:] == [
-        {"role": "user", "content": "原消息" if winner == "retry" else "后续消息"},
+        {"role": "user", "content": text} for text in (["原消息"] if winner == "retry" else ["原消息", "后续消息"])
     ]
     assert all(not turn["can_retry"] for turn in app.history(conversation)["turns"])
 
@@ -966,8 +966,24 @@ def test_first_turn_freezes_snapshot_for_hot_and_cold_requests(app: Harness) -> 
     assert created.status_code == 201
     conversation = created.json()["id"]
     default_conversation = app.create()
+    from psycopg.rows import dict_row
+    from test_topology import save_evidence, trace_payload
+    from faultlens.topology import append_trace_observation
+
+    def seed_topology(version: str) -> None:
+        payload = trace_payload()
+        payload["data"]["batches"][0]["resource"]["attributes"][0]["value"]["stringValue"] = version
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
+            evidence = save_evidence(conn, payload)
+            append_trace_observation(conn, evidence, connection_id=app.env["FAULTLENS_TEMPO_URL"],
+                                     scope=None, trigger="scheduled", reason="Observed passive trace")
+            for connection, scope in [("http://unconfigured.invalid", None), (app.env["FAULTLENS_TEMPO_URL"], "other-scope")]:
+                append_trace_observation(conn, evidence, connection_id=connection, scope=scope,
+                                         trigger="scheduled", reason="Outside authorized baseline")
+
     source = app.tmp / "snapshot-source.txt"
     source.write_text("initial", encoding="utf-8")
+    seed_topology("initial")
     worker_code = f"""
 from pathlib import Path
 from faultlens import bootstrap, worker
@@ -976,13 +992,13 @@ from faultlens.context import request
 source = Path({str(source)!r})
 request.CORE_SYSTEM_PROMPT = 'System settings revision: ' + source.read_text(encoding='utf-8')
 bootstrap.load_verified_service_mappings = lambda *_: [{{'service': source.read_text(encoding='utf-8')}}]
-bootstrap.load_historical_turn_topology = lambda *_: [{{'scope': 'unknown', 'edges': [source.read_text(encoding='utf-8')]}}]
 worker.main()
 """
     app.worker(worker_code)
     assert app.send(conversation, "First question").status_code == 202
     app.history(conversation, "succeeded")
     source.write_text("new material", encoding="utf-8")
+    seed_topology("new material")
     assert app.send(conversation, "Second question").status_code == 202
     app.history(conversation, "succeeded")
     worker = app.processes[-1]
@@ -997,11 +1013,15 @@ worker.main()
     assert app.send(default_conversation, "Other conversation").status_code == 202
     app.history(default_conversation, "succeeded")
     assert len(app.calls) == 4
-    for call, version in zip(app.calls, ["initial"] * 3 + ["new material"], strict=True):
+    for index, (call, version) in enumerate(zip(app.calls, ["initial"] * 3 + ["new material"], strict=True)):
         request = call["body"]
         assert request["messages"][0]["content"] == f"System settings revision: {version}"
         assert runtime_items(request, "verified_service_mappings")[0]["data"] == [{"service": version}]
-        assert runtime_items(request, "historical_topology")[0]["data"] == [{"scope": "unknown", "edges": [version]}]
+        topology, = runtime_items(request, "historical_topology")
+        assert [row["edges"] for row in topology["data"]] == [
+            [{"caller": caller, "callee": "database"}] for caller in (["initial"] if index < 3 else ["new material", "initial"])
+        ]
+        assert all(row["scope"] == "unknown" for row in topology["data"])
         assert not runtime_items(request, "http_health_authorizations")
     # Until transcript replay lands (#84), the configured switch is observable
     # at its durable freeze boundary rather than as an extra prompt item.
@@ -1195,7 +1215,8 @@ def test_sensitive_content_sanitized_before_storage_and_egress(app: Harness) -> 
     assert '"event": "sensitive_processed"' in app.log_text()
 
 
-def test_success_commit_fault_is_atomic_and_keeps_last_durable_state(app: Harness) -> None:
+@pytest.mark.parametrize("fragment_fails", [False, True], ids=["formal-save-only", "both-final-writes"])
+def test_success_commit_fault_is_atomic_and_keeps_last_durable_state(app: Harness, fragment_fails: bool) -> None:
     """Only one formal save is attempted; its rollback adds no public failure or fallback."""
     app.start()
     conversation = app.create()
@@ -1216,6 +1237,18 @@ def test_success_commit_fault_is_atomic_and_keeps_last_durable_state(app: Harnes
             CREATE CONSTRAINT TRIGGER reject_success AFTER UPDATE ON turns
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_success()
         """)
+        if fragment_fails:
+            conn.execute("""
+                CREATE FUNCTION reject_validated_fragment() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.phase='validated' THEN
+                        RAISE EXCEPTION 'test validated fragment rejected';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER reject_validated_fragment BEFORE INSERT ON temporary_fragments
+                FOR EACH ROW EXECUTE FUNCTION reject_validated_fragment()
+            """)
     assert app.send(conversation, "First question with unsaved answer").status_code == 202
     app.replies = [app.reply]
     app.worker()
@@ -1235,6 +1268,39 @@ def test_success_commit_fault_is_atomic_and_keeps_last_durable_state(app: Harnes
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT last_value, is_called FROM delivery_attempts").fetchone() == (1, True)
     assert "test success commit rejected" not in app.log_text()
+    assert app.log_text().count('"event": "turn_validated_fragment_persistence_failed"') == int(fragment_fails)
+    assert "test validated fragment rejected" not in app.log_text()
+
+
+@pytest.mark.parametrize("cold", [False, True], ids=["hot", "cold"])
+@pytest.mark.parametrize("retry", [False, True], ids=["ordinary-send", "retry-without-safe-reply"])
+def test_model_503_keeps_original_user_input_in_hot_and_cold_history(app: Harness, cold: bool, retry: bool) -> None:
+    original, followup = "Original model-503 question", "Next ordinary question"
+    app.model_status = 503
+    app.start(worker=True)
+    conversation = app.create()
+    assert app.send(conversation, original).status_code == 202
+    failed = app.history(conversation, "failed")
+    turn, = failed["turns"]
+    assert turn["error_code"] == "model_http_error" and turn["assistant_message_id"] is None
+    assert len(app.calls) == 1
+    if cold:
+        worker = app.processes[-1]
+        worker.terminate()
+        worker.wait(timeout=10)
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp()",
+                         (worker.returncode,))
+        app.worker()
+    app.model_status = 200
+    response = (app.client.post(f"/api/conversations/{conversation}/turns/{turn['id']}/retry",
+                                json={"submission_id": str(uuid4())}) if retry else app.send(conversation, followup))
+    assert response.status_code == 202, response.text
+    done = app.history(conversation, "succeeded")
+    expected = [original] if retry else [original, followup]
+    assert [message["content"] for message in done["messages"] if message["role"] == "user"] == expected
+    assert len(app.calls) == 2
+    assert app.calls[-1]["body"]["messages"][2:] == [{"role": "user", "content": text} for text in expected]
 
 
 def test_enqueue_fault_rolls_back_user_and_turn(app: Harness) -> None:

@@ -125,13 +125,34 @@ def test_harness_keeps_only_an_unpersisted_result_not_an_explicitly_rejected_res
             "role": "assistant", "content": "hot answer" if len(model_history) == 1 else "next answer",
         }}]}
 
+    def publish(content):
+        if content == "hot answer":
+            raise RuntimeError("optional fragment write failed")
+
+    class Gate(FakeGate):
+        @contextmanager
+        def watch(self):
+            # Admission's cancellation polling runs before response preparation.
+            # Finalizing a validated response must not add another SQL watch.
+            assert not validating
+            yield "running"
+
+    validating = False
+
+    def prepare(reply, _):
+        nonlocal validating
+        validating = True
+        return reply, 0
+
     async def scenario():
+        nonlocal validating
         delivery = Delivery()
         hot = Sessions()
         for number, sessions in [(1, hot), (2, hot), (3, Sessions())]:
+            validating = False
             result = await run_turn(ClaimedTurnInput(
-                "conversation", str(number), FakeContext(), FakeContext(), model, lambda reply, _: (reply, 0),
-                FakeGate(), lambda: None, delivery, unexpected_tool,
+                "conversation", str(number), FakeContext(), FakeContext(), model, prepare,
+                Gate(), lambda: None, delivery, unexpected_tool, publish_validated=publish,
                 session_source=Source(number), snapshot_preparer=Preparer(),
             ), sessions=sessions)
             assert result.status is AgentRunStatus.NONE
@@ -142,7 +163,9 @@ def test_harness_keeps_only_an_unpersisted_result_not_an_explicitly_rejected_res
         ["input 1"], ["input 1", "hot answer", "input 2"] if persistence_fails else ["input 2"], ["input 3"],
     ]
     assert attempts == ["hot answer", "next answer", "next answer"]
-    assert sum(getattr(record, "event", None) == "turn_delivery_persistence_failed" for record in caplog.records) == int(persistence_fails)
+    logged = [getattr(record, "event", None) for record in caplog.records]
+    assert logged.count("turn_validated_fragment_persistence_failed") == 1
+    assert logged.count("turn_delivery_persistence_failed") == int(persistence_fails)
 
 
 def _claimed_turn(registry, pool=None):

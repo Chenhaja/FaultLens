@@ -93,7 +93,9 @@ class ClaimedTurnInput:
     snapshot_preparer: SnapshotPreparer | None = None
 
 
-async def _assemble_turn(turn: ClaimedTurnInput, sessions: Sessions | None = None) -> TurnInput:
+async def _assemble_turn(
+    turn: ClaimedTurnInput, sessions: Sessions | None, on_save_error: Callable[[], None] | None,
+) -> TurnInput:
     frontier = turn.recovery_frontier
     loaded: SessionLoad | None = None
     session: Session | None = None
@@ -190,31 +192,32 @@ async def _assemble_turn(turn: ClaimedTurnInput, sessions: Sessions | None = Non
         return value
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
-        if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
-            # Temporary SSE fragments are only emitted after full validation and
-            # redaction; they are not a recovery checkpoint or formal answer.
-            turn.publish_validated(result.assistant_content)
         summary = prepared.summary if prepared is not None else None
-        keep = (sessions is not None and session is not None and loaded is not None
-                and (result.status is not AgentRunStatus.FAILED or bool(result.failure_notice)))
-        if keep and sessions is not None and session is not None and loaded is not None:
-            # A stale/cancelling owner must not stage anything, even when the
-            # later database attempt would fail before returning a rejection.
-            with turn.gate.watch() as status:
-                keep = status == "running"
-            if keep:
-                sessions.stage(turn.conversation_id, session, loaded.current, result, summary)
+        if sessions is not None and session is not None and loaded is not None:
+            # Stage before any finalization I/O. Only the formal transaction
+            # decides whether cancellation or a lost claim rejects delivery.
+            sessions.stage(turn.conversation_id, session, loaded.current, result, summary)
+        if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
+            # Temporary fragments are optional, not part of formal delivery.
+            try:
+                turn.publish_validated(result.assistant_content)
+            except Exception:
+                logging.getLogger(__name__).warning("Validated Turn fragment could not be saved", extra={
+                    "event": "turn_validated_fragment_persistence_failed", "turn_id": turn.turn_id,
+                })
         try:
             saved = await turn.delivery.deliver(
                 messages, result, summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
             )
         except TurnSaveError:
+            if on_save_error is not None:
+                on_save_error()
             logging.getLogger(__name__).warning("Turn result could not be saved", extra={
                 "event": "turn_delivery_persistence_failed", "turn_id": turn.turn_id,
             })
         else:
-            if keep and sessions is not None and session is not None:
+            if sessions is not None and session is not None:
                 if saved is None:
                     sessions.reject(turn.conversation_id, session)
                 else:
@@ -301,8 +304,17 @@ async def run_claimed_attempt(
     settlement callbacks handle attempts that cannot reach normal delivery.
     Return whether to observe the durable outcome and the safe log code.
     """
+    save_failed = False
+
+    def record_save_error() -> None:
+        nonlocal save_failed
+        save_failed = True
+
     try:
-        result = await run_turn(assemble(), sessions=sessions)
+        result = await _execute_claimed_turn(assemble(), sessions, record_save_error)
+        if save_failed:
+            # Preserve the result and skip all fallback settlement/status I/O.
+            return False, result.error_code
         if result.status is AgentRunStatus.FAILED and result.error_code in {
             "turn_execution_failed", "turn_recovery_owner_lost",
         }:
@@ -335,15 +347,23 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput, *, sessions: Sessions | N
     without implying a domain-level Investigation failure.
     """
     if isinstance(turn, ClaimedTurnInput):
-        if sessions is not None:
-            async with sessions.turn(turn.conversation_id):
-                return await _run_claimed_turn(turn, sessions)
-        return await _run_claimed_turn(turn, None)
+        return await _execute_claimed_turn(turn, sessions)
     return await _run_and_deliver(turn)
 
 
-async def _run_claimed_turn(turn: ClaimedTurnInput, sessions: Sessions | None) -> AgentRunResult:
-    prepared_turn = await _assemble_turn(turn, sessions)
+async def _execute_claimed_turn(
+    turn: ClaimedTurnInput, sessions: Sessions | None, on_save_error: Callable[[], None] | None = None,
+) -> AgentRunResult:
+    if sessions is not None:
+        async with sessions.turn(turn.conversation_id):
+            return await _run_claimed_turn(turn, sessions, on_save_error)
+    return await _run_claimed_turn(turn, None, on_save_error)
+
+
+async def _run_claimed_turn(
+    turn: ClaimedTurnInput, sessions: Sessions | None, on_save_error: Callable[[], None] | None,
+) -> AgentRunResult:
+    prepared_turn = await _assemble_turn(turn, sessions, on_save_error)
     if turn.recovery_source is not None:
         return await recover_turn(prepared_turn, turn.recovery_source, replay_read_only=prepared_turn.replay_read_only)
     return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
