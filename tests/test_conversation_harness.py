@@ -14,9 +14,12 @@ from faultlens.context.request import PreparedConversation
 from faultlens.harness import ClaimedTurnInput, run_turn
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory
+from faultlens.persistence.postgres.turn_gate import claim_queued_turn
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tool_registry import build_default_registry
+
+from test_investigation_delivery_postgres import _seed_turn, delivery_db, isolated_delivery_settings  # noqa: F401
 
 
 @dataclass
@@ -85,7 +88,8 @@ def test_harness_assembles_one_turn_from_narrow_capabilities_and_delivers() -> N
     assert delivery.calls[0][0][-1] == {"role": "assistant", "content": "hello back"}
 
 
-def _claimed_turn(registry, pool=None):
+def _claimed_turn(registry, pool=None, *, claim=None):
+    conversation_id, turn_id, attempt_id, worker_run_id = claim or tuple(uuid4() for _ in range(4))
     settings = SimpleNamespace(
         dsn="dbname=stub", auth_password="", model_key="", sensitive_secrets=("fixture-secret",),
         sensitive_fields=(), sensitive_patterns=(), model_name="fixture-model", thinking="disabled",
@@ -95,7 +99,7 @@ def _claimed_turn(registry, pool=None):
     )
     return assemble_claimed_turn(
         pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=registry,
-        conversation_id=uuid4(), turn_id=str(uuid4()), attempt_id=uuid4(), worker_run_id=uuid4(),
+        conversation_id=conversation_id, turn_id=str(turn_id), attempt_id=attempt_id, worker_run_id=worker_run_id,
         complete=FakeModel().complete, owned=lambda *_: None, settle_cancel=lambda *_: None,
         publish_validated=lambda _: None,
     )
@@ -162,8 +166,19 @@ def test_claimed_turn_rejects_the_whole_unadmitted_batch(name, arguments, error)
     assert all(message["role"] != "tool" for message in delivered)
 
 
-def test_claimed_turn_delivers_question_receipt_without_a_second_model_request():
-    turn = _claimed_turn(build_default_registry())
+@pytest.fixture
+def claimed_tool_turn(delivery_db):
+    conversation, message, turn = _seed_turn(delivery_db, content="original fixture-secret")
+    attempt, worker = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (worker,))
+        job = conn.execute("SELECT job_id FROM turns WHERE id=%s", (turn,)).fetchone()["job_id"]
+    assert claim_queued_turn(delivery_db, str(turn), job, attempt, worker) is not None
+    return _claimed_turn(build_default_registry(), delivery_db, claim=(conversation, turn, attempt, worker)), message
+
+
+def test_claimed_turn_delivers_question_receipt_without_a_second_model_request(claimed_tool_turn):
+    turn, _ = claimed_tool_turn
     question = "Which region?"
     result, requests, delivered = _run_claimed_tool_turn(turn, _tool_reply((
         "question", "ask_user", {"question": question, "missing_information_significance": "Limits scope"},
@@ -177,21 +192,9 @@ def test_claimed_turn_delivers_question_receipt_without_a_second_model_request()
     assert delivered[-1] == {"role": "assistant", "content": question}
 
 
-def test_claimed_turn_delivers_scoped_read_results_in_model_order_and_redacts():
-    own_id, foreign_id = uuid4(), uuid4()
-
-    class InMemoryPool:
-        @contextmanager
-        def connection(self):
-            yield self
-
-        def execute(self, statement, parameters):
-            message_id, conversation_id = parameters
-            assert conversation_id == UUID(turn.conversation_id)
-            row = {"role": "user", "content": "original fixture-secret", "reason": None} if message_id == own_id else None
-            return SimpleNamespace(fetchone=lambda: row)
-
-    turn = _claimed_turn(build_default_registry(), InMemoryPool())
+def test_claimed_turn_delivers_scoped_read_results_in_model_order_and_redacts(claimed_tool_turn, delivery_db):
+    turn, own_id = claimed_tool_turn
+    _, foreign_id, _ = _seed_turn(delivery_db, content="foreign fixture text")
     result, requests, delivered = _run_claimed_tool_turn(turn, _tool_reply(
         ("foreign", "read_context_message", {"message_id": str(foreign_id), "offset": 0}),
         ("own", "read_context_message", {"message_id": str(own_id), "offset": 0}),
