@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
+from faultlens.context.input_note import render_input_note
 from faultlens.persistence.contracts.conversation_repository import (
     ConversationSnapshot, SavedTurn, SessionCursor, SessionLoad, TurnSegment,
 )
@@ -24,18 +25,25 @@ class Session:
     summary: dict[str, Any] | None
     snapshot: ConversationSnapshot
 
-    def messages(self, current: TurnSegment) -> list[dict[str, Any]]:
+    @staticmethod
+    def project(segments: list[TurnSegment], legacy_messages: list[dict[str, Any]],
+                current: TurnSegment) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = []
         seen: set[str] = set()
-        legacy = iter(self.legacy_messages)
+        legacy = iter(legacy_messages)
         earlier = next(legacy, None)
-        for turn in (*self.segments, current):
-            while earlier is not None and earlier['seq'] < turn.user['seq']:
+        for turn in (*segments, current):
+            while earlier is not None and earlier["seq"] < turn.user["seq"]:
                 history.append(earlier)
                 earlier = next(legacy, None)
-            if turn.user["id"] not in seen:
-                history.append(turn.user)
-                seen.add(turn.user["id"])
+            user_id = turn.user["id"]
+            if turn.include_user and user_id not in seen:
+                history.append({**turn.user, "content": render_input_note(turn.user["content"], turn.input_note)})
+                seen.add(user_id)
+            elif note := render_input_note("", turn.input_note):
+                # The receiving Turn owns the note, even when its input is
+                # excluded or its original has already appeared in history.
+                history.append({"role": "user", "content": note, "id": f"input-note:{turn.turn_seq}"})
             if turn.assistant is not None:
                 history.append(turn.assistant)
         if history and history[-1]["role"] == "assistant":
@@ -43,7 +51,10 @@ class Session:
             # safe reply. This boundary is model-only and does not duplicate U1.
             history.append({"role": "user", "content": "Retry the preceding user message.",
                             "id": f"retry:{current.turn_seq}"})
-        return deepcopy(history)
+        return history
+
+    def messages(self, current: TurnSegment) -> list[dict[str, Any]]:
+        return deepcopy(self.project(self.segments, self.legacy_messages, current))
 
 
 @dataclass(slots=True)

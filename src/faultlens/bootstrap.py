@@ -23,28 +23,24 @@ from faultlens.llm.response import prepare_turn_response
 from faultlens.model import ModelFailure, complete
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
-from faultlens.persistence.postgres.tool_wal import record_tool_wal
+from faultlens.persistence.postgres.tool_progress import record_tool_progress
+from faultlens.persistence.postgres.tool_wal import record_locked_tool_intent
 from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
-from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
+from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim, observation_selection_matches
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
-from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
-from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
-from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
-from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
+from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory, notify_tool_dispatch
+from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
-from faultlens.tools.loki import LokiToolConfig, loki_stats_argument_rejection, query_loki
+from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess, ObservationDenied
-from faultlens.tools.prometheus import PrometheusToolConfig, prometheus_argument_rejection, query_prometheus
+from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
 from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
-from faultlens.tempo import MAX_SEARCH_TRACES
-from faultlens.tools.tempo import (
-    TempoToolConfig, observe_tempo, tempo_search_argument_rejection, tempo_trace_argument_rejection,
-)
+from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
 
@@ -65,8 +61,6 @@ def assemble_claimed_turn(
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
-    recovery_count: int = 0,
-    recovering: bool = False,
     after_batch: Callable[[UUID | None], AfterBatch] | None = None,
     topology_refresh: BackgroundTopologyRefresh | None = None,
 ) -> ClaimedTurnInput:
@@ -100,9 +94,30 @@ def assemble_claimed_turn(
     saved_reads = {name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections}
     observation_tools.update({name: partial(read_evidence, settings=settings, process=policy.process)
                               for name in saved_reads})
+    def check_local_dispatch(conn: Any) -> None:
+        conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
+        if lock_live_turn_claim(conn, conversation_id, turn_uuid, attempt_id, worker_run_id) != "running":
+            raise ModelFailure("context_cancelled")
+
+    def dispatch_locked(conn: Any, call: ToolCall) -> None:
+        notify_tool_dispatch(partial(record_locked_tool_intent, conn), call)
+
+    def dispatch_question(call: ToolCall) -> Any:
+        with pool.connection() as conn:
+            check_local_dispatch(conn)
+            dispatch_locked(conn, call)
+        return registry.get("ask_user").executor(call.arguments, call.call_id)
+
+    def dispatch_message_read(call: ToolCall, message_id: UUID, offset: int) -> dict[str, Any]:
+        def admitted(conn: Any) -> None:
+            dispatch_locked(conn, call)
+
+        return read_context_message(pool, conversation_id, message_id, offset,
+                                    claim=check_local_dispatch, on_dispatch=admitted)
+
     capability = ConversationTools(
-        registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools,
-        submit_mapping=submit_turn_mapping if connections else None,
+        registry, dispatch_message_read, policy.process, observation_tools,
+        submit_mapping=submit_turn_mapping if connections else None, dispatch_question=dispatch_question,
     )
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
@@ -114,14 +129,27 @@ def assemble_claimed_turn(
         evidence = PostgresTurnEvidence(observation, retention_seconds)
 
         def context_for(call: ToolCall) -> AgentToolContext:
+            on_dispatch = lambda conn: dispatch_locked(conn, call)
             if call.name == SUBMIT_SERVICE_MAPPING and connections:
-                return AgentToolContext(connections, {}, {SUBMIT_SERVICE_MAPPING: TurnMappingAccess(mapping.settle)})
+                settle = partial(mapping.settle, on_dispatch=on_dispatch)
+                return AgentToolContext(connections, {}, {SUBMIT_SERVICE_MAPPING: TurnMappingAccess(settle)})
             source = saved_reads.get(call.name)
             if source is not None:
-                return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": evidence.read})
+                read = partial(evidence.read, on_dispatch=on_dispatch)
+                return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": read})
             config, _ = observation_bindings.get(call.name, (None, None))
             if config is not None:
-                return config.context(ObservationAccess(observation.admit, observation.save))
+                attempted_intent = False
+
+                def admit() -> None:
+                    nonlocal attempted_intent
+                    if attempted_intent:
+                        observation.admit()
+                    else:
+                        attempted_intent = True
+                        observation.admit(on_dispatch)
+
+                return config.context(ObservationAccess(admit, observation.save))
             return AgentToolContext({}, {}, {})
 
         return context_for
@@ -205,112 +233,6 @@ def assemble_claimed_turn(
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
                               connections=connections)
 
-    def recovered_body_is_safe(body: Any) -> bool:
-        try:
-            return bool(policy.process(body)[0] == body)
-        except SensitiveFailure:
-            return False
-
-    def reject_prometheus_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
-        rejection = prometheus_argument_rejection(registry, arguments)
-        if rejection is not None and not recovered_body_is_safe(rejection):
-            raise RecoveryRefused
-        return rejection
-
-    def reject_loki_stats_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
-        rejection = loki_stats_argument_rejection(registry, arguments)
-        if rejection is not None and not recovered_body_is_safe(rejection):
-            raise RecoveryRefused
-        return rejection
-
-    def reject_tempo_search_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
-        rejection = tempo_search_argument_rejection(registry, arguments, max_traces=settings.tempo_max_traces)
-        if rejection is not None and not recovered_body_is_safe(rejection):
-            raise RecoveryRefused
-        return rejection
-
-    def reject_tempo_trace_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
-        rejection = tempo_trace_argument_rejection(registry, arguments)
-        if rejection is not None and not recovered_body_is_safe(rejection):
-            raise RecoveryRefused
-        return rejection
-
-    loki_stats_admitted = (loki is not None and settings.allow_egress
-                           and CONVERSATION_TOOLSET.contains("loki_query_stats")
-                           and "loki_query_stats" in registry.names())
-    tempo_available = tempo is not None and settings.allow_egress and 1 <= settings.tempo_max_traces <= MAX_SEARCH_TRACES
-    tempo_search_admitted = (tempo_available and CONVERSATION_TOOLSET.contains("tempo_search")
-                             and "tempo_search" in registry.names())
-    tempo_trace_admitted = (tempo_available and CONVERSATION_TOOLSET.contains("tempo_read_trace")
-                            and "tempo_read_trace" in registry.names())
-    recovery = PostgresTurnRecovery(
-        pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
-        prometheus_connection_id=(settings.prometheus_url
-                                  if settings.prometheus_url is not None and settings.allow_egress else None),
-        prometheus_argument_rejection=reject_prometheus_arguments if recovering else None,
-        loki_stats_connection_id=settings.loki_url if loki_stats_admitted else None,
-        loki_stats_argument_rejection=reject_loki_stats_arguments if recovering and loki_stats_admitted else None,
-        tempo_search_connection_id=settings.tempo_url if tempo_search_admitted else None,
-        tempo_search_argument_rejection=reject_tempo_search_arguments if recovering and tempo_search_admitted else None,
-        tempo_trace_connection_id=settings.tempo_url if tempo_trace_admitted else None,
-        tempo_trace_argument_rejection=reject_tempo_trace_arguments if recovering and tempo_trace_admitted else None,
-    )
-
-    async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
-        # No legacy/global fallback and no generic dispatch of the saved tool.
-        # The current tool pipeline validates the request and applies the
-        # configured observation admission, limits and durable evidence save.
-        if call.name != "prometheus_query" or prometheus is None or observation is None:
-            raise RecoveryRefused
-        context = prometheus.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
-        return await execute_tool({"id": call.call_id, "name": "prometheus_query", "arguments": call.arguments,
-                                   "identity": call.identity, "context": context})
-
-    async def replay_loki_stats(call: ToolCall) -> tuple[Any, int]:
-        if call.name != "loki_query_stats" or not loki_stats_admitted or loki is None or observation is None:
-            raise RecoveryRefused
-        context = loki.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
-        return await execute_tool({"id": call.call_id, "name": "loki_query_stats", "arguments": call.arguments,
-                                   "identity": call.identity, "context": context})
-
-    async def replay_tempo(call: ToolCall) -> tuple[Any, int]:
-        admitted = ((call.name == "tempo_search" and tempo_search_admitted)
-                    or (call.name == "tempo_read_trace" and tempo_trace_admitted))
-        if not admitted or tempo is None or observation is None:
-            raise RecoveryRefused
-        context = tempo.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
-        return await execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments,
-                                   "identity": call.identity, "context": context})
-
-    replays = {}
-    if recovering:
-        if recovery.prometheus_connection_id:
-            replays["prometheus_query"] = replay_prometheus
-        if loki_stats_admitted:
-            replays["loki_query_stats"] = replay_loki_stats
-        if tempo_search_admitted:
-            replays["tempo_search"] = replay_tempo
-        if tempo_trace_admitted:
-            replays["tempo_read_trace"] = replay_tempo
-
-    def check_recovered_material(snapshot: RecoverySnapshot) -> bool:
-        # Refuse proofs whose saved model-visible material is no longer safe
-        # under current deployment rules; rewriting could change call identity.
-        assert snapshot.frontier is not None
-        return all(recovered_body_is_safe(body) for body in (
-            snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)],
-        ))
-
-    def check_recovery_model_admission(snapshot: RecoverySnapshot) -> None:
-        conn = gate.admission_connection
-        if conn is None:
-            raise RecoveryRefused
-        recovery.check_model_admission(conn, snapshot)
-
-    record_recovery = not recovering and (
-        "prometheus_query" in observation_tools or loki_stats_admitted or tempo_search_admitted or tempo_trace_admitted
-    )
-
     def record_progress(tool_name: str, result: Any = TURN_PROGRESS_PENDING) -> None:
         if isinstance(pool, ConnectionPool):
             persist_turn_progress(pool, turn_uuid, attempt_id, worker_run_id, tool_name, result)
@@ -328,18 +250,13 @@ def assemble_claimed_turn(
         execute_tool=execute_tool,
         publish_validated=publish_validated,
         bind_tool_context=bind_tool_context,
-        tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
+        tool_finished=lambda *args: asyncio.to_thread(record_tool_progress, pool, *args),
         record_turn_progress=record_progress,
         worker_run_id=str(worker_run_id),
-        recovery_count=recovery_count,
+        attempt_id=str(attempt_id),
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
         non_investigative_tools=mapping_tools | {"ask_user"},
-        recovery_frontier=recovery if record_recovery else None,
-        recovery_source=recovery if recovering else None,
-        replay_read_only=replays or None,
-        check_recovered_material=check_recovered_material if recovering else None,
-        check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
         stage_temporary_result=temporary.stage,
         session_source=store,

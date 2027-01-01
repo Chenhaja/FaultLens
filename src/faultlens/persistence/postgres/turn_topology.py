@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evidence_availability
-from faultlens.persistence.postgres.turn_recovery import observation_selection_matches
+from faultlens.persistence.postgres.turn_gate import observation_selection_matches
 from faultlens.refresh import _RefreshDatabase
 from faultlens.service_mappings import insert_mapping_version
 from faultlens.topology import query_observations

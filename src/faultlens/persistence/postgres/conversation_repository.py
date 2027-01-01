@@ -30,39 +30,42 @@ class PostgresConversationRepository:
     worker_run_id: UUID
 
     async def load_session(self, after: SessionCursor | None) -> SessionLoad:
-        return await asyncio.to_thread(self._load_session, after)
+        loaded = await asyncio.to_thread(self._load_session, after, require_claim=True)
+        if loaded is None:
+            raise ModelFailure("context_cancelled")
+        return loaded
 
-    def _load_session(self, after: SessionCursor | None) -> SessionLoad:
+    def _load_session(self, after: SessionCursor | None, *, require_claim: bool) -> SessionLoad | None:
         with self.pool.connection() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             row = conn.execute("""
-                SELECT t.turn_seq,t.user_message_id,t.status,t.recovery_frontier IS NULL AS recovery_frontier_absent,
+                SELECT t.turn_seq,t.user_message_id,t.input_note,
                        c.next_seq-1 AS message_seq,c.session_snapshot,cs.model_history_revision,
-                       m.content,m.seq AS user_seq,t.recovery_count
+                       m.content,m.seq AS user_seq
                 FROM turns t JOIN conversations c ON c.id=t.conversation_id
                 JOIN change_scopes cs ON cs.scope_kind='conversation' AND cs.scope_id=c.id
                 JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=c.id
-                JOIN worker_runs w ON w.id=t.worker_run_id
-                WHERE c.id=%s AND t.id=%s AND t.attempt_id=%s AND w.id=%s
-                  AND w.exited_at IS NULL AND w.reconciled_at IS NULL
-            """, (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id)).fetchone()
-            if row is None or row["status"] != "running":
-                raise ModelFailure("context_cancelled")
+                LEFT JOIN worker_runs w ON w.id=t.worker_run_id
+                WHERE c.id=%s AND t.id=%s AND (NOT %s OR (
+                    t.status='running' AND t.attempt_id=%s AND w.id=%s
+                    AND w.exited_at IS NULL AND w.reconciled_at IS NULL
+                ))
+            """, (self.conversation_id, self.turn_id, require_claim, self.attempt_id, self.worker_run_id)).fetchone()
+            if row is None:
+                return None
             cursor = SessionCursor(row["turn_seq"], row["message_seq"], row["model_history_revision"])
             incremental = (
                 after is not None and after.history_revision == cursor.history_revision
                 and after.turn_seq < cursor.turn_seq and after.message_seq <= cursor.message_seq
-                and row["recovery_count"] == 0
             )
             turn_boundary = after.turn_seq if incremental and after else 0
             message_boundary = after.message_seq if incremental and after else 0
             segments = _load_segments(conn, self.conversation_id, turn_boundary, cursor.turn_seq)
             legacy = _load_legacy_messages(conn, self.conversation_id, message_boundary)
-            context = self._load_turn_context(conn, summary_needed=not incremental or bool(segments),
-                                              frontier_absent=row["recovery_frontier_absent"])
+            context = self._load_turn_context(conn, summary_needed=not incremental or bool(segments))
             current = TurnSegment(cursor.turn_seq, {
                 "id": str(row["user_message_id"]), "role": "user", "content": row["content"], "seq": row["user_seq"],
-            })
+            }, input_note=row["input_note"])
             snapshot = ConversationSnapshot(**row["session_snapshot"]) if row["session_snapshot"] is not None else None
         return SessionLoad(cursor, incremental, segments, legacy, current, context, snapshot)
 
@@ -87,27 +90,17 @@ class PostgresConversationRepository:
         return snapshot
 
     async def load(self) -> ConversationHistory:
-        """Keep the old read contract available for historical execution adapters."""
-        with self.pool.connection() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            rows = conn.execute("""
-                SELECT m.id,m.role,m.content
-                FROM messages m LEFT JOIN canonical_report_retirements retired
-                  ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
-                WHERE m.conversation_id=%s AND retired.report_id IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
-                      AND s.turn_id IS NOT NULL AND s.status<>'included'
-                ) ORDER BY m.seq
-            """, (self.conversation_id,)).fetchall()
-            frontier = conn.execute("""
-                SELECT recovery_frontier IS NULL AS absent FROM turns
-                WHERE conversation_id=%s AND id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'
-            """, (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id)).fetchone()
-            context = self._load_turn_context(conn, summary_needed=True, frontier_absent=bool(frontier and frontier["absent"]))
-        context.messages = [_message(row) for row in rows]
-        return context
+        """Load the same model view without retaining a worker-local Session."""
+        from faultlens.harness.session import Session
 
-    def _load_turn_context(self, conn: Any, *, summary_needed: bool, frontier_absent: bool) -> ConversationHistory:
+        loaded = await asyncio.to_thread(self._load_session, None, require_claim=False)
+        if loaded is None:
+            # The historical read interface permits a non-matching Turn, but
+            # must never project that Turn's references into this conversation.
+            return ConversationHistory([], None, [])
+        return replace(loaded.context, messages=Session.project(loaded.segments, loaded.legacy_messages, loaded.current))
+
+    def _load_turn_context(self, conn: Any, *, summary_needed: bool) -> ConversationHistory:
         running = _running_investigation(conn, self.conversation_id)
         evidence = conn.execute(
             "SELECT e.id AS evidence_id,e.source,e.completeness,e.observed_at "
@@ -148,7 +141,6 @@ class PostgresConversationRepository:
                 "completeness": row["completeness"],
                 "observed_at": row["observed_at"].isoformat() if row["observed_at"] else None,
             } for row in evidence]) if running is not None else None,
-            recovery_frontier_absent=frontier_absent,
         )
 
     async def deliver(
@@ -161,6 +153,7 @@ class PostgresConversationRepository:
                 _deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
                 owner=(self.attempt_id, self.worker_run_id), summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+                save_execution_context=False,
             )
         except (PostgresError, PoolTimeout) as exc:
             raise TurnSaveError from exc
@@ -176,6 +169,9 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
         return []
     rows = conn.execute("""
         SELECT t.turn_seq,um.id AS user_id,um.seq AS user_seq,um.content AS user_content,
+               t.input_note,
+               (t.status IN ('succeeded','handed_off') OR
+                (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted')) AS include_user,
                CASE WHEN retired.report_id IS NULL THEN am.id END AS assistant_id,am.content AS assistant_content
         FROM turns t
         JOIN messages um ON um.conversation_id=t.conversation_id AND um.id=t.user_message_id
@@ -184,7 +180,8 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
             AND retired.report_id=t.assistant_message_id
         WHERE t.conversation_id=%s AND t.turn_seq>%s AND t.turn_seq<%s
           AND (t.status IN ('succeeded','handed_off') OR
-               (t.status='failed' AND t.error_code<>'execution_interrupted'))
+               (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted') OR
+               t.input_note IS NOT NULL)
         ORDER BY t.turn_seq
     """, (conversation_id, after, before)).fetchall()
     return [TurnSegment(
@@ -192,6 +189,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
         {"id": str(row["user_id"]), "role": "user", "content": row["user_content"], "seq": row["user_seq"]},
         {"id": str(row["assistant_id"]), "role": "assistant", "content": row["assistant_content"]}
         if row["assistant_id"] is not None else None,
+        input_note=row["input_note"], include_user=row["include_user"],
     ) for row in rows]
 
 
@@ -232,10 +230,12 @@ def deliver_turn(
     messages: list[dict[str, Any]], result: AgentRunResult, *,
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
+    save_execution_context: bool = True,
 ) -> UUID | None:
     """Historical delivery interface exposes the linked Investigation, if any."""
     saved = _deliver_turn(pool, conversation_id, turn_id, messages, result, owner=owner, summary=summary,
-                          sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id)
+                          sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+                          save_execution_context=save_execution_context)
     return saved[0] if saved else None
 
 
@@ -244,6 +244,7 @@ def _deliver_turn(
     messages: list[dict[str, Any]], result: AgentRunResult, *,
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
+    save_execution_context: bool = True,
 ) -> tuple[UUID | None, SavedTurn] | None:
     """Atomically persist one Turn and any Investigation materialization.
 
@@ -257,7 +258,7 @@ def _deliver_turn(
     content = result.assistant_content if result.assistant_content.strip() else ""
     if result.status is AgentRunStatus.FAILED:
         content = ""
-    # The notice belongs to the conversation and checkpoint, not a model response.
+    # The notice belongs to the conversation, not a model response.
     legacy_response = (
         dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
     )
@@ -271,8 +272,9 @@ def _deliver_turn(
     delivery_metadata = result.delivery_metadata
     if result.question_receipt is not None:
         result_payload["question_receipt"] = result.question_receipt
-    # Delivery metadata is persisted through turns.status/error_code/model_turn
-    # and turn_checkpoint, keeping the legacy model response byte-for-byte intact.
+    # Keep the legacy response byte-for-byte intact. Only the legacy delivery
+    # seam saves execution context; production persists formal dialogue and status.
+    checkpoint = Jsonb(messages) if save_execution_context else None
 
     with pool.connection() as conn:
         with conn.transaction():
@@ -375,7 +377,7 @@ def _deliver_turn(
                     "UPDATE turns SET status='succeeded',response=%s,assistant_message_id=%s,"
                     "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
                     "WHERE id=%s AND conversation_id=%s",
-                    (Jsonb(result_payload), assistant_id, Jsonb(messages),
+                    (Jsonb(result_payload), assistant_id, checkpoint,
                      result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
 
@@ -387,12 +389,12 @@ def _deliver_turn(
                 conn.execute(
                     "UPDATE turns SET status='failed',response=%s,assistant_message_id=%s,"
                     "error_code=%s,error_message=%s,"
-                    "turn_checkpoint=CASE WHEN %s THEN turn_checkpoint ELSE %s END,"
+                    "turn_checkpoint=COALESCE(%s,turn_checkpoint),"
                     "model_turn=CASE WHEN %s THEN model_turn ELSE %s END "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
                     (Jsonb(result_payload), assistant_id, result.error_code, error_message,
-                     result.preserve_checkpoint, Jsonb(messages), result.preserve_checkpoint, result.model_turn,
+                     checkpoint if not result.preserve_checkpoint else None, result.preserve_checkpoint, result.model_turn,
                      turn_id, conversation_id),
                 )
 
@@ -403,9 +405,9 @@ def _deliver_turn(
                         "completed" if result.status is AgentRunStatus.REPORT else "running"
                     )
                     conn.execute(
-                        "UPDATE investigations SET status=%s,model_context=%s,"
-                        "turn_checkpoint=%s,model_turn=%s WHERE id=%s",
-                        (investigation_status, Jsonb(messages), Jsonb(messages),
+                        "UPDATE investigations SET status=%s,model_context=COALESCE(%s,model_context),"
+                        "turn_checkpoint=COALESCE(%s,turn_checkpoint),model_turn=%s WHERE id=%s",
+                        (investigation_status, checkpoint, checkpoint,
                          result.model_turn, investigation_id),
                     )
                 else:
@@ -420,8 +422,8 @@ def _deliver_turn(
                         "display_name,turn_checkpoint,model_turn) "
                         "VALUES (%s,%s,%s,%s,%s,%s,NULL,NULL,%s,%s,%s,%s,%s)",
                         (investigation_id, conversation_id, turn["user_message_id"],
-                         turn_id, turn_id, uuid4(), investigation_status, Jsonb(messages),
-                         investigation_display_name(content or None, fallback), Jsonb(messages),
+                         turn_id, turn_id, uuid4(), investigation_status, checkpoint if checkpoint is not None else Jsonb([]),
+                         investigation_display_name(content or None, fallback), checkpoint,
                          result.model_turn),
                     )
                     conn.execute(
@@ -445,7 +447,7 @@ def _deliver_turn(
                     "WHERE id=%s AND conversation_id=%s",
                     (investigation_id if is_origin else None,
                      "handed_off" if is_origin else "succeeded", Jsonb(result_payload),
-                     assistant_id, Jsonb(messages), result.model_turn, sensitive_processed, turn_id, conversation_id),
+                     assistant_id, checkpoint, result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
                 conn.execute(
                     "INSERT INTO investigation_turns("
@@ -458,10 +460,11 @@ def _deliver_turn(
                 # to status='handed_off'. The independent relation is enough to
                 # show the failed Turn while keeping Investigation running.
                 investigation_id = active["id"]
-                conn.execute(
-                    "UPDATE investigations SET turn_checkpoint=%s,model_turn=%s WHERE id=%s",
-                    (Jsonb(messages), result.model_turn, investigation_id),
-                )
+                if checkpoint is not None:
+                    conn.execute(
+                        "UPDATE investigations SET turn_checkpoint=%s,model_turn=%s WHERE id=%s",
+                        (checkpoint, result.model_turn, investigation_id),
+                    )
                 conn.execute(
                     "INSERT INTO investigation_turns("
                     "investigation_id,turn_id,conversation_id,result_type) "

@@ -23,9 +23,6 @@ class ConversationHistory:
     saved_summary: dict[str, Any] | None
     referenced_reports: list[dict[str, Any]]
     running_investigation: RunningInvestigationContext | None = None
-    # The existing context read can prove there is no frontier to invalidate
-    # before the first request. Unknown adapters leave the conservative default.
-    recovery_frontier_absent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +47,8 @@ class TurnSegment:
     turn_seq: int
     user: dict[str, Any]
     assistant: dict[str, Any] | None = None
+    input_note: dict[str, Any] | None = None
+    include_user: bool = True
 
 
 @dataclass(frozen=True, slots=True)

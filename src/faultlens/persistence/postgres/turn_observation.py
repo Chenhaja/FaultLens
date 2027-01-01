@@ -3,17 +3,16 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-import json
 import logging
 import threading
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import UUID
 
 from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from faultlens.persistence.postgres.turn_recovery import observation_receipt, observation_selection_matches
+from faultlens.persistence.postgres.turn_gate import observation_selection_matches
 from faultlens.tool_pipeline import ToolWalIdentity
 from faultlens.tools.observation import ObservationDenied, ObservationSnapshot, SnapshotWriteFailed
 
@@ -104,9 +103,11 @@ class PostgresTurnObservation:
             if selected is None:
                 raise ObservationDenied("observation_not_allowed")
 
-    def admit(self) -> None:
+    def admit(self, on_dispatch: Callable[[Any], None] | None = None) -> None:
         """Return only after the current claim/observation transaction commits."""
-        with self.active_transaction():
+        with self.active_transaction() as conn:
+            if on_dispatch is not None:
+                on_dispatch(conn)
             self._mark_admitted(True)
 
 
@@ -154,53 +155,15 @@ class PostgresTurnObservation:
 
     def _write(self, conn: Any, identity: ToolWalIdentity, snapshot: ObservationSnapshot, *, late: bool = False) -> None:
         result = snapshot.result
-        receipt = None
-        authority = None
-        scope = snapshot.source, snapshot.target
-        connection_key = {("loki", "stats"): "loki_stats_connection_id",
-                          ("tempo", "search"): "tempo_search_connection_id"}.get(scope)
-        if snapshot.source == "tempo" and snapshot.target.startswith("trace:"):
-            connection_key = "tempo_trace_connection_id"
-        if (scope == ("prometheus", "query") or connection_key is not None) and snapshot.recovery_arguments is not None:
-            authority = conn.execute(
-                "SELECT recovery_frontier FROM turns WHERE conversation_id=%s AND id=%s",
-                (self.conversation_id, self.turn_id),
-            ).fetchone()["recovery_frontier"]
-            if (connection_key is None or (
-                    isinstance(authority, dict) and authority.get(connection_key) == snapshot.connection_id)):
-                receipt = observation_receipt(authority, self.worker_run_id, self.selected_investigation_id,
-                                              identity, snapshot.recovery_arguments, result)
-        check_round_trip = receipt is not None
-        sql = (
+        conn.execute(
             "INSERT INTO turn_evidence (id,conversation_id,turn_id,model_turn,call_id,source,target,"
             "connection_id,observed_start,observed_end,observed_at,query,step_seconds,"
-            "query_duration_ms,completeness,value,warnings,sensitive_processed,recovery_receipt,acquisition_succeeded) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
-        )
-        stored = conn.execute(
-            sql + (" RETURNING value::text AS value" if check_round_trip else ""),
+            "query_duration_ms,completeness,value,warnings,sensitive_processed,acquisition_succeeded) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (snapshot.id, self.conversation_id, self.turn_id, identity.model_turn, identity.call_id,
              snapshot.source, snapshot.target, snapshot.connection_id, snapshot.start, snapshot.end,
              snapshot.observed_at, snapshot.query, snapshot.step_seconds,
              result["query_duration_ms"], result["completeness"], Jsonb(result["data"]),
-             Jsonb(result["warnings"]), snapshot.sensitive_processed, Jsonb(receipt) if receipt else None,
-             result.get("status") == "success" and not result.get("returned_after_cancel")),
+             Jsonb(result["warnings"]), snapshot.sensitive_processed,
+             result.get("status") == "success" and not late),
         )
-        if check_round_trip:
-            # Read the actual stored payload, not a local approximation of
-            # jsonb number normalization. The evidence stays usable normally
-            # even when its round trip cannot prove an exact recovery result.
-            round_trip = json.loads(stored.fetchone()["value"])
-            if json.dumps(round_trip, sort_keys=True) != json.dumps(result["data"], sort_keys=True):
-                conn.execute("UPDATE turn_evidence SET recovery_receipt=NULL WHERE id=%s", (snapshot.id,))
-                receipt = None
-        if authority is not None:
-            # Bind the evidence commit to the frontier atomically. Retain
-            # only bounded identifiers so a vanished receipt is detectable
-            # without WAL End. Unsupported/oversized results are unproven.
-            ids = authority["committed_evidence_ids"]
-            updated = None
-            if receipt is not None and len(ids) < len(authority["messages"][-1]["tool_calls"]):
-                updated = Jsonb({**authority, "committed_evidence_ids": [*ids, str(snapshot.id)]})
-            conn.execute("UPDATE turns SET recovery_frontier=%s WHERE conversation_id=%s AND id=%s",
-                         (updated, self.conversation_id, self.turn_id))

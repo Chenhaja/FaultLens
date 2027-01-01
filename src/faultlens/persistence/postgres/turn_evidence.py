@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import UUID
 
@@ -47,15 +47,25 @@ class PostgresTurnEvidence:
     claim: PostgresTurnObservation
     retention_seconds: int
 
-    def read(self, evidence_id: UUID, source: str, connection_id: str) -> dict[str, Any] | None:
+    def read(
+        self, evidence_id: UUID, source: str, connection_id: str, *,
+        on_dispatch: Callable[[Any], None] | None = None,
+    ) -> dict[str, Any] | None:
         with self.claim.active_transaction() as conn:
             lock_turn_evidence_availability(conn)
-            row = conn.execute(f"""
-                SELECT e.id,e.source,e.target,e.observed_at,e.observed_start,e.observed_end,e.step_seconds,
-                       e.query_duration_ms,e.executed_at,e.query,e.unit,e.completeness,e.value,e.warnings,
-                       e.sensitive_processed
-                FROM turn_evidence e LEFT JOIN turn_evidence_retired r ON r.id=e.id
+            admitted = conn.execute(f"""
+                SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired r ON r.id=e.id
                 WHERE e.id=%s AND e.source=%s AND e.connection_id=%s AND {_VISIBLE}
+                FOR SHARE OF e
             """, (evidence_id, source, connection_id, self.claim.conversation_id, self.retention_seconds,
                   self.claim.turn_id, self.claim.selected_investigation_id)).fetchone()
+            if admitted is None:
+                return None
+            if on_dispatch is not None:
+                on_dispatch(conn)
+            row = conn.execute("""
+                SELECT id,source,target,observed_at,observed_start,observed_end,step_seconds,
+                       query_duration_ms,executed_at,query,unit,completeness,value,warnings,sensitive_processed
+                FROM turn_evidence WHERE id=%s
+            """, (evidence_id,)).fetchone()
             return dict(row) if row is not None else None

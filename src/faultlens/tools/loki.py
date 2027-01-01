@@ -215,5 +215,4 @@ def _query(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Normali
     }
     return observation.finish(identity, ObservationSnapshot(
         evidence_id, "loki", target, connection_id, query, start, end, result, safe.redaction_count > 0,
-        recovery_arguments=arguments if target == "stats" else None,
     ), safe.redaction_count)

@@ -21,7 +21,7 @@ from faultlens.tool_pipeline import (
     execute_batch,
     is_invalid_arguments_result,
     notify_after_batch,
-    prepare_model_tool_batch,
+    prepare_model_tool_batch, ToolExecutionIdentity, ToolProgressRecorder,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -115,10 +115,12 @@ class AgentRunInput:
     max_model_turns: int = MAX_MODEL_TURNS
     tool_context_factory: ToolContextFactory | None = None
     tool_wal: ToolWalRecorder | None = None
+    tool_finished: ToolProgressRecorder | None = None
     wal_identity_factory: Callable[[int, str], ToolWalIdentity] | None = None
     conversation_id: str = ""
     turn_id: str = ""
     worker_run_id: str | None = None
+    attempt_id: str | None = None
     model_turn_start: int = 0
     recovery_count: int = 0
     recovered_tool_work: bool = False
@@ -150,6 +152,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     model_turn = runtime.model_turn_start
     has_investigation_material = runtime.recovered_tool_work
     ran_non_investigative_tool = False
+    next_step_seq = 0
 
     def run_result(status: AgentRunStatus, **kwargs: Any) -> AgentRunResult:
         return AgentRunResult(status, model_turn=model_turn, **kwargs)
@@ -201,12 +204,16 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         spec["context"] = call.context
                     if runtime.worker_run_id is not None:
                         spec["identity"] = call.identity
+                    if call.execution_identity is not None:
+                        spec["execution_identity"] = call.execution_identity
                     try:
                         result = await execute_tool(spec)
                     except Exception:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
                         return call
+                    finally:
+                        call.dispatched |= spec.get("dispatched") is True
                     if isinstance(result, TemporaryToolResult):
                         # Only metadata flows through Tool Pipeline hooks and WAL.
                         if runtime.stage_temporary_result is not None:
@@ -219,7 +226,15 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 identity = (runtime.wal_identity_factory(model_turn, calls[0].call_id)
                             if runtime.wal_identity_factory is not None
                             else ToolWalIdentity(runtime.conversation_id, runtime.turn_id, model_turn, "", runtime.worker_run_id))
-                # Reuse Pipeline's replayable assistant call representation.
+                assistant_step_seq = next_step_seq
+                next_step_seq += 1 + len(calls)
+                attempt_id, worker_run_id = runtime.attempt_id, runtime.worker_run_id
+
+                def execution_identity(index: int, call_id: str) -> ToolExecutionIdentity:
+                    assert attempt_id is not None and worker_run_id is not None
+                    return ToolExecutionIdentity(runtime.conversation_id, runtime.turn_id, attempt_id, worker_run_id,
+                                                 assistant_step_seq, index, call_id)
+
                 runtime.messages.append({"content": None, **message, "tool_calls": history_calls})
                 if runtime.before_tool_batch is not None:
                     await runtime.before_tool_batch(model_turn, runtime.messages)
@@ -232,6 +247,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     hooks=runtime.tool_hooks,
                     wal=runtime.tool_wal, wal_identity=identity,
                     assistant_content=message.get("content"),
+                    execution_identity=execution_identity if attempt_id is not None and worker_run_id is not None else None,
+                    tool_finished=runtime.tool_finished,
                 )
                 batch_failed = any(call.state is CallState.FAILED for call in batch.calls)
                 for call in batch.calls:
