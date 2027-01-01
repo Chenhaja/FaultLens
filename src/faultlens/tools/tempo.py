@@ -255,5 +255,4 @@ def _observe(call: ToolCall, process: Callable[[Any], tuple[Any, int]]) -> Norma
     }
     return observation.finish(identity, ObservationSnapshot(
         evidence_id, "tempo", target, connection_id, query, start, end, result, safe.redaction_count > 0,
-        recovery_arguments=arguments if call.name in {"tempo_search", "tempo_read_trace"} else None,
     ), safe.redaction_count)

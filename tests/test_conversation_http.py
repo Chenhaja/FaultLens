@@ -862,10 +862,7 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
             "SELECT turn_checkpoint,model_turn FROM turns WHERE id=%s", (turn_id,),
         ).fetchone()
         assert model_turn == 1
-        assert checkpoint[-2:] == [
-            {"role": "user", "content": "第一问"},
-            {"role": "assistant", "content": "模型审计回答"},
-        ]
+        assert checkpoint is None
         assert conn.execute("SELECT id FROM investigations").fetchall() == []
         assert conn.execute("SELECT task_name,args FROM procrastinate_jobs").fetchall() == [
             ("faultlens.answer", {"turn_id": turn_id}),
@@ -1356,24 +1353,22 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness, re
         assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
         assert conn.execute("SELECT result_type FROM investigation_turns WHERE investigation_id=%s AND turn_id=%s",
                             (investigation, turn["id"])).fetchone() == ("handoff",)
-        checkpoint, = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn["id"],)).fetchone()
+        checkpoint, receipt = conn.execute(
+            "SELECT turn_checkpoint,response->'question_receipt' FROM turns WHERE id=%s", (turn["id"],),
+        ).fetchone()
         wal = conn.execute(
-            "SELECT model_turn,call_id,status,result FROM investigation_tool_calls "
-            "WHERE turn_id=%s AND tool_name='ask_user' ORDER BY model_turn", (turn["id"],),
+            "SELECT assistant_step_seq, call_index FROM tool_calls WHERE turn_id=%s AND tool_name='ask_user'", (turn["id"],),
         ).fetchall()
-    receipt = json.loads(checkpoint[-2]["content"])
-    assert checkpoint[-2]["tool_call_id"] == receipt["call_id"] == "same-turn-question"
+    assert checkpoint is None and receipt["call_id"] == "same-turn-question"
     assert receipt["question"] == question
     assert receipt["missing_information_significance"] == "集群范围决定查询目标。"
     UUID(receipt["question_id"])
-    expected = []
     if rejected_arguments is not None:
         rejected = {"status": "failed", "error_code": "invalid_arguments"}
         tool_message, = [item for item in app.calls[1]["body"]["messages"] if item["role"] == "tool"]
         assert tool_message["tool_call_id"] == "rejected-question"
         assert json.loads(tool_message["content"]) == rejected
-        expected.append((1, "rejected-question", "failed", rejected))
-    assert wal == [*expected, (len(app.calls), "same-turn-question", "completed", receipt)]
+    assert wal == [(0 if rejected_arguments is None else 2, 0)]
     assert not app.reply_overflow
 
 
@@ -1874,10 +1869,7 @@ def test_conversation_turn_delivers_report_on_final_round_without_compensation(a
     }]
     assert all(message["references"] == [] for message in history["messages"])
     assert view["evidence"] == view["related_investigations"] == []
-    assert len(view["tool_calls"]) == 29
-    for index, call in enumerate(view["tool_calls"], 1):
-        assert call == {"id": str(UUID(call["id"])), "tool_name": "read_context_message", "model_turn": index,
-                        "call_index": 0, "status": "completed", "result": {}}
+    assert view["tool_calls"] == []  # intent WAL is not a public progress feed
     public = response.text + json.dumps(history, ensure_ascii=False)
     assert all(field not in public for field in ('"tool_call_id"', '"arguments"', '"turn_checkpoint"', '"message_id"'))
     assert all(f'"read-{index}"' not in public for index in range(1, 30))
@@ -1904,10 +1896,7 @@ def test_conversation_turn_delivers_report_on_final_round_without_compensation(a
         model_turn, checkpoint = conn.execute("SELECT model_turn,turn_checkpoint FROM turns WHERE id=%s",
                                              (accepted["id"],)).fetchone()
     assert model_turn == 30
-    assert checkpoint[-2]["role"] == "tool" and checkpoint[-2]["tool_call_id"] == "read-29"
-    assert checkpoint[-1] == {"role": "assistant", "content": report}
-    stored = json.dumps(checkpoint, ensure_ascii=False)
-    assert instruction not in stored and "turn_tool_history" not in stored
+    assert checkpoint is None
 
 
 @pytest.mark.parametrize("compensation_succeeds", [True, False], ids=["handoff", "failed"])
@@ -1951,10 +1940,7 @@ def test_conversation_turn_compensates_once_after_truncated_final_round(app: Har
         model_turn, checkpoint = conn.execute("SELECT model_turn,turn_checkpoint FROM turns WHERE id=%s",
                                              (turn["id"],)).fetchone()
     assert model_turn == 30
-    assert checkpoint[-2]["role"] == "tool" and checkpoint[-2]["tool_call_id"] == "read-29"
-    assert checkpoint[-1] == {"role": "assistant", "content": content}
-    stored = json.dumps(checkpoint, ensure_ascii=False)
-    assert all(text not in stored for text in ("brief handoff", "final investigation report", "截断正文", "截断交接"))
+    assert checkpoint is None
 
 
 def test_conversation_turn_rejects_tool_returned_on_final_round_without_compensation(app: Harness) -> None:
@@ -1989,17 +1975,14 @@ def test_conversation_turn_rejects_tool_returned_on_final_round_without_compensa
     assert app.calls[29]["body"]["tools"] == []
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         wal = conn.execute(
-            "SELECT model_turn,call_id,tool_name,status FROM investigation_tool_calls "
-            "WHERE turn_id=%s ORDER BY model_turn,call_index", (turn["id"],),
+            "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
+            "WHERE turn_id=%s ORDER BY assistant_step_seq,call_index", (turn["id"],),
         ).fetchall()
         model_turn, checkpoint = conn.execute(
             "SELECT model_turn,turn_checkpoint FROM turns WHERE id=%s", (turn["id"],),
         ).fetchone()
-    assert wal == [(index, f"read-{index}", "read_context_message", "completed") for index in range(1, 30)]
-    assert model_turn == 30
-    assert [message["tool_call_id"] for message in checkpoint if message["role"] == "tool"] == [
-        f"read-{index}" for index in range(1, 30)
-    ]
+    assert wal == [(step, 0, "read_context_message") for step in range(0, 58, 2)]
+    assert model_turn == 30 and checkpoint is None
 
 
 @pytest.mark.parametrize("case", ["multiple", "other-tool", "blank-scope"])

@@ -73,6 +73,34 @@ class ToolWalIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolExecutionIdentity:
+    """The Turn-relative execution position shared by intent and progress adapters."""
+
+    conversation_id: str
+    turn_id: str
+    attempt_id: str
+    worker_run_id: str
+    assistant_step_seq: int
+    call_index: int
+    call_id: str = field(repr=False)
+
+
+ToolDispatch = Callable[[ToolExecutionIdentity, str], None]
+
+
+def notify_tool_dispatch(callback: ToolDispatch | None, call: ToolCall) -> None:
+    """Notify an isolated adapter after actual admission and before dispatch."""
+    if callback is None or call.execution_identity is None:
+        return
+    try:
+        callback(call.execution_identity, call.name)
+    except Exception:
+        # Exception messages and call arguments can contain private material.
+        logger.warning("Tool intent persistence failed", extra={"event": "tool_intent_persistence_failed",
+                                                                 "turn_id": call.execution_identity.turn_id})
+
+
+@dataclass(frozen=True, slots=True)
 class ToolWalCallSpec:
     call_id: str
     tool_name: str
@@ -107,6 +135,7 @@ class ToolCall:
     result: Any = None
     error: str | None = None
     identity: ToolWalIdentity | None = None
+    execution_identity: ToolExecutionIdentity | None = None
 
 
 class _MalformedToolArguments(dict[str, str]):
@@ -625,6 +654,7 @@ async def execute_batch(
     registry: ToolRegistry | None = None,
     toolset: ToolSet | None = None,
     assistant_content: str | None = None,
+    execution_identity: Callable[[int, str], ToolExecutionIdentity] | None = None,
 ) -> PipelineResult:
     """Execute one model-response batch, splitting modes and preserving order.
 
@@ -648,6 +678,8 @@ async def execute_batch(
             call_hooks = hooks(call) if callable(hooks) and not isinstance(hooks, ToolCallHooks) else hooks
             async with semaphore:
                 call.identity = _wal_call_identity(wal_identity, call, index) if wal_identity is not None else None
+                if execution_identity is not None:
+                    call.execution_identity = execution_identity(index, call.call_id)
                 await _call_wal(wal, ToolWalEventKind.RUNNING, wal_identity, call)
                 intercepted = await _run_before_hook(call_hooks, call)
                 if not intercepted:

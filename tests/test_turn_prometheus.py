@@ -37,7 +37,6 @@ from test_conversation_http import Harness, app, runtime_items, stream_reply
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_prometheus_http import PrometheusFixture, configure_conversation_metric
 from test_turn_loki_queries import loki
-from test_turn_recovery import _Interrupted, _assembled, _claimed_turn, _replace_owner
 from test_turn_tempo_search import tempo
 
 
@@ -210,13 +209,11 @@ def test_claimed_turn_delivers_rejected_arguments_and_valid_observation_in_model
     assert results[1][1]["data"]["data"] == [{"job": "api", "private_field": "[REDACTED]"}]
     assert results[3][1] == {"status": "failed", "error_code": "invalid_arguments"}
     with delivery_db.connection() as conn:
-        wal = conn.execute("SELECT call_id,status,arguments,result FROM investigation_tool_calls "
+        wal = conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                            "WHERE turn_id=%s ORDER BY call_index", (turn.turn_id,)).fetchall()
         checkpoint = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn.turn_id,)).fetchone()
-    assert [(row["call_id"], row["status"], row["result"]) for row in wal] == [
-        (call_id, "completed" if call_id == "observe" else "failed", outcome) for call_id, outcome in results
-    ]
-    assert wal[1]["arguments"] == SERIES
+    assert wal == [{"assistant_step_seq": 0, "call_index": 1, "tool_name": "prometheus_discover"}]
+    assert checkpoint["turn_checkpoint"] is None
     for payload in (requests[1], wal, checkpoint):
         encoded = json.dumps(payload)
         assert simulated_secret not in encoded and malformed_marker not in encoded
@@ -258,7 +255,7 @@ def test_claimed_turn_rejects_unrecoverable_tool_batches_before_any_execution(
         violation, "invalid_model_response",
     )
     assert len(requests) == 1 and not prometheus.calls
-    assert _row(delivery_db, "SELECT call_id FROM investigation_tool_calls WHERE turn_id=%s", (turn.turn_id,)) is None
+    assert _row(delivery_db, "SELECT call_index FROM tool_calls WHERE turn_id=%s", (turn.turn_id,)) is None
 
 
 def _wait_for_topology(dispatcher):
@@ -463,14 +460,12 @@ def test_claimed_snapshot_write_failure_is_live_only_and_preserves_sibling_repor
         assert conn.execute("SELECT id::text,call_id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)).fetchall() == [
             {"id": retained_id, "call_id": "retained"},
         ]
-        wal = conn.execute("SELECT call_id,result FROM investigation_tool_calls WHERE turn_id=%s ORDER BY model_turn,call_index",
+        wal = conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls WHERE turn_id=%s ORDER BY call_index",
                            (turn.turn_id,)).fetchall()
         checkpoint = conn.execute("SELECT turn_checkpoint,recovery_frontier FROM turns WHERE id=%s", (turn.turn_id,)).fetchone()
         assert conn.execute("SELECT id FROM service_mapping_versions").fetchone() is None
-    durable = wal[0]["result"]
-    assert wal[0]["call_id"] == "transient" and durable["persistence"] == "not_persisted"
-    assert durable["evidence_ids"] == [] and durable["reloadable"] is False and not durable.get("data")
-    assert dict(_tool_results(checkpoint["turn_checkpoint"]))["transient"] == durable
+    assert [row["call_index"] for row in wal] == [0, 1]
+    assert checkpoint["turn_checkpoint"] is None
     api_settings = SimpleNamespace(
         dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture", origins=("http://testserver",),
         model_key="", sensitive_secrets=(), sensitive_fields=(), sensitive_patterns=(),
@@ -507,12 +502,7 @@ def test_claimed_transient_snapshot_cannot_cross_lost_admission(delivery_db, pro
         return _batch(("transient", "prometheus_discover", LABELS))
 
     turn = _claimed(delivery_db, complete, prometheus_url=prometheus.url)
-    recorder = turn.tool_wal
-
-    async def lose_admission_after_tool_end(event):
-        await recorder(event)
-        if event.kind is not ToolWalEventKind.END:
-            return
+    def lose_admission_after_tool_end(_identity, _batch):
         if loss == "cancellation":
             assert cancel_turn(delivery_db, UUID(turn.conversation_id), UUID(turn.turn_id))["status"] == "cancelling"
         else:
@@ -530,7 +520,7 @@ def test_claimed_transient_snapshot_cannot_cross_lost_admission(delivery_db, pro
                     conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s",
                                  (investigation_id, turn.conversation_id))
 
-    turn.tool_wal = lose_admission_after_tool_end
+    turn.bind_after_batch = lambda _selected: lose_admission_after_tool_end
     if loss == "cancellation":
         with pytest.raises(ModelFailure, match="context_cancelled"):
             asyncio.run(run_turn(turn))
@@ -539,8 +529,8 @@ def test_claimed_transient_snapshot_cannot_cross_lost_admission(delivery_db, pro
             asyncio.run(run_turn(turn))
     else:
         assert asyncio.run(run_turn(turn)).error_code == "observation_not_allowed"
-    wal = _row(delivery_db, "SELECT result FROM investigation_tool_calls WHERE turn_id=%s", (turn.turn_id,))
-    assert wal["result"]["persistence"] == "not_persisted" and marker not in json.dumps(wal)
+    wal = _row(delivery_db, "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls WHERE turn_id=%s", (turn.turn_id,))
+    assert wal == {"assistant_step_seq": 0, "call_index": 0, "tool_name": "prometheus_discover"}
     assert len(requests) == 1 and prometheus.calls == [LABELS_PATH]
 
 
@@ -585,89 +575,6 @@ def test_claimed_temporary_snapshot_can_reach_the_final_no_tools_request(deliver
     assert prometheus.calls == [LABELS_PATH]
 
 
-def test_claimed_recovery_reuses_only_snapshot_failure_metadata_without_reread(delivery_db, prometheus, evidence_tokenizer):
-    marker = "not-reloadable-fixture-metric"
-    prometheus.payload = {"status": "success", "data": {"resultType": "vector", "result": [
-        {"metric": {"job": marker}, "value": [1700000000, "1"]},
-    ]}}
-    _reject_evidence_insert(delivery_db)
-    claim = _claimed_turn(delivery_db, None, model_turn=0)
-
-    async def initial(_settings, messages, *, tools):
-        return _batch(("transient", "prometheus_query", {"mode": "instant", "query": "up"}))
-
-    original = _assembled(delivery_db, claim, evidence_tokenizer, initial,
-                          prometheus_url=prometheus.url, prometheus_bearer_token=None)
-    recorder = original.tool_wal
-
-    async def stop_after_durable_tool_end(event):
-        await recorder(event)
-        if event.kind is ToolWalEventKind.END:
-            raise _Interrupted
-
-    original.tool_wal = stop_after_durable_tool_end
-    with pytest.raises(_Interrupted):
-        asyncio.run(run_turn(original))
-    frontier = _row(delivery_db, "SELECT recovery_frontier FROM turns WHERE id=%s", (original.turn_id,))["recovery_frontier"]
-    assert frontier["committed_evidence_ids"] == [] and marker not in json.dumps(frontier)
-
-    async def complete(_settings, messages, *, tools):
-        (call_id, observed), = _tool_results(messages)
-        assert call_id == "transient" and observed["persistence"] == "not_persisted"
-        assert observed["evidence_ids"] == [] and not observed.get("data") and marker not in json.dumps(messages)
-        return REPORT
-
-    replacement = _assembled(delivery_db, _replace_owner(delivery_db, claim), evidence_tokenizer, complete,
-                             recovering=True, prometheus_url=prometheus.url, prometheus_bearer_token=None)
-    assert asyncio.run(run_turn(replacement)).status is AgentRunStatus.REPORT
-    assert prometheus.calls == ["/api/v1/query?query=up"]
-
-
-def test_claimed_recovery_does_not_resume_after_snapshot_commit_outcome_unknown(
-    delivery_db, prometheus, evidence_tokenizer,
-):
-    with delivery_db.connection() as conn:
-        conn.execute("""
-            CREATE FUNCTION fixture_unknown_snapshot_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN RAISE EXCEPTION 'fixture unknown commit outcome' USING ERRCODE = '40003'; END $$
-        """)
-        conn.execute("""
-            CREATE CONSTRAINT TRIGGER fixture_unknown_snapshot_commit AFTER INSERT ON turn_evidence
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_unknown_snapshot_commit()
-        """)
-
-    claim = _claimed_turn(delivery_db, None, model_turn=0)
-
-    async def initial(_settings, messages, *, tools):
-        return _batch(("metric", "prometheus_query", {"mode": "instant", "query": "up"}))
-
-    original = _assembled(delivery_db, claim, evidence_tokenizer, initial, prometheus_url=prometheus.url)
-    recorder = original.tool_wal
-
-    async def stop_after_durable_tool_end(event):
-        await recorder(event)
-        if event.kind is ToolWalEventKind.END:
-            assert event.result == {"status": "failed", "error_code": "tool_execution_failed"}
-            raise _Interrupted
-
-    original.tool_wal = stop_after_durable_tool_end
-    with pytest.raises(_Interrupted):
-        asyncio.run(run_turn(original))
-    assert prometheus.calls == ["/api/v1/query?query=up"]
-
-    async def forbidden_model(*args, **kwargs):
-        pytest.fail("recovery promoted a fatal infrastructure failure to a model-visible tool result")
-
-    replacement = _assembled(delivery_db, _replace_owner(delivery_db, claim), evidence_tokenizer, forbidden_model,
-                             recovering=True, prometheus_url=prometheus.url)
-    result = asyncio.run(run_turn(replacement))
-    assert result.error_code == "turn_recovery_unproven"
-    assert prometheus.calls == ["/api/v1/query?query=up"]
-    recovered, = history(delivery_db, claim[0])["turns"]
-    assert recovered["id"] == claim[1] and recovered["status"] == "failed"
-    assert recovered["assistant_message_id"] is None and recovered["investigation_id"] is None
-
-
 def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(delivery_db, prometheus):
     prometheus.payload = {"status": "success", "data": [
         {"service_name": "checkout", "job": "raw-series-marker"},
@@ -704,10 +611,7 @@ def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(de
     assert detail["report"] == REPORT["choices"][0]["message"]["content"]
     card, = detail["evidence"]
     assert str(card["id"]) == evidence_id and card["target"] == "series" and card["available"]
-    call, = detail["tool_calls"]
-    assert isinstance(call["id"], UUID)
-    assert call == {"id": call["id"], "tool_name": "prometheus_discover", "model_turn": 1,
-                    "call_index": 0, "status": "completed", "result": {}}
+    assert detail["tool_calls"] == []
     assert "raw-series-marker" not in json.dumps(detail, default=str)
     assert prometheus.calls == ["/api/v1/series?start=1700000000.000&end=1700000060.000&match%5B%5D=%7Bjob%3D%22api%22%7D"]
     assert mappings == [
@@ -780,7 +684,7 @@ def test_claimed_prometheus_retries_one_disconnect_under_the_same_logical_call(
             "observed_at,step_seconds FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,),
         ).fetchall()
         wal = conn.execute(
-            "SELECT model_turn,call_id,tool_name,status,result FROM investigation_tool_calls WHERE turn_id=%s",
+            "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls WHERE turn_id=%s",
             (turn.turn_id,),
         ).fetchall()
     query = target == "query"
@@ -791,8 +695,7 @@ def test_claimed_prometheus_retries_one_disconnect_under_the_same_logical_call(
         "observed_end": datetime.fromisoformat(QUERY["end"]) if query else None,
         "observed_at": None, "step_seconds": 15 if query else None,
     }]
-    assert wal == [{"model_turn": 1, "call_id": "observe", "tool_name": tool,
-                    "status": "completed", "result": observed}]
+    assert wal == [{"assistant_step_seq": 0, "call_index": 0, "tool_name": tool}]
 
 
 @pytest.mark.parametrize(("responses", "requests_made", "code"), [
@@ -1041,9 +944,7 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
         root = f"/api/investigations/{turn['investigation_id']}"
         detail = client.get(root)
         assert detail.status_code == 200 and detail.json()["status"] == "completed" and detail.json()["report"] == report
-        assert [(call["tool_name"], call["status"]) for call in detail.json()["tool_calls"]] == [
-            (failed_tool, "failed"), (sibling_tool, "completed"),
-        ]
+        assert detail.json()["tool_calls"] == []
         index = client.get(f"{root}/evidence")
         assert index.status_code == 200 and index.json()["evidence"] == detail.json()["evidence"]
         card, = index.json()["evidence"]
@@ -1059,128 +960,6 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
         assert prometheus.calls == ["/api/v1/series?match%5B%5D=%7Bjob%3D%22api%22%7D"]
         assert tempo.calls == ([("/api/search/tags", {})] if failed_source == "tempo" else [])
         assert len(requests) == 2
-
-
-@pytest.mark.parametrize("source_status", [None, 403, 503], ids=["disconnect", "forbidden", "unavailable"])
-def test_worker_recovery_spends_one_prometheus_request_on_the_unfinished_batch(
-    delivery_db, monkeypatch, evidence_tokenizer, prometheus, source_status,
-):
-    origin = "http://testserver"
-    settings = Settings(
-        dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture-password",
-        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="stub-only",
-        thinking="disabled", allow_egress=True, origins=(origin,), model_timeout=5,
-        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
-        max_output_tokens=128, model_context_tokens=8320, token_reserve=32, token_counter=evidence_tokenizer,
-        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
-        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
-        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
-        prometheus_url=prometheus.url, prometheus_timeout=2, prometheus_bearer_token="fixture-source-token",
-    )
-    monkeypatch.setattr(Settings, "load", lambda: settings)
-    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
-    sample = {"status": "success", "data": {"resultType": "vector", "result": [
-        {"metric": {"job": "api"}, "value": [1700000000, "1"]},
-    ]}}
-
-    def source_reply():
-        if len(prometheus.calls) == 2:
-            return None if source_status is None else (source_status, {})
-        return 200, sample  # An unintended retry would appear to acquire evidence.
-
-    prometheus.reply = source_reply
-    batch = _batch(*((name, "prometheus_query", {"query": name, "mode": "instant"})
-                     for name in ("saved", "refresh", "bounded")))
-    replies = iter((batch, REPORT))
-    model_requests = []
-
-    def model_stub(request):
-        assert str(request.url) == settings.model_url
-        model_requests.append(json.loads(request.content))
-        return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                              stream=httpx.ByteStream(stream_reply(next(replies))))
-
-    async_client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
-        transport=httpx.MockTransport(model_stub), **kwargs,
-    ))
-
-    assemble = worker.assemble_claimed_turn
-
-    def serial_batch(**kwargs):
-        turn = assemble(**kwargs)
-        # Simulate exit before either unfinished sibling can dispatch.
-        turn.tool_execution_mode = lambda _: ExecutionMode.SERIAL
-        return turn
-
-    monkeypatch.setattr(worker, "assemble_claimed_turn", serial_batch)
-    wal = bootstrap.record_tool_wal
-    interrupted = []
-
-    def interrupt_before_end(pool, event, *, attempt_id):
-        if event.kind is ToolWalEventKind.END:
-            assert event.identity.call_id == "saved"
-            interrupted.append((UUID(event.identity.worker_run_id), event.result))
-            raise _Interrupted
-        wal(pool, event, attempt_id=attempt_id)
-
-    monkeypatch.setattr(bootstrap, "record_tool_wal", interrupt_before_end)
-
-    async def one_queue_job(queue, **_):
-        # Keep the production queue task and claims, without a native Worker process.
-        queue_worker = await queue.job_manager.register_worker()
-        job = await queue.job_manager.fetch_job(["conversations"], queue_worker)
-        assert job is not None
-        await queue.tasks[job.task_name](SimpleNamespace(job=job), **job.task_kwargs)
-        await queue.job_manager.finish_job(job, Status.SUCCEEDED, delete_job=False)
-
-    monkeypatch.setattr(App, "run_worker_async", one_queue_job)
-
-    async def recover():
-        with pytest.raises(_Interrupted):
-            await worker.run()
-        (exited, _), = interrupted
-        assert prometheus.calls == ["/api/v1/query?query=saved"] and len(model_requests) == 1
-        with delivery_db.connection() as conn:
-            # Supply exit proof that would normally come from the native supervisor.
-            conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=74 WHERE id=%s", (exited,))
-        await supervisor.reconcile(settings, delivery_db, exited)
-        monkeypatch.setattr(bootstrap, "record_tool_wal", wal)
-        await worker.run()
-
-    with TestClient(create_app(), base_url=origin, headers={"Origin": origin}) as client:
-        client.auth = (settings.auth_user, settings.auth_password)
-        created = client.post("/api/conversations")
-        assert created.status_code == 201
-        url = f"/api/conversations/{created.json()['id']}"
-        accepted = client.post(f"{url}/messages", json={
-            "content": "Inspect the available metrics", "submission_id": str(uuid4()),
-        })
-        assert accepted.status_code == 202 and accepted.json()["status"] == "queued"
-        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
-            runner.run(asyncio.wait_for(recover(), timeout=20))
-
-        assert prometheus.calls == ["/api/v1/query?query=saved", "/api/v1/query?query=refresh"]
-        assert prometheus.authorizations == ["Bearer fixture-source-token"] * 2
-        assert len(model_requests) == 2
-        _, saved = interrupted[0]
-        assert _tool_results(model_requests[1]["messages"]) == [
-            ("saved", saved),
-            ("refresh", {"status": "failed", "error_code": "prometheus_http_error", "requeried": False,
-                         "evidence_ids": [], "recovery_observation": "new"}),
-            ("bounded", {"status": "unknown", "error_code": "tool_outcome_unknown"}),
-        ]
-        response = client.get(url)
-        assert response.status_code == 200
-        turn, = response.json()["turns"]
-        assert (turn["id"], turn["result_type"]) == (accepted.json()["id"], "report")
-        assert [m["content"] for m in response.json()["messages"] if m["role"] == "assistant"] == [
-            REPORT["choices"][0]["message"]["content"],
-        ]
-        evidence = client.get(f"/api/investigations/{turn['investigation_id']}/evidence")
-        assert evidence.status_code == 200
-        card, = evidence.json()["evidence"]
-        assert [card["id"]] == saved["evidence_ids"] and card["available"]
 
 
 def test_worker_api_delivers_discovery_with_one_retry_and_no_history_requery(app: Harness, prometheus):
@@ -1219,9 +998,9 @@ def test_worker_api_delivers_discovery_with_one_retry_and_no_history_requery(app
                             "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn_id)).fetchall() == [
             (evidence_id, "prometheus", 1, "discover", observed["data"], True),
         ]
-        assert conn.execute("SELECT call_id,status,result FROM investigation_tool_calls "
+        assert conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                             "WHERE turn_id=%s ORDER BY call_index", (turn_id,)).fetchall() == [
-            ("bad-target", "failed", failed), ("discover", "completed", observed),
+            (0, 1, "prometheus_discover"),
         ]
     detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
     assert detail.status_code == 200 and detail.json()["report"] == REPORT["choices"][0]["message"]["content"]

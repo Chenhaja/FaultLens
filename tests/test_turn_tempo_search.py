@@ -437,8 +437,8 @@ def test_claimed_turn_commits_tempo_search_before_delivering_the_normalized_resu
         "observed_end": datetime.fromisoformat(SEARCH["end"]), "model_turn": 1, "call_id": "search",
         "completeness": "partial", "value": observed["data"],
     }
-    assert _row(delivery_db, "SELECT status,result FROM investigation_tool_calls WHERE turn_id=%s", (turn.turn_id,)) == {
-        "status": "completed", "result": observed,
+    assert _row(delivery_db, "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls WHERE turn_id=%s", (turn.turn_id,)) == {
+        "assistant_step_seq": 0, "call_index": 0, "tool_name": "tempo_search",
     }
 
 
@@ -619,8 +619,8 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
             conn.execute("""
                 CREATE FUNCTION fail_observation_wal() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN RAISE EXCEPTION 'fixture WAL unavailable'; END $$;
-                CREATE TRIGGER fail_observation_wal BEFORE INSERT ON investigation_tool_calls
-                FOR EACH ROW WHEN (NEW.turn_id IS NOT NULL) EXECUTE FUNCTION fail_observation_wal();
+                CREATE TRIGGER fail_observation_wal BEFORE INSERT ON tool_calls
+                FOR EACH ROW EXECUTE FUNCTION fail_observation_wal();
             """)
     app.worker()
     app.wait_for_worker_startup(timeout=30)
@@ -647,15 +647,15 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
                             "WHERE turn_id=%s AND call_id='search'", (turn_id,)).fetchall() == [
             (evidence_id, observed["data"], True),
         ]
-        receipts = conn.execute("SELECT call_id,status,result FROM investigation_tool_calls "
+        receipts = conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                                 "WHERE turn_id=%s ORDER BY call_index", (turn_id,)).fetchall()
-        assert receipts == ([] if wal_failure else [("invalid", "failed", failed), ("search", "completed", observed)])
+        assert receipts == ([] if wal_failure else [(0, 1, "tempo_search")])
         if wal_failure:
-            assert "tool WAL event persistence failed (start)" in app.log_text()
+            assert "tool_intent_persistence_failed" in app.log_text()
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
-    _assert_public_timeline(detail.json(), [] if wal_failure else [("tempo_search", "failed"), ("tempo_search", "completed")])
+    _assert_public_timeline(detail.json(), [])
     _assert_public_evidence(app, detail_url, detail.json(), {evidence_id: ("search", observed["data"]["data"])})
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
@@ -772,7 +772,7 @@ def test_worker_publishes_committed_batch_while_topology_write_is_delayed(
                 root = f"/api/investigations/{turn['investigation_id']}"
                 detail = client.get(root)
                 assert detail.status_code == 200 and detail.json()["report"] == REPORT
-                _assert_public_timeline(detail.json(), [("tempo_read_trace", "completed"), ("tempo_discover", "completed")])
+                _assert_public_timeline(detail.json(), [])
                 assert len(requests) == 2
                 results = _observations((requests[1]["messages"], None))
                 assert [(call, result["status"]) for call, result in results] == [("trace", "success"), ("sibling", "success")]
@@ -868,7 +868,7 @@ def test_native_worker_topology_write_failure_does_not_interrupt_committed_obser
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url).json()
     assert detail["report"] == REPORT
-    _assert_public_timeline(detail, [("tempo_read_trace", "failed"), ("tempo_read_trace", "completed")])
+    _assert_public_timeline(detail, [])
     _assert_public_evidence(app, detail_url, detail, {evidence_id: ("trace", sample[1]["data"]["data"])})
     assert tempo.calls == [("/api/traces/trace-1", {})] and len(app.calls) == 2
 
@@ -909,16 +909,12 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_e
             ("tag_values:service.name", discovery["evidence_ids"][0], discovery["data"]),
             ("trace:trace-1", trace["evidence_ids"][0], trace["data"]),
         ]
-        assert conn.execute("SELECT call_id,status,result FROM investigation_tool_calls WHERE turn_id=%s ORDER BY call_index",
-                            (turn["id"],)).fetchall() == [
-            (call_id, "failed" if call_id == "invalid" else "completed", result) for call_id, result in results
-        ]
+        assert conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls WHERE turn_id=%s ORDER BY call_index",
+                            (turn["id"],)).fetchall() == [(0, 1, "tempo_discover"), (0, 2, "tempo_read_trace")]
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
-    _assert_public_timeline(detail.json(), [
-        ("tempo_read_trace", "failed"), ("tempo_discover", "completed"), ("tempo_read_trace", "completed"),
-    ])
+    _assert_public_timeline(detail.json(), [])
     _assert_public_evidence(app, detail_url, detail.json(), {
         discovery["evidence_ids"][0]: ("tag_values", discovery["data"]["data"]),
         trace["evidence_ids"][0]: ("trace", trace["data"]["data"]),

@@ -25,10 +25,9 @@ def claim_queued_turn(
         _lock_turn_conversation(conn, turn_id)
         row = conn.execute(
             "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
-            "WHERE id=%s AND job_id=%s AND status='queued' "
+            "WHERE id=%s AND job_id=%s AND status='queued' AND recovery_frontier IS NULL "
             "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL "
-            "AND reconciled_at IS NULL) RETURNING conversation_id,recovery_count,"
-            "recovery_frontier IS NOT NULL AS recovering",
+            "AND reconciled_at IS NULL) RETURNING conversation_id",
             (attempt_id, worker_run_id, turn_id, job_id, worker_run_id),
         ).fetchone()
         return dict(row) if row is not None else None
@@ -159,3 +158,21 @@ class PostgresTurnGate:
                 raise RuntimeError("处理记录缺失")
             status: str = turn["status"]
             yield status
+
+
+def observation_selection_matches(
+    conn: Any, conversation_id: UUID, active_investigation_id: UUID | None, selected_investigation_id: UUID | None,
+) -> bool:
+    """Caller holds the conversation and Turn locks; a terminal pointer is not a selection."""
+    current = conn.execute(
+        "SELECT id,status,job_id,EXISTS (SELECT 1 FROM investigation_turns it "
+        "WHERE it.conversation_id=i.conversation_id AND it.investigation_id=i.id "
+        "AND it.turn_id=i.source_turn_id) AS canonical "
+        "FROM investigations i WHERE conversation_id=%s "
+        "AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE OF i",
+        (conversation_id,),
+    ).fetchone()
+    if selected_investigation_id is None:
+        return current is None
+    return (current is not None and current["id"] == active_investigation_id == selected_investigation_id
+            and current["status"] == "running" and current["job_id"] is None and current["canonical"])

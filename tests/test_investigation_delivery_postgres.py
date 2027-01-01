@@ -741,22 +741,21 @@ def test_worker_keeps_control_receipts_scoped_to_their_conversation_turn(deliver
                         "SELECT task_name,args->>'turn_id' AS turn_id FROM procrastinate_jobs ORDER BY id"
                     ).fetchall() == [{"task_name": "faultlens.answer", "turn_id": turn["id"]}
                                      for turn in (foreign, first, next_turn, fresh)]
-                    ask = conn.execute(
-                        "SELECT w.result,t.response->'question_receipt' AS delivered_receipt "
-                        "FROM investigation_tool_calls w JOIN turns t ON w.turn_id=t.id "
-                        "WHERE w.turn_id=%s AND w.model_turn=1 AND w.call_id='clarify' AND w.status='completed'",
-                        (first["id"],),
-                    ).fetchone()
-                    assert ask["result"] == ask["delivered_receipt"]
-                    assert ask["result"] == {"status": "question", "call_id": "clarify", "question": assistant["content"],
-                                             "missing_information_significance": "Limits the scope", "question_id": ask["result"]["question_id"]}
-                    UUID(ask["result"]["question_id"])
+                    delivered = conn.execute(
+                        "SELECT response->'question_receipt' AS receipt FROM turns WHERE id=%s", (first["id"],),
+                    ).fetchone()["receipt"]
+                    assert delivered == {"status": "question", "call_id": "clarify", "question": assistant["content"],
+                                         "missing_information_significance": "Limits the scope", "question_id": delivered["question_id"]}
+                    UUID(delivered["question_id"])
                     wal = conn.execute(
-                        "SELECT call_id,status,result FROM investigation_tool_calls "
-                        "WHERE turn_id=%s AND model_turn=1 ORDER BY call_index", (next_turn["id"],),
+                        "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
+                        "WHERE turn_id=ANY(%s) ORDER BY intended_at,call_index",
+                        ([UUID(first["id"]), UUID(next_turn["id"])],),
                     ).fetchall()
-                    assert [(row["call_id"], row["result"]) for row in wal] == tool_results
-                    assert [row["status"] for row in wal] == ["completed", "failed", "completed", "completed"]
+                    assert sorted((row["assistant_step_seq"], row["call_index"], row["tool_name"]) for row in wal) == sorted([
+                        (0, 0, "ask_user"), (0, 2, "read_context_message"), (0, 3, "submit_service_mapping"),
+                        *([(5, 0, "ask_user")] if terminal == "cancelled" else []),
+                    ])
                     saved = conn.execute(
                         "SELECT m.status,m.uncertainty,r.selected_investigation_id::text AS selected "
                         "FROM turn_service_mapping_receipts r JOIN service_mapping_versions m ON m.id=r.mapping_id "

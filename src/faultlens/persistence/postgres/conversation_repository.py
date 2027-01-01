@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from faultlens.context.input_note import render_input_note
 from faultlens.investigation_title import investigation_display_name
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory, RunningInvestigationContext
 from faultlens.persistence.postgres.reference_reports import CANONICAL_REPORT_JOIN
@@ -39,14 +40,35 @@ class PostgresConversationRepository:
             # report from model input so a rebuilt summary cannot acquire it
             # as a source again. Other dialogue is unchanged, even if equal.
             rows = conn.execute("""
-                SELECT m.id,m.role,m.content
-                FROM messages m LEFT JOIN canonical_report_retirements retired
-                  ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
-                WHERE m.conversation_id=%s AND retired.report_id IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
-                      AND s.turn_id IS NOT NULL AND s.status<>'included'
-                ) ORDER BY m.seq
-            """, (self.conversation_id,)).fetchall()
+                WITH visible_messages AS (
+                    SELECT m.id,m.role,m.content,m.seq FROM messages m
+                    LEFT JOIN canonical_report_retirements retired
+                      ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
+                    WHERE m.conversation_id=%(conversation)s AND retired.report_id IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
+                          AND s.turn_id IS NOT NULL AND s.status<>'included'
+                    )
+                ), deliverable_attempts AS (
+                    SELECT t.id,t.user_message_id,t.assistant_message_id,t.attempt_number,t.input_note,
+                           row_number() OVER (PARTITION BY t.user_message_id ORDER BY t.attempt_number) AS input_rank,
+                           max(answer.seq) OVER (PARTITION BY t.user_message_id ORDER BY t.attempt_number
+                                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous_answer_seq
+                    FROM turns t LEFT JOIN messages answer ON answer.id=t.assistant_message_id
+                    WHERE t.conversation_id=%(conversation)s AND (t.id=%(turn)s OR t.assistant_message_id IS NOT NULL)
+                )
+                SELECT id,role,content,input_note FROM (
+                    SELECT m.id::text,m.role,m.content,first.input_note,m.seq,0 AS attempt_number
+                    FROM visible_messages m LEFT JOIN deliverable_attempts first
+                      ON first.user_message_id=m.id AND first.input_rank=1 AND m.role='user'
+                    WHERE m.role<>'user' OR first.id IS NOT NULL OR NOT EXISTS (
+                        SELECT 1 FROM turns t WHERE t.user_message_id=m.id AND t.status IN ('cancelled','interrupted')
+                    )
+                    UNION ALL
+                    SELECT t.id::text,'user','',t.input_note,coalesce(t.previous_answer_seq,m.seq),t.attempt_number
+                    FROM deliverable_attempts t JOIN visible_messages m ON m.id=t.user_message_id
+                    WHERE t.input_rank>1 AND t.input_note IS NOT NULL
+                ) segments ORDER BY seq,attempt_number
+            """, {"conversation": self.conversation_id, "turn": self.turn_id}).fetchall()
             # Compacted prose is indivisible. Ignore only summaries with known
             # retired inputs and reconstruct from the safe formal history above.
             summary = conn.execute("""
@@ -54,12 +76,9 @@ class PostgresConversationRepository:
                     SELECT 1 FROM canonical_report_retirements retired WHERE retired.conversation_id=c.id
                     AND ((c.context_summary->'source_message_ids') ? retired.report_id::text
                          OR c.context_summary->>'retired_through_message_id'=retired.report_id::text)
-                ) THEN NULL ELSE c.context_summary END AS context_summary,
-                EXISTS (SELECT 1 FROM turns t WHERE t.conversation_id=c.id AND t.id=%s
-                        AND t.attempt_id=%s AND t.worker_run_id=%s AND t.status='running'
-                        AND t.recovery_frontier IS NULL) AS recovery_frontier_absent
+                ) THEN NULL ELSE c.context_summary END AS context_summary
                 FROM conversations c WHERE c.id=%s
-            """, (self.turn_id, self.attempt_id, self.worker_run_id, self.conversation_id)).fetchone()
+            """, (self.conversation_id,)).fetchone()
             if summary is None:
                 raise RuntimeError("处理所属会话缺失")
             referenced = conn.execute(f"""
@@ -74,7 +93,8 @@ class PostgresConversationRepository:
                 ORDER BY x.investigation_id
             """, (self.turn_id, self.conversation_id)).fetchall()
         return ConversationHistory(
-            [{"id": str(row["id"]), "role": row["role"], "content": row["content"]} for row in rows],
+            [{"id": str(row["id"]), "role": row["role"],
+              "content": render_input_note(row["content"], row["input_note"])} for row in rows],
             summary["context_summary"],
             [{
                 "message_id": str(row["message_id"]), "investigation_id": str(row["investigation_id"]),
@@ -85,7 +105,6 @@ class PostgresConversationRepository:
                 "completeness": row["completeness"],
                 "observed_at": row["observed_at"].isoformat() if row["observed_at"] else None,
             } for row in evidence]) if running is not None else None,
-            recovery_frontier_absent=summary["recovery_frontier_absent"],
         )
 
     async def deliver(
@@ -97,6 +116,7 @@ class PostgresConversationRepository:
             deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
             owner=(self.attempt_id, self.worker_run_id), summary=summary,
             sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+            save_execution_context=False,
         )
 
 
@@ -123,6 +143,7 @@ def deliver_turn(
     messages: list[dict[str, Any]], result: AgentRunResult, *,
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
+    save_execution_context: bool = True,
 ) -> UUID | None:
     """Atomically persist one Turn and any Investigation materialization.
 
@@ -136,7 +157,7 @@ def deliver_turn(
     content = result.assistant_content if result.assistant_content.strip() else ""
     if result.status is AgentRunStatus.FAILED:
         content = ""
-    # The notice belongs to the conversation and checkpoint, not a model response.
+    # The notice belongs to the conversation, not a model response.
     legacy_response = (
         dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
     )
@@ -150,8 +171,9 @@ def deliver_turn(
     delivery_metadata = result.delivery_metadata
     if result.question_receipt is not None:
         result_payload["question_receipt"] = result.question_receipt
-    # Delivery metadata is persisted through turns.status/error_code/model_turn
-    # and turn_checkpoint, keeping the legacy model response byte-for-byte intact.
+    # Keep the legacy response byte-for-byte intact. Only the legacy delivery
+    # seam saves execution context; production persists formal dialogue and status.
+    checkpoint = Jsonb(messages) if save_execution_context else None
 
     with pool.connection() as conn:
         with conn.transaction():
@@ -254,7 +276,7 @@ def deliver_turn(
                     "UPDATE turns SET status='succeeded',response=%s,assistant_message_id=%s,"
                     "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
                     "WHERE id=%s AND conversation_id=%s",
-                    (Jsonb(result_payload), assistant_id, Jsonb(messages),
+                    (Jsonb(result_payload), assistant_id, checkpoint,
                      result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
 
@@ -266,12 +288,12 @@ def deliver_turn(
                 conn.execute(
                     "UPDATE turns SET status='failed',response=%s,assistant_message_id=%s,"
                     "error_code=%s,error_message=%s,"
-                    "turn_checkpoint=CASE WHEN %s THEN turn_checkpoint ELSE %s END,"
+                    "turn_checkpoint=COALESCE(%s,turn_checkpoint),"
                     "model_turn=CASE WHEN %s THEN model_turn ELSE %s END "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
                     (Jsonb(result_payload), assistant_id, result.error_code, error_message,
-                     result.preserve_checkpoint, Jsonb(messages), result.preserve_checkpoint, result.model_turn,
+                     checkpoint if not result.preserve_checkpoint else None, result.preserve_checkpoint, result.model_turn,
                      turn_id, conversation_id),
                 )
 
@@ -282,9 +304,9 @@ def deliver_turn(
                         "completed" if result.status is AgentRunStatus.REPORT else "running"
                     )
                     conn.execute(
-                        "UPDATE investigations SET status=%s,model_context=%s,"
-                        "turn_checkpoint=%s,model_turn=%s WHERE id=%s",
-                        (investigation_status, Jsonb(messages), Jsonb(messages),
+                        "UPDATE investigations SET status=%s,model_context=COALESCE(%s,model_context),"
+                        "turn_checkpoint=COALESCE(%s,turn_checkpoint),model_turn=%s WHERE id=%s",
+                        (investigation_status, checkpoint, checkpoint,
                          result.model_turn, investigation_id),
                     )
                 else:
@@ -299,8 +321,8 @@ def deliver_turn(
                         "display_name,turn_checkpoint,model_turn) "
                         "VALUES (%s,%s,%s,%s,%s,%s,NULL,NULL,%s,%s,%s,%s,%s)",
                         (investigation_id, conversation_id, turn["user_message_id"],
-                         turn_id, turn_id, uuid4(), investigation_status, Jsonb(messages),
-                         investigation_display_name(content or None, fallback), Jsonb(messages),
+                         turn_id, turn_id, uuid4(), investigation_status, checkpoint if checkpoint is not None else Jsonb([]),
+                         investigation_display_name(content or None, fallback), checkpoint,
                          result.model_turn),
                     )
                     conn.execute(
@@ -324,7 +346,7 @@ def deliver_turn(
                     "WHERE id=%s AND conversation_id=%s",
                     (investigation_id if is_origin else None,
                      "handed_off" if is_origin else "succeeded", Jsonb(result_payload),
-                     assistant_id, Jsonb(messages), result.model_turn, sensitive_processed, turn_id, conversation_id),
+                     assistant_id, checkpoint, result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
                 conn.execute(
                     "INSERT INTO investigation_turns("
@@ -337,10 +359,11 @@ def deliver_turn(
                 # to status='handed_off'. The independent relation is enough to
                 # show the failed Turn while keeping Investigation running.
                 investigation_id = active["id"]
-                conn.execute(
-                    "UPDATE investigations SET turn_checkpoint=%s,model_turn=%s WHERE id=%s",
-                    (Jsonb(messages), result.model_turn, investigation_id),
-                )
+                if checkpoint is not None:
+                    conn.execute(
+                        "UPDATE investigations SET turn_checkpoint=%s,model_turn=%s WHERE id=%s",
+                        (checkpoint, result.model_turn, investigation_id),
+                    )
                 conn.execute(
                     "INSERT INTO investigation_turns("
                     "investigation_id,turn_id,conversation_id,result_type) "

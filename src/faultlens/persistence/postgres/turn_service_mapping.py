@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID
 
 from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evidence_availability
@@ -28,7 +28,8 @@ class PostgresTurnServiceMapping:
     evidence_retention_seconds: int
 
     def settle(
-        self, identity: ToolWalIdentity, arguments: Any, connection_id: str | None, rejection: str | None,
+        self, identity: ToolWalIdentity, arguments: Any, connection_id: str | None, rejection: str | None, *,
+        on_dispatch: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         owner = self.owner
         if (identity.conversation_id, identity.turn_id, identity.worker_run_id) != (
@@ -57,7 +58,7 @@ class PostgresTurnServiceMapping:
             mapping_id = None
             if rejection is None:
                 assert connection_id is not None
-                mapping_id, rejection = self._append(conn, identity, arguments, connection_id)
+                mapping_id, rejection = self._append(conn, identity, arguments, connection_id, on_dispatch=on_dispatch)
             conn.execute(
                 "INSERT INTO turn_service_mapping_receipts "
                 "(conversation_id,turn_id,model_turn,call_id,selected_investigation_id,inputs_digest,mapping_id,error_code) "
@@ -67,7 +68,8 @@ class PostgresTurnServiceMapping:
             return _receipt(mapping_id, arguments.get("status"), rejection)
 
     def _append(
-        self, conn: Any, identity: ToolWalIdentity, arguments: dict[str, str], connection_id: str,
+        self, conn: Any, identity: ToolWalIdentity, arguments: dict[str, str], connection_id: str, *,
+        on_dispatch: Callable[[Any], None] | None,
     ) -> tuple[UUID | None, str | None]:
         source, identifier, status = arguments["source"], arguments["query_identifier"], arguments["status"]
         evidence_id = evidence_turn_id = None
@@ -82,6 +84,8 @@ class PostgresTurnServiceMapping:
         elif status == "verified":
             return None, "service_mapping_evidence_unavailable"
 
+        if on_dispatch is not None:
+            on_dispatch(conn)
         mapping_id = insert_mapping_version(
             conn, service=arguments["service"], source=source, connection_id=connection_id,
             scope=None, query_identifier=identifier, status=status, evidence_id=evidence_id,

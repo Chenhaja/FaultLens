@@ -23,11 +23,11 @@ from psycopg_pool import ConnectionPool
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.logging import configure_logging
-from faultlens.persistence.postgres.turn_recovery import stage_interrupted_turn
 from faultlens.queue import create_conversation_queue
 
 logger = logging.getLogger("faultlens.supervisor")
 _RETIREMENT_CODE = "legacy_investigation_retired"
+_INTERRUPTION = "执行进程已确认退出，本轮未交付回答，不会自动继续。"
 
 
 def register_worker(pool: ConnectionPool[Any]) -> UUID:
@@ -126,6 +126,7 @@ async def _retire_before_start(settings: Settings, pool: ConnectionPool[Any]) ->
     queue, _ = create_conversation_queue(settings)
     async with queue.open_async():
         await _retire_investigations(pool, queue)
+        await _retire_staged_turns(pool, queue)
 
 
 async def _reconcile_evaluator_investigations(pool: ConnectionPool[Any], queue: App, run_id: UUID) -> None:
@@ -163,6 +164,79 @@ async def _reconcile_evaluator_investigations(pool: ConnectionPool[Any], queue: 
         )
 
 
+async def _retire_staged_turns(pool: ConnectionPool[Any], queue: App) -> None:
+    """Settle formerly started Turns queued by a prior version; never wake a replay."""
+    # The legacy staging write clears both owners but keeps the frontier and
+    # the proven dead worker ID. A genuine unstarted queue retry has no frontier.
+    with pool.connection() as conn:
+        conn.execute("""
+            SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id
+            JOIN worker_runs w ON w.id=t.recovered_run_id
+            WHERE t.status='queued' AND t.recovery_frontier IS NOT NULL AND w.exited_at IS NOT NULL
+            ORDER BY c.id FOR UPDATE OF c
+        """).fetchall()
+        conn.execute("""
+            UPDATE turns t SET status='interrupted',error_code='execution_interrupted',error_message=%s
+            FROM worker_runs w WHERE t.recovered_run_id=w.id AND w.exited_at IS NOT NULL
+                AND t.status='queued' AND t.recovery_frontier IS NOT NULL
+        """, (_INTERRUPTION,))
+        # Also catch a retry of cleanup after business settlement and before ACK.
+        retired = {row["job_id"] for row in conn.execute("""
+            SELECT t.job_id FROM turns t JOIN worker_runs w ON w.id=t.recovered_run_id
+            WHERE t.status='interrupted' AND t.worker_run_id IS NULL AND w.exited_at IS NOT NULL
+        """).fetchall()}
+    if retired:
+        for job in await queue.job_manager.list_jobs_async(queue="conversations", status="todo"):
+            if job.id in retired:
+                await queue.job_manager.finish_job(job, Status.FAILED, delete_job=False)
+
+
+async def _reconcile_conversation_jobs(pool: ConnectionPool[Any], queue: App, run_id: UUID) -> int:
+    doing = list(await queue.job_manager.list_jobs_async(queue="conversations", status="doing"))
+    for job in doing:
+        with pool.connection() as conn:
+            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.job_id=%s FOR UPDATE OF c", (job.id,)).fetchone()
+            turn = conn.execute(
+                "SELECT id,status,worker_run_id,recovery_count,recovered_run_id,"
+                "recovery_frontier IS NOT NULL AS staged FROM turns WHERE job_id=%s FOR UPDATE", (job.id,),
+            ).fetchone()
+            if turn is not None and turn["worker_run_id"] not in (None, run_id):
+                raise ValueError("队列任务不属于已退出执行者")
+            requeue = False
+            if turn is not None:
+                status = turn["status"]
+                if status == "queued" and turn["staged"]:
+                    proof = conn.execute("SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NOT NULL", (turn["recovered_run_id"],)).fetchone()
+                    if proof is None:
+                        raise ValueError("旧轮次缺少原执行者退出证明")
+                    conn.execute("UPDATE turns SET status='interrupted',error_code='execution_interrupted',error_message=%s WHERE id=%s", (_INTERRUPTION, turn["id"]))
+                elif status == "queued":
+                    # This Turn was never started. Retain the bounded retry of
+                    # its queue delivery, not a retry of business execution.
+                    requeue = turn["recovery_count"] == 0 or turn["recovered_run_id"] == run_id
+                    if requeue:
+                        conn.execute("UPDATE turns SET recovery_count=1,recovered_run_id=%s WHERE id=%s AND recovery_count=0", (run_id, turn["id"]))
+                    else:
+                        conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',error_message='执行进程已确认退出，未开始处理，队列重领次数已耗尽' WHERE id=%s", (turn["id"],))
+                elif status == "running" and turn["worker_run_id"] == run_id:
+                    conn.execute("UPDATE turns SET status='interrupted',error_code='execution_interrupted',error_message=%s WHERE id=%s", (_INTERRUPTION, turn["id"]))
+                elif status == "cancelling" and turn["worker_run_id"] == run_id:
+                    conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s", (turn["id"],))
+        if requeue:
+            await queue.job_manager.retry_job(job)
+        else:
+            # A delivered result survives the gap before the native ACK.
+            state = Status.SUCCEEDED if turn is None or turn["status"] in {"succeeded", "handed_off"} else Status.FAILED
+            await queue.job_manager.finish_job(job, state, delete_job=False)
+    # A native ACK may precede process exit (e.g. a fenced stale attempt).
+    # Match only the dead worker's owned in-flight Turns, even without a doing job.
+    with pool.connection() as conn:
+        conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.worker_run_id=%s AND t.status IN ('running','cancelling') ORDER BY c.id FOR UPDATE OF c", (run_id,)).fetchall()
+        conn.execute("UPDATE turns SET status='cancelled' WHERE worker_run_id=%s AND status='cancelling'", (run_id,))
+        conn.execute("UPDATE turns SET status='interrupted',error_code='execution_interrupted',error_message=%s WHERE worker_run_id=%s AND status='running'", (_INTERRUPTION, run_id))
+    return len(doing)
+
+
 async def reconcile(settings: Settings, pool: ConnectionPool[Any], run_id: UUID, *, evaluator: bool = False) -> None:
     """按持久退出证明有限收敛业务与原生队列，重复唤醒不重复生成。
 
@@ -187,43 +261,19 @@ async def reconcile(settings: Settings, pool: ConnectionPool[Any], run_id: UUID,
                     return
                 # 全队列排他门禁贯穿领取前窗口，因此本队列所有 doing 都属于已退出者。
                 # 不读取/猜测内部表，不依赖 worker 心跳；由官方列表和完成/重试 API 清理。
-            doing = list(await queue.job_manager.list_jobs_async(queue="conversations", status="doing"))
-            for job in doing:
-                with pool.connection() as conn:
-                    turn = conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.job_id=%s FOR UPDATE OF c", (job.id,)).fetchone()
-                    turn = conn.execute("SELECT id,status,worker_run_id,recovery_count,recovered_run_id FROM turns WHERE job_id=%s FOR UPDATE", (job.id,)).fetchone()
-                    if turn is not None and turn["worker_run_id"] not in (None, run_id):
-                        raise ValueError("队列任务不属于已退出执行者")
-                    requeue = turn is not None and turn["status"] == "queued" and (
-                        turn["recovery_count"] == 0 or turn["recovered_run_id"] == run_id
-                    )
-                    if requeue:
-                        conn.execute("UPDATE turns SET recovery_count=1,recovered_run_id=%s WHERE id=%s", (run_id, turn["id"]))
-                    elif turn is not None and job.id is not None and stage_interrupted_turn(conn, job.id, run_id):
-                        requeue = True
-                    elif turn is not None:
-                        conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND status='cancelling' AND worker_run_id=%s", (turn["id"], run_id))
-                        conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',error_message='执行进程已确认退出，未保存完整回答，不能自动重新生成' WHERE id=%s AND status IN ('running','queued')", (turn["id"],))
-                if requeue:
-                    await queue.job_manager.retry_job(job)
-                else:
-                    # A delivered report or handoff is already terminal, even without the queue ACK.
-                    state = Status.SUCCEEDED if turn is None or turn["status"] in {"succeeded", "handed_off"} else Status.FAILED
-                    await queue.job_manager.finish_job(job, state, delete_job=False)
+            count = 0
             if evaluator:
                 await _reconcile_evaluator_investigations(pool, queue, run_id)
             else:
+                count = await _reconcile_conversation_jobs(pool, queue, run_id)
+                await _retire_staged_turns(pool, queue)
                 await _retire_investigations(pool, queue)
-            # 原生 Worker 可能在业务提交前已将 job 标为 failed/todo；同样不能留下 running。
             with pool.connection() as conn:
-                conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.worker_run_id=%s AND t.status IN ('running','cancelling') ORDER BY c.id FOR UPDATE OF c", (run_id,)).fetchall()
-                conn.execute("UPDATE turns SET status='cancelled' WHERE worker_run_id=%s AND status='cancelling'", (run_id,))
-                conn.execute("UPDATE turns SET status='failed',error_code='execution_interrupted',error_message='执行进程已确认退出，缺少可靠续接位置' WHERE worker_run_id=%s AND status='running'", (run_id,))
                 conn.execute("UPDATE worker_runs SET reconciled_at=clock_timestamp() WHERE id=%s AND exited_at IS NOT NULL", (run_id,))
     except Exception:
         logger.exception("退出执行清理失败，禁止启动替代执行者", extra={"event": "worker_recovery_failed", "worker_run_id": str(run_id)})
         raise
-    logger.info("退出执行清理完成", extra={"event": "worker_recovery_completed", "worker_run_id": str(run_id), "count": len(doing)})
+    logger.info("退出执行清理完成", extra={"event": "worker_recovery_completed", "worker_run_id": str(run_id), "count": count})
 
 
 def supervise(command: Sequence[str] | None = None, *, evaluator: bool = False) -> int:

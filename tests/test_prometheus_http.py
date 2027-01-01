@@ -111,25 +111,8 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
                     BEGIN RAISE EXCEPTION 'fixture WAL unavailable'; END $$
                 """)
                 conn.execute("""
-                    CREATE TRIGGER reject_turn_wal BEFORE INSERT ON investigation_tool_calls
-                    FOR EACH ROW WHEN (NEW.turn_id IS NOT NULL) EXECUTE FUNCTION reject_turn_wal()
-                """)
-            else:
-                conn.execute("CREATE TABLE fixture_wal_changes (seq serial, call_id text, status text)")
-                conn.execute("""
-                    CREATE FUNCTION audit_turn_wal() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF NEW.status='completed' AND NOT EXISTS (
-                            SELECT 1 FROM turn_evidence WHERE conversation_id=NEW.conversation_id
-                              AND turn_id=NEW.turn_id AND model_turn=NEW.model_turn AND call_id=NEW.call_id
-                        ) THEN RAISE EXCEPTION 'WAL End preceded evidence'; END IF;
-                        INSERT INTO fixture_wal_changes(call_id,status) VALUES (NEW.call_id,NEW.status);
-                        RETURN NEW;
-                    END $$
-                """)
-                conn.execute("""
-                    CREATE TRIGGER audit_turn_wal AFTER INSERT OR UPDATE ON investigation_tool_calls
-                    FOR EACH ROW WHEN (NEW.turn_id IS NOT NULL) EXECUTE FUNCTION audit_turn_wal()
+                    CREATE TRIGGER reject_turn_wal BEFORE INSERT ON tool_calls
+                    FOR EACH ROW EXECUTE FUNCTION reject_turn_wal()
                 """)
         app.worker()
         conversation = app.create()
@@ -165,11 +148,7 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert app.client.get(f"{root}/evidence").json()["evidence"] == [card]
         snapshot = app.client.get(f"{root}/evidence/{evidence_id}")
         assert snapshot.status_code == 200 and snapshot.json()["value"]["data"]["result"] == [sample]
-        calls = detail.json()["tool_calls"]
-        assert len(calls) == (0 if wal_failure else 2)
-        for index, (call, status) in enumerate(zip(calls, ("failed", "completed"))):
-            assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
-                            "call_index": index, "status": status, "result": {}}
+        assert detail.json()["tool_calls"] == []
         assert "metric-one" not in detail.text + snapshot.text
         assert all(secret not in detail.text + snapshot.text + json.dumps(history) + app.log_text()
                    for secret in (private_label, source_token, "fixture field value"))
@@ -180,19 +159,12 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
                 "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn["id"]),
             ).fetchall() == [(evidence_id, "prometheus", 1, "metric-one", "up", payload["data"], True)]
             records = conn.execute(
-                "SELECT model_turn,call_index,call_id,status,result FROM investigation_tool_calls "
+                "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                 "WHERE conversation_id=%s AND turn_id=%s ORDER BY call_index", (conversation, turn["id"]),
             ).fetchall()
+            assert records == ([] if wal_failure else [(0, 1, "prometheus_query")])
             if wal_failure:
-                assert not records
-                assert "tool WAL event persistence failed (start)" in app.log_text()
-            else:
-                assert records == [(1, 0, "invalid-metric", "failed", failed),
-                                   (1, 1, "metric-one", "completed", payload)]
-                changes = conn.execute("SELECT call_id,status FROM fixture_wal_changes ORDER BY seq").fetchall()
-                assert changes[:2] == [("invalid-metric", "pending"), ("metric-one", "pending")]
-                for call_id, outcome in (("invalid-metric", "failed"), ("metric-one", "completed")):
-                    assert [state for name, state in changes if name == call_id] == ["pending", "running", outcome]
+                assert "tool_intent_persistence_failed" in app.log_text()
         # Repeated public history/detail reads must not run a query or a model.
         assert app.history(conversation) == history
         assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
@@ -363,16 +335,9 @@ main()
         if fence == "cancel":
             assert app.history(conversation, "cancelled")["turns"][0]["id"] == turn_id
         assert upstream.calls == [] and len(app.calls) == 1 and not app.reply_overflow
-        if fence == "owner":
-            deadline = time.monotonic() + 10
-            while "tool WAL event persistence failed (end)" not in app.log_text():
-                assert time.monotonic() < deadline, app.log_text()
-                time.sleep(0.025)
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == []
-            if fence == "owner":
-                assert conn.execute("SELECT status,result FROM investigation_tool_calls WHERE turn_id=%s",
-                                    (turn_id,)).fetchall() == [("running", None)]
+            assert conn.execute("SELECT call_index FROM tool_calls WHERE turn_id=%s", (turn_id,)).fetchall() == []
     finally:
         upstream.close()
 
@@ -653,28 +618,18 @@ def test_conversation_series_discovery_pages_preserve_durable_evidence(app: Harn
                 "SELECT id,value FROM turn_evidence WHERE conversation_id=%s AND turn_id=%s",
                 (conversation, turn["id"]),
             ).fetchall()
-            tool_rows = conn.execute(
-                "SELECT call_id,tool_name,arguments,result FROM investigation_tool_calls "
-                "WHERE conversation_id=%s AND turn_id=%s ORDER BY model_turn",
+            intents = conn.execute(
+                "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
+                "WHERE conversation_id=%s AND turn_id=%s ORDER BY assistant_step_seq,call_index",
                 (conversation, turn["id"]),
             ).fetchall()
-            context = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn["id"],)).fetchone()[0]
+            context, = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn["id"],)).fetchone()
         assert len(evidence_rows) == 1
         assert str(evidence_rows[0][0]) == observed["evidence_id"]
         assert evidence_rows[0][1]["data"] == series
-        assert [row[1] for row in tool_rows] == ["prometheus_discover", "prometheus_read_evidence", "prometheus_read_evidence"]
-        discovery_result = tool_rows[0][3]
-        assert discovery_result["data"] == evidence_rows[0][1]
-        assert discovery_result["data"]["data"] == series
-        assert discovery_result["evidence_ids"] == [observed["evidence_id"]]
-        assert tool_rows[1][3] == observed["first"]
-        assert tool_rows[2][3] == observed["second"]
-        assert "cursor" not in tool_rows[1][2]
-        assert tool_rows[2][2]["cursor"] == observed["first"]["next_cursor"]
-        durable_results = {message["tool_call_id"]: json.loads(message["content"]) for message in context if message.get("role") == "tool"}
-        for call_id, _, _, result in tool_rows:
-            assert durable_results[call_id] == result
-            assert durable_results[call_id].get("kind") != "evidence_reference"
+        assert intents == [(0, 0, "prometheus_discover"), (2, 0, "prometheus_read_evidence"),
+                           (4, 0, "prometheus_read_evidence")]
+        assert context is None
         snapshot = app.client.get(f"/api/investigations/{identifier}/evidence/{observed['evidence_id']}")
         assert snapshot.status_code == 200 and snapshot.json()["value"]["data"] == series
         assert len(fixture.calls) == 1 and len(app.calls) == 4

@@ -31,7 +31,6 @@ class ObservationSnapshot:
     sensitive_processed: bool
     observed_at: datetime | None = None
     step_seconds: float | None = None
-    recovery_arguments: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

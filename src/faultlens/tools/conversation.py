@@ -9,16 +9,18 @@ from uuid import UUID
 from faultlens.model import ModelFailure
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING
 from faultlens.tool_pipeline import (
-    BoundToolPipeline, CallState, Executor, ToolBatchRejected, ToolCall, invalid_arguments_result, normalize_tool_result,
+    BoundToolPipeline, CallState, Executor, ToolBatchRejected, ToolCall, invalid_arguments_result,
+    normalize_tool_result,
 )
 from faultlens.tool_registry import CONVERSATION_TOOLSET, ExecutionMode, ToolRegistry
 
 
 class ConversationTools:
     def __init__(
-        self, registry: ToolRegistry, read_message: Callable[[UUID, int], dict[str, Any]],
+        self, registry: ToolRegistry, read_message: Callable[[ToolCall, UUID, int], dict[str, Any]],
         process: Callable[[Any], tuple[Any, int]], observation_tools: Mapping[str, Executor],
         submit_mapping: Executor | None = None,
+        dispatch_question: Callable[[ToolCall], Any] | None = None,
     ) -> None:
         self._process = process
         self._observation_tools = frozenset(observation_tools)
@@ -29,6 +31,8 @@ class ConversationTools:
             # explanation is a domain rejection, never a question receipt.
             if any(not value.strip() for value in call.arguments.values()):
                 return invalid_arguments_result()
+            if dispatch_question is not None:
+                return await asyncio.to_thread(dispatch_question, call)
             return registry.get("ask_user").executor(call.arguments, call.call_id)
 
         async def read_context_message(call: ToolCall) -> Any:
@@ -39,7 +43,7 @@ class ConversationTools:
                 return {"message_id": arguments["message_id"], "status": "unavailable"}
             if not 0 <= arguments["offset"] <= 2**63 - 1:
                 return {"status": "rejected", "error_code": "invalid_message_offset"}
-            return await asyncio.to_thread(read_message, source, arguments["offset"])
+            return await asyncio.to_thread(read_message, call, source, arguments["offset"])
 
         # A protected tool needs an explicit scoped executor, never a binding
         # to the global declaration's legacy executor or to retained history.
@@ -68,7 +72,8 @@ class ConversationTools:
 
     async def execute(self, call: dict[str, Any]) -> tuple[Any, int]:
         prepared = ToolCall(call["id"], call["name"], call["arguments"],
-                            context=call.get("context"), identity=call.get("identity"))
+                            context=call.get("context"), identity=call.get("identity"),
+                            execution_identity=call.get("execution_identity"))
         admitted = await self._pipeline.execute(prepared)
         if admitted.state is CallState.FAILED:
             if admitted.result["error_code"] == "invalid_arguments":
