@@ -12,12 +12,11 @@ from uuid import UUID
 from faultlens.context.request import ConversationContextPreparer
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
-from faultlens.persistence.contracts.turn_supplements import TurnSupplements
 from faultlens.recovery import (
     ReadOnlyReplay, RecoveryCall, RecoveryDecision, RecoveryFenceLost, RecoveryFrontierWriter, RecoveryRefused,
     RecoverySnapshot, RecoverySource, encode_result, plan_recovery,
 )
-from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, NormalModelDirective, react_loop
+from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.safety import SensitiveFailure
 from faultlens.tool_pipeline import (
     AfterBatch, TemporaryToolResult, ToolCall, ToolContextFactory, ToolWalIdentity, ToolWalRecorder,
@@ -25,7 +24,6 @@ from faultlens.tool_pipeline import (
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
-from .supplements import SupplementWindow
 
 
 _NO_PROGRESS_RESULT = object()
@@ -88,8 +86,6 @@ class ClaimedTurnInput:
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
     record_turn_progress: Callable[[str, Any], None] | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
-    supplements: TurnSupplements | None = None
-    prepare_supplement_message: Callable[[str], tuple[dict[str, Any], int]] | None = None
 
 
 async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
@@ -106,8 +102,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         frontier_may_exist = False
         frontier = None
 
-    async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *,
-                       model_turn: int | None = None, final_round: bool = False) -> dict[str, Any] | None:
+    async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
         nonlocal frontier_may_exist
         if frontier is not None and frontier_may_exist:
             try:
@@ -123,19 +118,12 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         def request() -> Coroutine[Any, Any, dict[str, Any]]:
             if accepted_snapshot is not None and turn.check_recovery_model_admission is not None:
                 turn.check_recovery_model_admission(accepted_snapshot)
-            request_messages = (supplements.request(model_turn, messages, final_round=final_round)
-                                if model_turn is not None and supplements is not None else messages)
-            return turn.model(request_messages, tools)
+            return turn.model(messages, tools)
 
         return await call_until_stopped(turn.gate, request, turn.settle_cancel)
 
     running = history.running_investigation
     selected_investigation_id = running.investigation_id if running is not None else None
-    supplements = (
-        SupplementWindow(turn.supplements, selected_investigation_id, turn.prepare_supplement_message)
-        if (not recovering and turn.recovery_count == 0 and selected_investigation_id is not None
-            and turn.supplements is not None and turn.prepare_supplement_message is not None) else None
-    )
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
     async def no_recovery_summary(_messages: list[dict[str, Any]]) -> None:
         raise ModelFailure("turn_recovery_unproven")
@@ -155,35 +143,14 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     # This bounded proof cannot establish which overlay the model already saw.
     has_historical_topology = prepared is not None and prepared.has_historical_topology
 
-    async def prepared_response(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *,
-                                model_turn: int | None = None, final_round: bool = False) -> dict[str, Any]:
+    async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
         nonlocal sensitive_processed
-        response = await complete(messages, tools, model_turn=model_turn, final_round=final_round)
+        response = await complete(messages, tools)
         if response is None:
             raise ModelFailure("context_cancelled")
         response, output_count = turn.prepare_response(response, tools)
         sensitive_processed = sensitive_processed or output_count > 0
         return response
-
-    async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
-        return await prepared_response(messages, tools)
-
-    async def normal_model_call(model_turn: int, request: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
-                                final_round: bool) -> dict[str, Any] | NormalModelDirective:
-        nonlocal sensitive_processed
-        assert supplements is not None
-        response = await supplements.validate_normal_response(
-            prepared_response(request, tools, model_turn=model_turn, final_round=final_round),
-            messages, final_round=final_round,
-        )
-        sensitive_processed = sensitive_processed or supplements.sensitive_processed
-        return response
-
-    async def compensation_model_call(request: list[dict[str, Any]],
-                                      tools: list[dict[str, Any]] | None) -> dict[str, Any]:
-        assert supplements is not None
-        await supplements.before_handoff()
-        return await model_call(request, tools)
 
     async def record_frontier(model_turn: int, messages: list[dict[str, Any]]) -> None:
         nonlocal frontier_may_exist
@@ -260,9 +227,8 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
 
     return TurnInput(
         run=AgentRunInput(
-            messages, compensation_model_call if supplements is not None else model_call,
+            messages, model_call,
             tools=prepared.tools if prepared is not None else [], execute_tool=execute_tool,
-            normal_model_call=normal_model_call if supplements is not None else None,
             conversation_id=turn.conversation_id, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
             recovery_count=turn.recovery_count,
             tool_context_factory=tool_context, tool_wal=turn.tool_wal,

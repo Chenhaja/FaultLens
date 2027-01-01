@@ -16,7 +16,6 @@ from faultlens.context.evidence_request import (
     EvidenceRef, TemporaryEvidence, project_available_evidence, project_evidence_request,
 )
 from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
-from faultlens.context.supplement_request import supplement_message
 from faultlens.conversations import read_context_message
 from faultlens.investigations import TURN_PROGRESS_PENDING, record_turn_progress as persist_turn_progress
 from faultlens.harness import ClaimedTurnInput
@@ -30,7 +29,6 @@ from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
-from faultlens.persistence.postgres.turn_supplements import PostgresTurnSupplements
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
 from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
@@ -342,9 +340,4 @@ def assemble_claimed_turn(
         check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
         stage_temporary_result=temporary.stage,
-        supplements=PostgresTurnSupplements(
-            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
-            lambda: gate.admission_connection,
-        ) if not recovering else None,
-        prepare_supplement_message=partial(supplement_message, policy),
     )

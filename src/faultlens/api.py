@@ -88,7 +88,7 @@ class MessageInput(BaseModel):
     reference_ids: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=20)
     investigation_id: Annotated[UUID, Field(strict=False)] | None = None
     question_id: str | None = Field(default=None, min_length=1, max_length=64)
-    supplement_turn_id: Annotated[UUID, Field(strict=False)] | None = None
+    supplement_turn_id: Annotated[UUID, Field(strict=False, description="Historical receipt replay only")] | None = None
 
 
 class InvestigationInput(BaseModel):
@@ -625,8 +625,7 @@ def create_app() -> FastAPI:
         if body.investigation_id is not None or body.question_id is not None:
             fingerprint_input += f"\\0{body.investigation_id}\\0{body.question_id}"
         if body.supplement_turn_id is not None:
-            # Domain-separate exact Turn submissions; keep unassociated and legacy digests unchanged.
-            # The literal NUL prefix cannot occur in a validated message body.
+            # Only replay an exact historical receipt; preserve the original wire digest.
             fingerprint_input = f"\x00supplement_turn:{body.supplement_turn_id}\x00{body.content}"
         return conversations.submit(
             request.app.state.pool, task, conversation_id, content, body.submission_id,

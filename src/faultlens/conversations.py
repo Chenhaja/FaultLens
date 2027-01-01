@@ -13,7 +13,6 @@ from faultlens.persistence.postgres.reference_reports import (
     CANONICAL_REPORT_JOIN, lock_report_reference_submission, selectable_reports,
 )
 from faultlens.persistence.postgres.turn_gate import request_turn_cancel
-from faultlens.persistence.postgres.turn_supplements import accept_supplement
 from faultlens.realtime import cursor, scope_snapshot
 
 
@@ -139,29 +138,8 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
                     turn["report_id"] = result["retired_report_id"]
                     turn["report_unavailable_reason"] = result["report_unavailable_reason"]
         active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE id=(SELECT active_investigation_id FROM conversations WHERE id=%s)", (conversation_id,)).fetchone()
-        # Only a live, exactly owned canonical window can accept a fresh input.
-        # This is a snapshot hint; POST still checks admission under its own locks.
-        availability = conn.execute("""
-            SELECT win.turn_id FROM turn_supplement_windows win
-            JOIN conversations c ON c.id=win.conversation_id AND c.active_investigation_id=win.investigation_id
-            JOIN investigations i ON i.conversation_id=c.id AND i.id=win.investigation_id
-            JOIN investigation_turns it ON it.conversation_id=c.id AND it.investigation_id=i.id
-                                        AND it.turn_id=i.source_turn_id
-            JOIN turns t ON t.conversation_id=c.id AND t.id=win.turn_id
-                        AND t.attempt_id=win.attempt_id AND t.worker_run_id=win.worker_run_id
-            JOIN worker_runs w ON w.id=t.worker_run_id
-            WHERE c.id=%s AND i.status='running' AND i.job_id IS NULL AND t.status='running'
-              AND w.exited_at IS NULL AND w.reconciled_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM investigation_supplements s
-                  WHERE s.conversation_id=c.id AND s.turn_id=win.turn_id
-                    AND s.status IN ('pending', 'in_flight')
-              )
-        """, (conversation_id,)).fetchone()
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements,
-                "active_investigation": active_investigation, "can_submit_supplement": availability is not None,
-                "supplement_turn_id": availability["turn_id"] if availability is not None else None,
-                "cursor": cursor(scope)}
+                "active_investigation": active_investigation, "cursor": cursor(scope)}
 
 
 def eligible_reference_ids(conn: Any, reference_ids: list[UUID]) -> set[UUID]:
@@ -314,7 +292,7 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
     turn_id, message_id = uuid4(), uuid4()
     with pool.connection() as conn:
         with conn.transaction():
-            row = conn.execute("SELECT next_seq,active_investigation_id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
+            row = conn.execute("SELECT next_seq FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "会话不存在")
             previous = _retransmission(conn, conversation_id, submission_id, fingerprint)
@@ -327,16 +305,8 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                 return _supplement_receipt(receipt["user_message_id"], receipt["investigation_id"], receipt["turn_id"])
             if investigation_id is not None or question_id is not None:
                 raise HTTPException(410, "旧调查已停止执行。输入未发送，请保留草稿并作为普通会话消息发送。")
-            active_id = row["active_investigation_id"]
-            if active_id is not None and not reference_ids:
-                supplement_turn = accept_supplement(
-                    conn, conversation_id, active_id, message_id=message_id, submission_id=submission_id,
-                    fingerprint=fingerprint, content=content, seq=row["next_seq"], expected_turn_id=supplement_turn_id,
-                )
-                if supplement_turn is not None:
-                    return _supplement_receipt(message_id, active_id, supplement_turn)
             if supplement_turn_id is not None:
-                raise HTTPException(409, "原轮次暂不可接纳此补充；输入未发送，草稿已保留。")
+                raise HTTPException(410, "本轮不再接收调查补充。输入未发送，请保留草稿并作为普通会话消息发送。")
             _check_gate(conn, conversation_id)
             refs = list(dict.fromkeys(reference_ids or []))
             if refs:

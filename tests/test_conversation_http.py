@@ -2151,7 +2151,7 @@ def test_message_without_open_investigation_is_ordinary_turn(app: Harness) -> No
 def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness) -> None:
     """A native handoff uses ordinary message admission, not an investigation job or supplement."""
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
-                   FAULTLENS_MAX_CONTEXT_BYTES="8192")
+                   FAULTLENS_MAX_CONTEXT_BYTES="8192", FAULTLENS_MODEL_TIMEOUT_SECONDS="12")
     app.start()
     conversation = app.create()
     opening = "调查服务发布后变慢的原因"
@@ -2178,19 +2178,41 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     read = {"id": "continuation-read", "type": "function", "function": {
         "name": "read_context_message", "arguments": json.dumps({"message_id": origin["user_message_id"], "offset": 0}),
     }}
-    app.replies = [
-        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [read]}}]},
-        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
-    ]
+    continuation_started = threading.Event()
+    release_continuation = threading.Event()
+
+    def blocked_read(_request):
+        continuation_started.set()
+        assert release_continuation.wait(timeout=10)
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [read]}}]}
+
+    app.replies = [blocked_read, {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": report,
+    }}]}]
     identity = str(uuid4())
     response = app.send(conversation, followup, identity)
     assert response.status_code == 202, response.text
     accepted = response.json()
     assert accepted["status"] == "queued" and accepted["id"] != origin["id"]
-    assert app.send(conversation, followup, identity).json() == accepted
-    assert app.send(conversation, "冲突内容", identity).status_code == 409
+    stale = {"content": "拒收草稿", "submission_id": str(uuid4()), "supplement_turn_id": accepted["id"]}
+    try:
+        assert continuation_started.wait(timeout=10), app.log_text()
+        running = app.history(conversation, "running")
+        assert app.send(conversation, "拒收草稿").status_code == 409
+        assert app.client.post(f"/api/conversations/{conversation}/messages", json=stale).status_code == 410
+        assert app.send(conversation, followup, identity).json() == accepted
+        assert app.send(conversation, "冲突内容", identity).status_code == 409
+        assert app.history(conversation) == running
+        assert [(message["role"], message["content"]) for message in running["messages"]] == [
+            ("user", opening), ("assistant", question), ("user", followup),
+        ]
+        assert "can_submit_supplement" not in running and "supplement_turn_id" not in running
+    finally:
+        release_continuation.set()
 
     history = app.history(conversation, "succeeded")
+    assert app.client.post(f"/api/conversations/{conversation}/messages", json=stale).status_code == 410
+    assert app.history(conversation) == history
     detail_response = app.client.get(f"/api/investigations/{investigation_id}")
     assert detail_response.status_code == 200, detail_response.text
     detail = detail_response.json()
