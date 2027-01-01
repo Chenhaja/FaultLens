@@ -10,6 +10,7 @@ from psycopg_pool import ConnectionPool
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
 from faultlens.investigation_title import investigation_display_name as _display_name
 from faultlens.persistence.postgres.reference_reports import CANONICAL_ORIGIN_JOIN
+from faultlens.persistence.postgres.tool_progress import PUBLIC_TOOL_STATUS
 from faultlens.safety import MASK, SensitiveFailure, SensitivePolicy
 from faultlens.tool_registry import INVESTIGATION_TOOLSET
 
@@ -215,14 +216,15 @@ def canonical_investigation_detail(
         turns = canonical_turn_results(conn, conversation_id, investigation_id=investigation_id)
         # New calls use the independent display adapter; historical Calls keep
         # their old shape. Neither branch reads arguments, results, or intent.
-        tool_calls = conn.execute("""
-            SELECT c.id,c.tool_name,c.model_turn,c.call_index,c.status,'{}'::jsonb AS result
+        tool_calls = conn.execute(f"""
+            SELECT c.id,c.tool_name,c.model_turn,c.call_index,
+                   CASE c.status WHEN 'not_executed' THEN 'failed' ELSE c.status END AS status,
+                   '{{}}'::jsonb AS result
             FROM investigation_turns it
             JOIN turns t ON t.id=it.turn_id AND t.conversation_id=it.conversation_id
             JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=t.conversation_id
             JOIN LATERAL (
-                SELECT p.id,p.tool_name,p.model_turn,p.call_index,
-                       CASE p.status WHEN 'not_executed' THEN 'failed' ELSE p.status END AS status
+                SELECT p.id,p.tool_name,p.model_turn,p.call_index,{PUBLIC_TOOL_STATUS} AS status
                 FROM tool_progress p WHERE p.turn_id=t.id AND p.conversation_id=t.conversation_id
                   AND p.attempt_id=t.attempt_id
                 UNION ALL

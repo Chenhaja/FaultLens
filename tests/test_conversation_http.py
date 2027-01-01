@@ -1529,12 +1529,24 @@ def test_structured_logs_have_context_and_no_content(app: Harness) -> None:
     response = app.send(conversation, "独特输入不得出现在日志ABC")
     assert response.status_code == 202
     app.history(conversation, "succeeded")
-    lines = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+    turn_id = response.json()["id"]
+    deadline = time.monotonic() + 2
+    while True:
+        lines = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        if any(line.get("turn_id") == turn_id and line["event"] == "turn_completed" for line in lines):
+            break
+        assert time.monotonic() < deadline, "Worker did not log completion of the delivered Turn"
+        threading.Event().wait(0.05)
     required = {"timestamp", "level", "service", "environment", "logger", "event", "message"}
     assert all(required <= line.keys() for line in lines)
     request_events = [line for line in lines if line.get("request_id") == response.headers["x-request-id"]]
     assert {line["event"] for line in request_events} >= {"http_started", "http_completed"}
     assert {line["event"] for line in lines} >= {"turn_started", "turn_completed", "model_started", "model_completed"}
+    lifecycle = [line for line in lines if line["event"] in {"turn.started", "turn.finished"}]
+    assert [line["event"] for line in lifecycle] == ["turn.started", "turn.finished"]
+    assert all(line["logger"] == "faultlens.harness.harness" and line["turn_id"] == response.json()["id"]
+               and line["attempt_id"] == lifecycle[0]["attempt_id"] for line in lifecycle)
+    assert next(i for i, line in enumerate(lines) if line["event"] == "turn_completed") > lines.index(lifecycle[1])
     assert any(line["event"] == "model_completed" and line["output_bytes"] > 0 and line["duration_ms"] >= 0 for line in lines)
     estimate = next(line for line in lines if line["event"] == "model_input_estimated")
     assert estimate["token_count_method"] == "estimated_deepseek_v41_text_tools_reference_v1"
