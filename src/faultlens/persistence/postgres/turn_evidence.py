@@ -19,7 +19,7 @@ _VISIBLE = """
         JOIN turns t ON t.conversation_id=it.conversation_id AND t.id=it.turn_id
         JOIN messages m ON m.conversation_id=t.conversation_id AND m.id=t.assistant_message_id
         WHERE it.conversation_id=e.conversation_id AND it.turn_id=e.turn_id
-          AND it.investigation_id=%s AND it.result_type IN ('report','handoff')
+          AND it.investigation_id=%s AND COALESCE(t.result_type,it.result_type) IN ('report','handoff')
           AND t.status IN ('handed_off','succeeded') AND m.role='assistant'
     ))
 """

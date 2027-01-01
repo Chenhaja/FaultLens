@@ -29,6 +29,7 @@ class PostgresConversationRepository:
     turn_id: UUID
     attempt_id: UUID
     worker_run_id: UUID
+    formal_results: bool = False
 
     async def load_session(self, after: SessionCursor | None) -> SessionLoad:
         loaded = await asyncio.to_thread(self._load_session, after, require_claim=True)
@@ -168,7 +169,7 @@ class PostgresConversationRepository:
                 _deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
                 owner=(self.attempt_id, self.worker_run_id), summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
-                save_execution_context=False, mark_rejected=mark_rejected,
+                save_execution_context=False, mark_rejected=mark_rejected, formal_results=self.formal_results,
             )
         except (PostgresError, PoolTimeout) as exc:
             raise TurnSaveError(rejected=rejected) from exc
@@ -255,6 +256,43 @@ def deliver_turn(
     return saved[0] if saved else None
 
 
+_FORMAL_RESULT_KINDS = {
+    AgentRunStatus.NONE: "answer",
+    AgentRunStatus.REPORT: "report",
+    AgentRunStatus.HANDOFF: "handoff",
+    AgentRunStatus.FAILED: "error",
+}
+
+
+def _delivery_response(
+    result: AgentRunResult, content: str, *, formal_results: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Keep receipt and audit metadata, not another copy of report/question prose."""
+    model_response = result.model_response if result.status is not AgentRunStatus.FAILED else None
+    payload = dict(model_response) if model_response else {
+        "status": result.status.value,
+        "report": content or None,
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content or None}}],
+    }
+    metadata = result.delivery_metadata
+    receipt = result.question_receipt
+    if formal_results and result.status in {AgentRunStatus.REPORT, AgentRunStatus.HANDOFF}:
+        # Model responses have a validated single assistant choice. Keep safe
+        # non-prose fields (e.g. usage), without mutating the hot result.
+        payload.pop("report", None)
+        payload["choices"] = [
+            {**choice, "message": {key: value for key, value in choice["message"].items() if key != "content"}}
+            for choice in payload["choices"]
+        ]
+        if receipt is not None:
+            receipt = {key: value for key, value in receipt.items() if key != "question"}
+        metadata.pop("report", None)
+        metadata["question_receipt"] = receipt
+    if receipt is not None:
+        payload["question_receipt"] = receipt
+    return payload, metadata
+
+
 def _deliver_turn(
     pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID,
     messages: list[dict[str, Any]], result: AgentRunResult, *,
@@ -262,35 +300,23 @@ def _deliver_turn(
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
     save_execution_context: bool = True,
     mark_rejected: Callable[[], None] | None = None,
+    formal_results: bool = False,
 ) -> tuple[UUID | None, SavedTurn] | None:
     """Atomically persist one Turn and any Investigation materialization.
 
     ``selected_investigation_id`` is the snapshot chosen before model work.
     A result cannot inherit a different Investigation at delivery time.
-    The origin keeps the legacy handoff representation. Continuations use
-    ``investigation_turns`` because the legacy pointer requires the immutable
-    source user message, not the continuation's own user message.
+    Formal membership lives in ``investigation_turns``; the legacy origin
+    representation still serves historical delivery callers.
     """
     investigation_id: UUID | None = None
     content = result.assistant_content if result.assistant_content.strip() else ""
     if result.status is AgentRunStatus.FAILED:
         content = ""
-    # The notice belongs to the conversation, not a model response.
-    legacy_response = (
-        dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
-    )
-    result_payload: dict[str, Any] = legacy_response or {
-        "status": result.status.value,
-        "report": content or None,
-        "choices": [{"finish_reason": "stop", "message": {
-            "role": "assistant", "content": content or None,
-        }}],
-    }
-    delivery_metadata = result.delivery_metadata
-    if result.question_receipt is not None:
-        result_payload["question_receipt"] = result.question_receipt
-    # Keep the legacy response byte-for-byte intact. Only the legacy delivery
-    # seam saves execution context; production persists formal dialogue and status.
+    # Terminal status and result kind are independent. Old rows retain their
+    # historical membership records and full compatibility response.
+    result_type = _FORMAL_RESULT_KINDS[result.status] if formal_results else None
+    result_payload, delivery_metadata = _delivery_response(result, content, formal_results=formal_results)
     checkpoint = Jsonb(messages) if save_execution_context else None
 
     with pool.connection() as conn:
@@ -348,13 +374,16 @@ def _deliver_turn(
             active = None
             if result.status is not AgentRunStatus.NONE:
                 current = conn.execute(
-                    "SELECT id,status,job_id,source_turn_id FROM investigations WHERE conversation_id=%s "
-                    "AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE",
+                    "SELECT i.id,i.status,i.job_id,i.source_turn_id,EXISTS (SELECT 1 FROM investigation_turns origin "
+                    "WHERE (origin.conversation_id,origin.investigation_id,origin.turn_id)="
+                    "(i.conversation_id,i.id,i.source_turn_id)) AS canonical "
+                    "FROM investigations i WHERE i.conversation_id=%s "
+                    "AND i.status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE OF i",
                     (conversation_id,),
                 ).fetchone()
                 if (current is not None and current["id"] == conversation["active_investigation_id"]
                         == selected_investigation_id and current["status"] == "running"
-                        and current["job_id"] is None):
+                        and current["job_id"] is None and (current["canonical"] or not formal_results)):
                     active = current
                 # The conversation and Turn are locked. Never rebind a stale
                 # result or replace an Investigation opened after selection.
@@ -394,10 +423,10 @@ def _deliver_turn(
 
             if result.status is AgentRunStatus.NONE:
                 conn.execute(
-                    "UPDATE turns SET status='succeeded',response=%s,assistant_message_id=%s,"
+                    "UPDATE turns SET status='succeeded',response=%s,assistant_message_id=%s,result_type=%s,"
                     "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
                     "WHERE id=%s AND conversation_id=%s",
-                    (Jsonb(result_payload), assistant_id, checkpoint,
+                    (Jsonb(result_payload), assistant_id, result_type, checkpoint,
                      result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
 
@@ -408,12 +437,12 @@ def _deliver_turn(
                 )
                 conn.execute(
                     "UPDATE turns SET status='failed',response=%s,assistant_message_id=%s,"
-                    "error_code=%s,error_message=%s,"
+                    "error_code=%s,error_message=%s,result_type=%s,"
                     "turn_checkpoint=COALESCE(%s,turn_checkpoint),"
                     "model_turn=CASE WHEN %s THEN model_turn ELSE %s END "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
-                    (Jsonb(result_payload), assistant_id, result.error_code, error_message,
+                    (Jsonb(result_payload), assistant_id, result.error_code, error_message, result_type,
                      checkpoint if not result.preserve_checkpoint else None, result.preserve_checkpoint, result.model_turn,
                      turn_id, conversation_id),
                 )
@@ -424,12 +453,16 @@ def _deliver_turn(
                     investigation_status = (
                         "completed" if result.status is AgentRunStatus.REPORT else "running"
                     )
-                    conn.execute(
-                        "UPDATE investigations SET status=%s,model_context=COALESCE(%s,model_context),"
-                        "turn_checkpoint=COALESCE(%s,turn_checkpoint),model_turn=%s WHERE id=%s",
-                        (investigation_status, checkpoint, checkpoint,
-                         result.model_turn, investigation_id),
-                    )
+                    if formal_results:
+                        if result.status is AgentRunStatus.REPORT:
+                            conn.execute("UPDATE investigations SET status=%s WHERE id=%s",
+                                         (investigation_status, investigation_id))
+                    else:
+                        conn.execute(
+                            "UPDATE investigations SET status=%s,model_context=COALESCE(%s,model_context),"
+                            "turn_checkpoint=COALESCE(%s,turn_checkpoint),model_turn=%s WHERE id=%s",
+                            (investigation_status, checkpoint, checkpoint, result.model_turn, investigation_id),
+                        )
                 else:
                     user = conn.execute(
                         "SELECT content FROM messages WHERE id=%s AND conversation_id=%s",
@@ -449,7 +482,7 @@ def _deliver_turn(
                         (investigation_id, conversation_id, turn["user_message_id"],
                          turn_id, turn_id, uuid4(), investigation_status, checkpoint if checkpoint is not None else Jsonb([]),
                          investigation_display_name(content or None, fallback), checkpoint,
-                         result.model_turn),
+                         0 if formal_results else result.model_turn),
                     )
                     conn.execute(
                         "UPDATE conversations SET active_investigation_id=%s WHERE id=%s",
@@ -459,7 +492,9 @@ def _deliver_turn(
                 # Only the source Turn can use the legacy ownership pointer.
                 # Continuations keep their own messages and link at delivery.
                 is_origin = active is None or active["source_turn_id"] == turn_id
-                if is_origin:
+                # Keep the public historical handed_off status for the origin,
+                # but do not duplicate an owning relation in production fields.
+                if is_origin and not formal_results:
                     conn.execute(
                         "UPDATE messages SET investigation_id=%s "
                         "WHERE conversation_id=%s AND id IN (%s,%s)",
@@ -467,18 +502,18 @@ def _deliver_turn(
                     )
                 conn.execute(
                     "UPDATE turns SET investigation_id=%s,status=%s,"
-                    "response=%s,assistant_message_id=%s,error_code=NULL,error_message=NULL,"
+                    "response=%s,assistant_message_id=%s,result_type=%s,error_code=NULL,error_message=NULL,"
                     "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
                     "WHERE id=%s AND conversation_id=%s",
-                    (investigation_id if is_origin else None,
+                    (investigation_id if is_origin and not formal_results else None,
                      "handed_off" if is_origin else "succeeded", Jsonb(result_payload),
-                     assistant_id, checkpoint, result.model_turn, sensitive_processed, turn_id, conversation_id),
+                     assistant_id, result_type, checkpoint, result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
                 conn.execute(
                     "INSERT INTO investigation_turns("
                     "investigation_id,turn_id,conversation_id,result_type) "
                     "VALUES (%s,%s,%s,%s)",
-                    (investigation_id, turn_id, conversation_id, result.status.value),
+                    (investigation_id, turn_id, conversation_id, None if formal_results else result.status.value),
                 )
             elif result.status is AgentRunStatus.FAILED and active is not None and not result.preserve_checkpoint:
                 # Do not set turns.investigation_id: migration 005 couples it
@@ -493,8 +528,8 @@ def _deliver_turn(
                 conn.execute(
                     "INSERT INTO investigation_turns("
                     "investigation_id,turn_id,conversation_id,result_type) "
-                    "VALUES (%s,%s,%s,'failed')",
-                    (investigation_id, turn_id, conversation_id),
+                    "VALUES (%s,%s,%s,%s)",
+                    (investigation_id, turn_id, conversation_id, None if formal_results else 'failed'),
                 )
             saved = SavedTurn(
                 conversation["next_seq"] - int(assistant_id is None),

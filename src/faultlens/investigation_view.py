@@ -37,7 +37,9 @@ def canonical_turn_results(
 ) -> list[dict[str, Any]]:
     """Project only formal delivery fields from linked, conversation-owned Turns."""
     return conn.execute(f"""
-        SELECT t.id,it.investigation_id,it.result_type,t.user_message_id,t.assistant_message_id,
+        SELECT t.id,it.investigation_id,t.id=i.source_turn_id AS origin,CASE WHEN t.result_type='error' THEN 'failed'
+               ELSE COALESCE(t.result_type,it.result_type) END AS result_type,
+               t.user_message_id,t.assistant_message_id,
                CASE WHEN retired.report_id IS NULL THEN am.content END AS assistant_content,
                t.error_code,t.error_message,retired.report_id AS retired_report_id,
                retired.reason AS report_unavailable_reason
@@ -47,9 +49,10 @@ def canonical_turn_results(
         JOIN turns t ON t.id=it.turn_id AND t.conversation_id=it.conversation_id
         JOIN messages um ON um.id=t.user_message_id AND um.conversation_id=t.conversation_id
         LEFT JOIN messages am ON am.id=t.assistant_message_id AND am.conversation_id=t.conversation_id
-          AND am.role='assistant' AND it.result_type IN ('report','handoff')
+          AND am.role='assistant' AND COALESCE(t.result_type,it.result_type) IN ('report','handoff')
         LEFT JOIN canonical_report_retirements retired
-          ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id AND it.result_type='report'
+          ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
+           AND COALESCE(t.result_type,it.result_type)='report'
         WHERE i.conversation_id=%s AND (%s::uuid IS NULL OR i.id=%s)
         ORDER BY um.seq,t.attempt_number,t.id
     """, (conversation_id, investigation_id, investigation_id)).fetchall()
@@ -249,7 +252,7 @@ def canonical_investigation_detail(
     display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
     first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
     results = [{key: value for key, value in turn.items()
-                if key not in {"investigation_id", "retired_report_id", "report_unavailable_reason"}} for turn in turns]
+                if key not in {"investigation_id", "origin", "retired_report_id", "report_unavailable_reason"}} for turn in turns]
     return {
         "id": investigation["id"], "conversation_id": investigation["conversation_id"],
         "source_message_id": investigation["source_message_id"], "status": investigation["status"],
@@ -274,7 +277,8 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
             return None
         turns = conn.execute(
             """
-            SELECT t.id,t.status,COALESCE(it.result_type, CASE t.status
+            SELECT t.id,t.status,COALESCE(CASE WHEN t.result_type='error' THEN 'failed' ELSE t.result_type END,
+                       it.result_type, CASE t.status
                        WHEN 'handed_off' THEN 'handoff' WHEN 'failed' THEN 'failed' ELSE 'report' END) AS result_type,
                    um.content AS user_content,CASE WHEN retired.report_id IS NULL THEN am.content END AS assistant_content,
                    t.error_code,t.error_message,it.investigation_id IS NOT NULL AS linked,
@@ -284,7 +288,8 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
             LEFT JOIN messages um ON um.id=t.user_message_id AND um.conversation_id=t.conversation_id
             LEFT JOIN messages am ON am.id=t.assistant_message_id AND am.conversation_id=t.conversation_id
             LEFT JOIN canonical_report_retirements retired
-              ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id AND it.result_type='report'
+              ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
+           AND COALESCE(t.result_type,it.result_type)='report'
             WHERE t.conversation_id=%s AND COALESCE(it.investigation_id,t.investigation_id)=%s
             ORDER BY um.seq,t.attempt_number,t.id
             """, (investigation["conversation_id"], investigation_id),

@@ -699,8 +699,8 @@ def test_worker_keeps_control_receipts_scoped_to_their_conversation_turn(deliver
                 assert next_turn["id"] != first["id"] and continuation["supplements"] == []
                 assert len(requests) == 4 and not replies
                 next_request, after_tools = requests[2:4]
-                active, = runtime_items(next_request, "running_investigation")
-                assert active["data"]["investigation_id"] == investigation
+                assert runtime_items(next_request, "running_investigation") == []
+                assert investigation not in json.dumps(next_request)
                 assert next_request["messages"][-2:] == [
                     {"role": "assistant", "content": assistant["content"]}, {"role": "user", "content": next_text},
                 ]
@@ -744,7 +744,7 @@ def test_worker_keeps_control_receipts_scoped_to_their_conversation_turn(deliver
                     question_receipt = conn.execute(
                         "SELECT response->'question_receipt' AS receipt FROM turns WHERE id=%s", (first["id"],),
                     ).fetchone()["receipt"]
-                    assert question_receipt == {"status": "question", "call_id": "clarify", "question": assistant["content"],
+                    assert question_receipt == {"status": "question", "call_id": "clarify",
                                          "missing_information_significance": "Limits the scope", "question_id": question_receipt["question_id"]}
                     UUID(question_receipt["question_id"])
                     wal = conn.execute(
@@ -958,6 +958,55 @@ def test_legacy_investigation_cancel_waits_for_its_worker_and_does_not_cancel_an
     assert detail(delivery_db, legacy)["status"] == "cancelling"
     assert history(delivery_db, conversation)["turns"][-1]["id"] == unrelated
     assert history(delivery_db, conversation)["turns"][-1]["status"] == "queued"
+
+
+def test_open_legacy_job_blocks_only_formal_group_creation_until_terminal(delivery_db) -> None:
+    conversation, source, source_turn = _seed_turn(delivery_db)
+    deliver_turn(delivery_db, conversation, source_turn, [], AgentRunResult(AgentRunStatus.NONE, report="Original answer"))
+    worker_id, legacy = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker_id,))
+        job = conn.execute("INSERT INTO procrastinate_jobs(queue_name,task_name,args) "
+                           "VALUES ('investigations','faultlens.investigate','{}') RETURNING id").fetchone()["id"]
+        conn.execute(
+            "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,request_id,job_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,'queued','[]')",
+            (legacy, conversation, source, source_turn, legacy, uuid4(), job),
+        )
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (legacy, conversation))
+
+    def deliver(result: AgentRunResult) -> UUID:
+        from faultlens.persistence.postgres.turn_gate import claim_queued_turn
+
+        _, _, turn = _seed_turn(delivery_db, conversation)
+        job_id = _row(delivery_db, "SELECT job_id FROM turns WHERE id=%s", (turn,))["job_id"]
+        attempt = uuid4()
+        assert claim_queued_turn(delivery_db, str(turn), job_id, attempt, worker_id) is not None
+        store = PostgresConversationRepository(delivery_db, conversation, turn, attempt, worker_id, formal_results=True)
+        loaded = asyncio.run(store.load_session(None))
+        assert loaded.selected_investigation_id is None
+        asyncio.run(store.deliver([], result, summary=None, sensitive_processed=False,
+                                  selected_investigation_id=loaded.selected_investigation_id))
+        return turn
+
+    ordinary = deliver(AgentRunResult(AgentRunStatus.NONE, report="Unrelated answer"))
+    assert history(delivery_db, conversation)["turns"][-1]["id"] == ordinary
+    assert history(delivery_db, conversation)["turns"][-1]["status"] == "succeeded"
+    rejected = deliver(AgentRunResult(AgentRunStatus.REPORT, report="Rejected report"))
+    before_cancel = history(delivery_db, conversation)
+    assert before_cancel["active_investigation"]["id"] == legacy
+    assert before_cancel["active_investigation"]["status"] == "queued"
+    assert before_cancel["turns"][-1]["id"] == rejected
+    assert before_cancel["turns"][-1]["error_code"] == "investigation_context_stale"
+    assert before_cancel["turns"][-1]["assistant_message_id"] is None
+
+    assert cancel(delivery_db, legacy)["status"] == "cancelled"
+    accepted = deliver(AgentRunResult(AgentRunStatus.HANDOFF, report="Which service?"))
+    after_cancel = history(delivery_db, conversation)
+    current = after_cancel["active_investigation"]
+    assert current["id"] != legacy and current["status"] == "running"
+    assert after_cancel["turns"][-1]["id"] == accepted
+    assert after_cancel["turns"][-1]["investigation_id"] == current["id"]
 
 
 def test_admitted_legacy_context_read_returns_scoped_original_and_records_progress(delivery_db) -> None:
@@ -1523,11 +1572,24 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
         conn.execute("UPDATE faultlens_schema_version SET version=37")
 
     # Populate existing link/active rows and legacy artifacts before migration.
-    legacy, legacy_call, evidence, report = (uuid4() for _ in range(4))
+    legacy, legacy_call, evidence, report, canonical, assistant = (uuid4() for _ in range(6))
     with ConnectionPool(isolated_delivery_settings.dsn, kwargs={"row_factory": dict_row}, open=True) as pool:
-        conversation, _, turn = _seed_turn(pool)
-        canonical = deliver_turn(pool, conversation, turn, [], AgentRunResult(AgentRunStatus.REPORT, report="Formal report"))
+        conversation, user, turn = _seed_turn(pool)
         with pool.connection() as conn:
+            # Seed the v37 representation directly; current delivery requires
+            # the migrated schema, just as the production pool does.
+            conn.execute(
+                "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,status,model_context) "
+                "VALUES (%s,%s,%s,%s,%s,'completed','[]')", (canonical, conversation, user, turn, turn),
+            )
+            conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) "
+                         "VALUES (%s,%s,'assistant','Formal report',2)", (assistant, conversation))
+            conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s,assistant_message_id=%s,"
+                         "response=%s WHERE id=%s", (canonical, assistant, Jsonb({"report": "Formal report"}), turn))
+            conn.execute("INSERT INTO investigation_turns(investigation_id,conversation_id,turn_id,result_type) "
+                         "VALUES (%s,%s,%s,'report')", (canonical, conversation, turn))
+            conn.execute("UPDATE conversations SET active_investigation_id=%s,next_seq=3 WHERE id=%s",
+                         (canonical, conversation))
             conn.execute(
                 "INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_inconclusive','[]')",
                 (legacy, legacy),
@@ -1554,6 +1616,11 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
         }
         assert investigation_view(pool, legacy)["report"] == {"conclusion": "Legacy"}
         assert investigation_view(pool, canonical)["report"] == "Formal report"
+        assert _row(pool, "SELECT t.result_type,it.result_type AS historical_kind,t.response FROM turns t "
+                    "JOIN investigation_turns it ON (it.conversation_id,it.turn_id)=(t.conversation_id,t.id) "
+                    "WHERE t.id=%s", (turn,)) == {
+            "result_type": None, "historical_kind": "report", "response": {"report": "Formal report"},
+        }
         assert [row["id"] for row in investigation_view(pool, legacy)["evidence"]] == [evidence]
         assert cleanup_evidence(pool, retention_seconds=3600, max_bytes=0) == 1
         assert cleanup_reports(pool, retention_seconds=3600, max_bytes=0) == 1

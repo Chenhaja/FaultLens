@@ -62,6 +62,7 @@ def assemble_claimed_turn(
     publish_validated: Callable[[str], None],
     after_batch: Callable[[UUID | None], AfterBatch] | None = None,
     topology_refresh: BackgroundTopologyRefresh | None = None,
+    display_independent: bool = False,
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
@@ -69,7 +70,8 @@ def assemble_claimed_turn(
         ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
     ) if url is not None}
     retention_seconds = getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS)
-    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
+                                           formal_results=display_independent)
     gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
     selected: UUID | None = None
     observation: PostgresTurnObservation | None = None
@@ -120,11 +122,11 @@ def assemble_claimed_turn(
         submit_mapping=submit_turn_mapping if connections else None, dispatch_question=dispatch_question,
     )
 
-    def bind_tool_context(selected_investigation_id: UUID | None, *, display_independent: bool = False) -> ToolContextFactory:
+    def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
         nonlocal selected, observation
-        selected = selected_investigation_id
+        selected = None if display_independent else selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
-                                              worker_run_id, selected_investigation_id, display_independent)
+                                              worker_run_id, selected, display_independent=display_independent)
         mapping = PostgresTurnServiceMapping(observation, retention_seconds)
         evidence = PostgresTurnEvidence(observation, retention_seconds)
 
@@ -230,7 +232,7 @@ def assemble_claimed_turn(
 
     if topology_refresh is not None and connections and settings.allow_egress and after_batch is None:
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
-                              connections=connections)
+                              connections=connections, display_independent=display_independent)
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),

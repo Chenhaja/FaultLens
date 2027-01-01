@@ -121,7 +121,7 @@ class PostgresTurnServiceMapping:
                   JOIN messages newer ON (newer.conversation_id,newer.id)=(current.conversation_id,current.user_message_id)
                   JOIN messages delivered ON (delivered.conversation_id,delivered.id)=(prior.conversation_id,prior.assistant_message_id)
                   WHERE (link.conversation_id,link.turn_id)=(e.conversation_id,e.turn_id)
-                    AND link.investigation_id=%s AND link.result_type IN ('report','handoff')
+                    AND link.investigation_id=%s AND COALESCE(prior.result_type,link.result_type) IN ('report','handoff')
                     AND prior.status IN ('succeeded','handed_off') AND delivered.role='assistant'
                     AND prior.error_code IS NULL AND e.model_turn<prior.model_turn AND older.seq<newer.seq
               ))

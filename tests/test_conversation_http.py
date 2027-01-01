@@ -377,6 +377,40 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
+def test_upgrade_preserves_queued_turns_and_accepts_new_submission(app: Harness) -> None:
+    from procrastinate.schema import SchemaManager
+
+    conversation_id, message_id, turn_id = (uuid4() for _ in range(3))
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version(version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for migration in sorted((ROOT / "migrations").glob("*.sql")):
+            version = int(migration.name.split("_", 1)[0])
+            if version > 55:
+                break
+            conn.execute(migration.read_text(encoding="utf-8"))
+            conn.execute("UPDATE faultlens_schema_version SET version=%s", (version,))
+        conn.execute("INSERT INTO conversations(id,next_seq) VALUES (%s,2)", (conversation_id,))
+        conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user','Queued at 055',1)",
+                     (message_id, conversation_id))
+        job_id, = conn.execute(
+            "INSERT INTO procrastinate_jobs(queue_name,task_name,args) VALUES ('conversations','faultlens.answer', %s) RETURNING id",
+            (psycopg.types.json.Jsonb({"turn_id": str(turn_id)}),),
+        ).fetchone()
+        conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status) VALUES (%s,%s,%s,%s,'queued')",
+                     (turn_id, conversation_id, message_id, job_id))
+
+    app.start()
+    previous = app.history(str(conversation_id), "queued")
+    assert previous["turns"][0]["id"] == str(turn_id)
+    assert previous["messages"][0]["content"] == "Queued at 055"
+    fresh = app.create()
+    assert app.send(fresh, "Queued after the upgrade").status_code == 202
+    assert app.history(fresh, "queued")["messages"][0]["content"] == "Queued after the upgrade"
+    assert not app.calls
+
+
 def test_upgrade_preserves_a_legacy_handoff_without_assistant_body(app: Harness) -> None:
     """Upgrading from before ReAct recovery keeps existing independent handoffs readable."""
     from procrastinate.schema import SchemaManager
@@ -1682,7 +1716,9 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness, re
     # Queue, WAL and checkpoint ownership are durable invariants without an HTTP read model.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
-        assert conn.execute("SELECT result_type FROM investigation_turns WHERE investigation_id=%s AND turn_id=%s",
+        assert conn.execute("SELECT t.result_type FROM investigation_turns it JOIN turns t "
+                            "ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id) "
+                            "WHERE it.investigation_id=%s AND it.turn_id=%s",
                             (investigation, turn["id"])).fetchone() == ("handoff",)
         checkpoint, receipt = conn.execute(
             "SELECT turn_checkpoint,response->'question_receipt' FROM turns WHERE id=%s", (turn["id"],),
@@ -1691,7 +1727,7 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness, re
             "SELECT assistant_step_seq, call_index FROM tool_calls WHERE turn_id=%s AND tool_name='ask_user'", (turn["id"],),
         ).fetchall()
     assert checkpoint is None and receipt["call_id"] == "same-turn-question"
-    assert receipt["question"] == question
+    assert "question" not in receipt
     assert receipt["missing_information_significance"] == "集群范围决定查询目标。"
     UUID(receipt["question_id"])
     if rejected_arguments is not None:
@@ -1860,11 +1896,17 @@ def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winne
                 gate.execute("SELECT pg_advisory_lock(%s)", (key,))
                 gate.execute(f"""
                     CREATE FUNCTION pause_handoff_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NEW; END $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM turns WHERE conversation_id=NEW.conversation_id
+                                   AND id=NEW.turn_id AND result_type='handoff') THEN
+                            PERFORM pg_advisory_xact_lock({key});
+                        END IF;
+                        RETURN NEW;
+                    END $$
                 """)
                 gate.execute("""
                     CREATE TRIGGER pause_handoff_delivery AFTER INSERT ON investigation_turns
-                    FOR EACH ROW WHEN (NEW.result_type = 'handoff') EXECUTE FUNCTION pause_handoff_delivery()
+                    FOR EACH ROW EXECUTE FUNCTION pause_handoff_delivery()
                 """)
                 app.worker()
                 assert model_started.wait(10), app.log_text()
@@ -2027,7 +2069,9 @@ def test_conversation_turn_reads_scoped_original_and_delivers_report(app: Harnes
         assert conn.execute("SELECT task_name FROM procrastinate_jobs ORDER BY id").fetchall() == [
             ("faultlens.answer",), ("faultlens.answer",),
         ]
-        assert conn.execute("SELECT result_type FROM investigation_turns WHERE investigation_id=%s AND turn_id=%s",
+        assert conn.execute("SELECT t.result_type FROM investigation_turns it JOIN turns t "
+                            "ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id) "
+                            "WHERE it.investigation_id=%s AND it.turn_id=%s",
                             (investigation["id"], turn["id"])).fetchone() == ("report",)
 
 
@@ -2092,7 +2136,8 @@ def test_conversation_report_commit_fault_leaves_no_formal_delivery(app: Harness
         conn.execute("""
             CREATE FUNCTION reject_report_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                IF NEW.result_type = 'report' THEN
+                IF EXISTS (SELECT 1 FROM turns WHERE conversation_id=NEW.conversation_id
+                           AND id=NEW.turn_id AND result_type='report') THEN
                     RAISE EXCEPTION 'fixture report delivery rollback';
                 END IF;
                 RETURN NEW;
@@ -2651,12 +2696,11 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     # only the assistant message owns prose; links carry no copied result.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         rows = conn.execute("""
-            SELECT t.response,it.result_type FROM investigation_turns it
-            JOIN turns t USING (conversation_id) WHERE t.id=it.turn_id AND it.investigation_id=%s
-            ORDER BY t.turn_seq
+            SELECT t.response,it.result_type,t.result_type,t.investigation_id FROM investigation_turns it
+            JOIN turns t ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id)
+            WHERE it.investigation_id=%s ORDER BY t.turn_seq
         """, (investigation_id,)).fetchall()
-    assert len(rows) == 2
-    assert all(link_type is None for _, link_type in rows)
+    assert [stored[1:] for stored in rows] == [(None, "handoff", None), (None, "report", None)]
     assert question not in json.dumps(rows[0][0], ensure_ascii=False)
     assert report not in json.dumps(rows[1][0], ensure_ascii=False)
     receipt = rows[0][0]["question_receipt"]

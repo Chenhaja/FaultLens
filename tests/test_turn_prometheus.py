@@ -533,7 +533,7 @@ def test_group_selection_change_does_not_block_observation_or_rebind_report(deli
         pool=delivery_db, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
         conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id, worker_run_id=worker_id,
         complete=complete, owned=lambda conn, tid, aid: read_owned_turn(conn, tid, aid, worker_id),
-        settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        settle_cancel=lambda *_: None, publish_validated=lambda _: None, display_independent=True,
     )
     result = asyncio.run(run_turn(turn, sessions=Sessions()))
     assert prometheus.calls == [LABELS_PATH] and prometheus.authorizations == ["Bearer test-source-token"]

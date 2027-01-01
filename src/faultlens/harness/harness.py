@@ -71,7 +71,7 @@ class ClaimedTurnInput:
     delivery: ConversationDelivery
     execute_tool: PreparedToolExecutor
     publish_validated: Callable[[str], None] | None = None
-    bind_tool_context: Callable[..., ToolContextFactory] | None = None
+    bind_tool_context: Callable[[UUID | None], ToolContextFactory] | None = None
     tool_wal: ToolWalRecorder | None = None
     tool_finished: ToolProgressRecorder | None = None
     worker_run_id: str | None = None
@@ -111,12 +111,10 @@ async def _assemble_turn(
         loaded.selected_investigation_id if loaded is not None else
         running.investigation_id if running is not None else None
     )
-    tool_context = None
-    if turn.bind_tool_context is not None:
-        # Legacy callers still use their explicit historical selection. The
-        # production tool claim never receives the display group identity.
-        tool_context = (turn.bind_tool_context(None, display_independent=True) if loaded is not None
-                        else turn.bind_tool_context(selected_investigation_id))
+    # The old adapter may still use historical Investigation context. A
+    # production Session only hands its captured selection to delivery.
+    legacy_selection = running.investigation_id if running is not None else None
+    tool_context = turn.bind_tool_context(legacy_selection) if turn.bind_tool_context is not None else None
     if session is not None and turn.snapshot_preparer is not None:
         prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)
     else:
@@ -186,7 +184,7 @@ async def _assemble_turn(
             tool_context_factory=tool_context, tool_wal=turn.tool_wal, tool_finished=turn.tool_finished,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
             non_investigative_tools=turn.non_investigative_tools,
-            after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
+            after_batch=turn.bind_after_batch(legacy_selection) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
