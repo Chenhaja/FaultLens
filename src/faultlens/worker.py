@@ -13,7 +13,7 @@ from psycopg import Error as PostgresError
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
 from faultlens.db import create_pool
-from faultlens.harness import ClaimedTurnInput, run_claimed_attempt
+from faultlens.harness import ClaimedTurnInput, Sessions, run_claimed_attempt
 from faultlens.logging import configure_logging
 from faultlens.persistence.postgres.turn_gate import (
     claim_queued_turn, read_owned_turn, settle_turn_cancel, settle_turn_failure,
@@ -38,6 +38,7 @@ async def run() -> None:
     configure_logging()
     settings = Settings.load()
     policy = SensitivePolicy(settings)
+    sessions = Sessions()
     topology_refresh = BackgroundTopologyRefresh(settings)
     pool = create_pool(settings)
     try:
@@ -113,6 +114,7 @@ async def run() -> None:
                 assemble, current_status=current_status,
                 settle_cancel=lambda: settle_cancel(turn_id, attempt_id),
                 settle_failure=lambda code: settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, code),
+                sessions=sessions,
             )
         except Exception:
             logger.exception(

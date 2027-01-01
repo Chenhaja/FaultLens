@@ -8,9 +8,10 @@ from typing import Any, Awaitable, Callable, Protocol
 from faultlens.config import Settings
 from faultlens.context.manager import prepare_context, protocol_messages
 from faultlens.model import ModelFailure, build_request_payload, validate_response
-from faultlens.persistence.contracts.conversation_repository import ConversationHistory
+from faultlens.persistence.contracts.conversation_repository import ConversationHistory, ConversationSnapshot
 from faultlens.prompt import (
-    REQUEST_CONTEXT_TYPE, referenced_reports, render_production_request, request_context_message, runtime_item,
+    CORE_SYSTEM_PROMPT, REQUEST_CONTEXT_TYPE, referenced_reports, render_production_request,
+    request_context_message, runtime_item,
 )
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 
@@ -39,6 +40,12 @@ class ConversationContextPreparer(Protocol):
     async def prepare(self, history: ConversationHistory, summarize: Summarize) -> PreparedConversation: ...
 
 
+class SnapshotPreparer(Protocol):
+    async def capture_snapshot(self) -> ConversationSnapshot: ...
+    async def prepare_session(self, history: ConversationHistory, summarize: Summarize,
+                              snapshot: ConversationSnapshot) -> PreparedConversation: ...
+
+
 @dataclass(slots=True)
 class ConversationContextPreparerAdapter:
     settings: Settings
@@ -48,20 +55,42 @@ class ConversationContextPreparerAdapter:
     load_historical_topology: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     _topology: list[dict[str, Any]] = field(default_factory=list, init=False)
 
-    async def _read_historical_topology(self) -> tuple[list[dict[str, Any]], int]:
+    async def _read_historical_topology(self, *, required: bool = False) -> tuple[list[dict[str, Any]], int]:
         if self.load_historical_topology is None:
             return [], 0
         try:
             return self.policy.process(await self.load_historical_topology())
+        except ModelFailure as exc:
+            if required or exc.code != "conversation_snapshot_unavailable":
+                raise
         except SensitiveFailure:
-            return [], 0  # Never forward unprocessed optional historical data.
+            if required:
+                raise
+        return [], 0  # Historical non-Session requests still use an optional overlay.
 
     def project_historical_topology(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
     ) -> list[dict[str, Any]]:
         return _project_historical_topology(self.settings, messages, tools, self._topology)
 
+    async def capture_snapshot(self) -> ConversationSnapshot:
+        mappings, _ = await self._read_service_mappings()
+        topology, _ = await self._read_historical_topology(required=True)
+        return ConversationSnapshot(CORE_SYSTEM_PROMPT, topology, mappings, True)
+
+    async def _read_service_mappings(self) -> tuple[list[dict[str, Any]], int]:
+        mappings = await self.load_service_mappings() if self.load_service_mappings is not None else []
+        return self.policy.process(mappings)
+
     async def prepare(self, history: ConversationHistory, summarize: Summarize) -> PreparedConversation:
+        return await self._prepare(history, summarize, None)
+
+    async def prepare_session(self, history: ConversationHistory, summarize: Summarize,
+                              snapshot: ConversationSnapshot) -> PreparedConversation:
+        return await self._prepare(history, summarize, snapshot)
+
+    async def _prepare(self, history: ConversationHistory, summarize: Summarize,
+                       snapshot: ConversationSnapshot | None) -> PreparedConversation:
         messages, input_count = self.policy.process(history.messages)
         reference_data: list[dict[str, Any]] = []
         if history.referenced_reports:
@@ -81,7 +110,10 @@ class ConversationContextPreparerAdapter:
         tools = self.tool_schemas()
 
         def request(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return render_production_request(messages, data=request_data)
+            rendered = render_production_request(messages, data=request_data)
+            if snapshot is not None:
+                rendered[0] = {"role": "system", "content": snapshot.system_prompt}
+            return rendered
 
         async def summarize_context(prompt: list[dict[str, Any]]) -> dict[str, Any]:
             try:
@@ -98,14 +130,15 @@ class ConversationContextPreparerAdapter:
             anchor_message_id=str(running.source_message_id) if running is not None else None,
         )
         view = protocol_messages(request(safe_messages))
-        mappings = await self.load_service_mappings() if self.load_service_mappings is not None else []
+        mappings, mapping_count = (await self._read_service_mappings() if snapshot is None
+                                   else self.policy.process(snapshot.service_mappings))
         if mappings:
-            mappings, mapping_count = self.policy.process(mappings)
             enriched = self._with_service_mappings(view, mappings, tools)
             if enriched is not view:
                 view = enriched
                 input_count += mapping_count
-        self._topology, topology_count = await self._read_historical_topology()
+        self._topology, topology_count = (await self._read_historical_topology() if snapshot is None
+                                         else self.policy.process(snapshot.topology))
         return PreparedConversation(view, tools, summary, input_count + topology_count > 0,
                                     has_historical_topology=bool(self._topology))
 

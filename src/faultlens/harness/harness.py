@@ -8,9 +8,11 @@ from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
 
-from faultlens.context.request import ConversationContextPreparer
+from faultlens.context.request import ConversationContextPreparer, SnapshotPreparer
 from faultlens.model import ModelFailure
-from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
+from faultlens.persistence.contracts.conversation_repository import (
+    ConversationContextSource, ConversationDelivery, SessionLoad, SessionSource, TurnSaveError,
+)
 from faultlens.recovery import (
     ReadOnlyReplay, RecoveryCall, RecoveryDecision, RecoveryFenceLost, RecoveryRefused,
     RecoverySnapshot, RecoverySource, encode_result, plan_recovery,
@@ -23,6 +25,7 @@ from faultlens.tool_pipeline import (
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
+from .session import Session, Sessions
 
 
 _JOIN_ON_CANCEL_TOOLS = frozenset({
@@ -78,10 +81,27 @@ class ClaimedTurnInput:
     non_investigative_tools: frozenset[str] = frozenset()
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
+    session_source: SessionSource | None = None
+    snapshot_preparer: SnapshotPreparer | None = None
 
 
-async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
-    history = await turn.context.load()
+async def _assemble_turn(
+    turn: ClaimedTurnInput, sessions: Sessions | None, on_save_error: Callable[[], None] | None,
+) -> TurnInput:
+    loaded: SessionLoad | None = None
+    session: Session | None = None
+    if sessions is not None and turn.session_source is not None and turn.snapshot_preparer is not None:
+        cached = sessions.get(turn.conversation_id)
+        loaded = await turn.session_source.load_session(cached.cursor if cached else None)
+        snapshot = loaded.snapshot
+        if snapshot is None:
+            snapshot = await turn.session_source.freeze_snapshot(await turn.snapshot_preparer.capture_snapshot())
+            if snapshot is None:
+                raise ModelFailure("context_cancelled")
+        session = sessions.begin(loaded, snapshot, cached)
+        history = replace(loaded.context, messages=session.messages(loaded.current), saved_summary=session.summary)
+    else:
+        history = await turn.context.load()
 
     async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
@@ -89,7 +109,10 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     running = history.running_investigation
     selected_investigation_id = running.investigation_id if running is not None else None
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
-    prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
+    if session is not None and turn.snapshot_preparer is not None:
+        prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)
+    else:
+        prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
     sensitive_processed = prepared.sensitive_processed
 
     async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
@@ -114,14 +137,38 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         return value
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
+        summary = prepared.summary
+        if sessions is not None and session is not None and loaded is not None:
+            # Stage before any finalization I/O. Only the formal transaction
+            # decides whether cancellation or a lost claim rejects delivery.
+            sessions.stage(turn.conversation_id, session, loaded.current, result, summary)
         if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
-            # Temporary SSE fragments are only emitted after full validation and
-            # redaction; they are not a recovery checkpoint or formal answer.
-            turn.publish_validated(result.assistant_content)
-        await turn.delivery.deliver(
-            messages, result, summary=prepared.summary,
-            sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
-        )
+            # Temporary fragments are optional, not part of formal delivery.
+            try:
+                turn.publish_validated(result.assistant_content)
+            except Exception:
+                logging.getLogger(__name__).warning("Validated Turn fragment could not be saved", extra={
+                    "event": "turn_validated_fragment_persistence_failed", "turn_id": turn.turn_id,
+                })
+        try:
+            saved = await turn.delivery.deliver(
+                messages, result, summary=summary,
+                sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+            )
+        except TurnSaveError as exc:
+            if exc.rejected and sessions is not None and session is not None:
+                sessions.reject(turn.conversation_id, session)
+            if on_save_error is not None:
+                on_save_error()
+            logging.getLogger(__name__).warning("Turn result could not be saved", extra={
+                "event": "turn_delivery_persistence_failed", "turn_id": turn.turn_id,
+            })
+        else:
+            if sessions is not None and session is not None:
+                if saved is None:
+                    sessions.reject(turn.conversation_id, session)
+                else:
+                    sessions.saved(session, saved)
 
     return TurnInput(
         run=AgentRunInput(
@@ -144,6 +191,7 @@ async def run_claimed_attempt(
     current_status: Callable[[], str | None],
     settle_cancel: Callable[[], None],
     settle_failure: Callable[[str], None],
+    sessions: Sessions | None = None,
 ) -> tuple[bool, str | None]:
     """Coordinate fallback settlement for one owned production attempt.
 
@@ -151,8 +199,17 @@ async def run_claimed_attempt(
     settlement callbacks handle attempts that cannot reach normal delivery.
     Return whether to observe the durable outcome and the safe log code.
     """
+    save_failed = False
+
+    def record_save_error() -> None:
+        nonlocal save_failed
+        save_failed = True
+
     try:
-        result = await run_turn(assemble())
+        result = await _execute_claimed_turn(assemble(), sessions, record_save_error)
+        if save_failed:
+            # Preserve the result and skip all fallback settlement/status I/O.
+            return False, result.error_code
         if result.status is AgentRunStatus.FAILED and result.error_code == "turn_execution_failed":
             status = current_status()
             if status is None or status == "cancelling":
@@ -173,7 +230,7 @@ async def run_claimed_attempt(
         raise
 
 
-async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
+async def run_turn(turn: TurnInput | ClaimedTurnInput, *, sessions: Sessions | None = None) -> AgentRunResult:
     """Run one Turn, append any delivered assistant message, and persist the result.
 
     A failed result may deliver a server-authored notice, but not a report.
@@ -181,16 +238,31 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
     without implying a domain-level Investigation failure.
     """
     if isinstance(turn, ClaimedTurnInput):
-        logger = logging.getLogger(__name__)
-        identity = {"turn_id": turn.turn_id, "attempt_id": turn.attempt_id, "worker_run_id": turn.worker_run_id}
-        logger.info("Turn execution started", extra={"event": "turn.started", **identity})
-        try:
-            prepared_turn = await _assemble_turn(turn)
-            return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
-        finally:
-            # This local execution boundary says nothing about persistence.
-            logger.info("Turn execution ended", extra={"event": "turn.finished", **identity})
+        return await _execute_claimed_turn(turn, sessions)
     return await _run_and_deliver(turn)
+
+
+async def _execute_claimed_turn(
+    turn: ClaimedTurnInput, sessions: Sessions | None, on_save_error: Callable[[], None] | None = None,
+) -> AgentRunResult:
+    if sessions is not None:
+        async with sessions.turn(turn.conversation_id):
+            return await _run_claimed_turn(turn, sessions, on_save_error)
+    return await _run_claimed_turn(turn, None, on_save_error)
+
+
+async def _run_claimed_turn(
+    turn: ClaimedTurnInput, sessions: Sessions | None, on_save_error: Callable[[], None] | None,
+) -> AgentRunResult:
+    logger = logging.getLogger(__name__)
+    identity = {"turn_id": turn.turn_id, "attempt_id": turn.attempt_id, "worker_run_id": turn.worker_run_id}
+    logger.info("Turn execution started", extra={"event": "turn.started", **identity})
+    try:
+        prepared_turn = await _assemble_turn(turn, sessions, on_save_error)
+        return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
+    finally:
+        # This local execution boundary says nothing about persistence.
+        logger.info("Turn execution ended", extra={"event": "turn.finished", **identity})
 
 
 async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = False) -> AgentRunResult:

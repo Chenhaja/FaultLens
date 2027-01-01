@@ -280,8 +280,9 @@ worker.main()
     assert supervised(app, ONCE + "\nworker.main()\n").wait(25) == 0, app.log_text()
     assert len(app.calls) == 3 and not app.reply_overflow
     users = [m["content"] for m in app.calls[-1]["body"]["messages"] if m["role"] == "user"]
-    assert users[-2:] == [note, original if next_action == "retry" else later]
-    assert sum(original in entry for entry in users) == (1 if next_action == "retry" else 0)
+    expected = [annotation] if next_action == "retry" else [annotation, later]
+    assert users[-len(expected):] == expected
+    assert sum(original in entry for entry in users) == 1
     assert not any("旧轮原文不能进入模型历史" in entry for entry in users)
     history = app.history(conversation, "succeeded")
     assert history["turns"][0]["id"] == interrupted["id"]

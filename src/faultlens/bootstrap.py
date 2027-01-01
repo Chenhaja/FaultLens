@@ -164,7 +164,7 @@ def assemble_claimed_turn(
             logging.getLogger(__name__).warning("Historical topology unavailable", extra={
                 "event": "historical_turn_topology_unavailable", "turn_id": turn_id,
             })
-            return []
+            raise ModelFailure("conversation_snapshot_unavailable") from None
 
     preparer = ConversationContextPreparerAdapter(
         settings, policy, capability.schemas,
@@ -252,4 +252,6 @@ def assemble_claimed_turn(
         non_investigative_tools=mapping_tools | {"ask_user"},
         bind_after_batch=after_batch,
         stage_temporary_result=temporary.stage,
+        session_source=store,
+        snapshot_preparer=preparer,
     )
