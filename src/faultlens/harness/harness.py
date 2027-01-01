@@ -22,7 +22,7 @@ from faultlens.recovery import (
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.safety import SensitiveFailure
 from faultlens.tool_pipeline import (
-    AfterBatch, TemporaryToolResult, ToolContextFactory, ToolProgressRecorder, ToolWalRecorder,
+    AfterBatch, TemporaryToolResult, ToolContextFactory, ToolProgressRecorder, ToolWalRecorder, encode_tool_result,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -187,8 +187,8 @@ async def _assemble_turn(
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
             trajectory=trajectory,
-            **({"encode_result": partial(bounded_tool_content, count_tokens=turn.count_tool_body)}
-               if turn.count_tool_body is not None else {}),
+            encode_result=(partial(bounded_tool_content, count_tokens=turn.count_tool_body)
+                           if turn.count_tool_body is not None else encode_tool_result),
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
         selected_investigation_id=selected_investigation_id,
