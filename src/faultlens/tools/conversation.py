@@ -79,6 +79,7 @@ class ConversationTools:
         finally:
             # Local tools use a validated copy; propagate actual admission, not WAL success.
             call["dispatched"] = prepared.dispatched
+            call["display"] = prepared.display
         if admitted.state is CallState.FAILED:
             if admitted.result["error_code"] == "invalid_arguments":
                 if admitted.name in self._observation_tools:

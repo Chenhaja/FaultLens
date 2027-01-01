@@ -3,6 +3,29 @@ import { subscribe, SubscriptionError } from './realtime';
 
 interface ConversationSummary { id: string; created_at: string }
 interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport | string | null; report_unavailable_reason: 'expired' | 'capacity' | null; evidence: { id: string; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }[] }[] }
+interface ToolProgress {
+  id: string;
+  display_name: string | null;
+  input_preview: Record<string, string>;
+  status: 'running' | 'completed' | 'failed' | 'unknown' | 'not_executed';
+}
+
+const toolProgressLabel: Record<ToolProgress['status'], string> = {
+  running: '运行中', completed: '已完成', failed: '失败', unknown: '结果未确认', not_executed: '未执行',
+};
+
+function TurnToolProgress({ calls }: { calls: ToolProgress[] }) {
+  const running = calls.filter(call => call.status === 'running').length;
+  const unknown = calls.filter(call => call.status === 'unknown').length;
+  return <details className="turn-tool-progress">
+    <summary>工具进度 · 已结束 {calls.length - running}/{calls.length}{running > 0 && ` · 运行中 ${running}`}{unknown > 0 && ` · 结果未确认 ${unknown}`}</summary>
+    <ul>{calls.map(call => <li key={call.id}>
+      <span>{call.display_name}{Object.keys(call.input_preview).length > 0 && <small>{Object.entries(call.input_preview).map(([key, value]) => `${key}: ${value}`).join(' · ')}</small>}</span>
+      <span>{toolProgressLabel[call.status]}</span>
+    </li>)}</ul>
+  </details>;
+}
+
 interface Turn {
   id: string;
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'interrupted' | 'handed_off';
@@ -20,6 +43,7 @@ interface Turn {
   observation: string | null;
   next_step: string | null;
   user_visible: boolean;
+  tool_progress?: ToolProgress[];
 }
 interface WaitingQuestion { id: string; question: string; missing_information_significance: string }
 interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; cursor: string }
@@ -358,7 +382,7 @@ export default function App() {
     let dirty = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let wake: (() => void) | undefined;
-    const appliedChanges = new Set<string>();
+    const cursorIdentity = /^v1\.conversation\.[^.]+\.([^.]+)\.([0-9]{1,19})$/;
     const temporary = new Map<string, Fragment>();
     setLoading(true);
 
@@ -373,7 +397,7 @@ export default function App() {
           if (signal.aborted || generation !== viewGeneration.current) return;
           if (result.id !== id || !Array.isArray(result.messages) || !Array.isArray(result.turns)
               || typeof result.cursor !== 'string' || !result.cursor.startsWith(`v1.conversation.${id}.`)
-              || !/^v1\.conversation\.[^.]+\.[^.]+\.\d+$/.test(result.cursor)) {
+              || !cursorIdentity.test(result.cursor)) {
             throw new SubscriptionError('历史快照无效，请重新读取。');
           }
           if (snapshot && !pinned.current && result.messages.some(message => !snapshot!.messages.some(old => old.id === message.id))) setNewMessages(true);
@@ -410,12 +434,13 @@ export default function App() {
             catch { throw new SubscriptionError('实时数据格式无效，请重新读取。'); }
             if (!data || typeof data !== 'object') throw new SubscriptionError('实时数据格式无效，请重新读取。');
             if (frame.event === 'change') {
-              if (typeof data.change_id !== 'string' || !frame.id.startsWith(`v1.conversation.${id}.`)) throw new SubscriptionError('实时变化身份无效，请重新读取。');
-              if (appliedChanges.has(data.change_id)) return;
-              await read();
+              const change = cursorIdentity.exec(frame.id);
+              if (typeof data.change_id !== 'string' || !frame.id.startsWith(`v1.conversation.${id}.`) || !change) throw new SubscriptionError('实时变化身份无效，请重新读取。');
+              const applied = cursorIdentity.exec(appliedCursor);
+              // A committed snapshot covers every earlier version of the same generation.
+              // PostgreSQL versions are bigint; JS number could conflate adjacent versions.
+              if (!applied || applied[1] !== change[1] || BigInt(applied[2]) < BigInt(change[2])) await read();
               if (signal.aborted) return;
-              appliedChanges.add(data.change_id);
-              if (appliedChanges.size > 1000) appliedChanges.delete(appliedChanges.values().next().value!);
               failures = 0;
               setError('');
             } else {
@@ -808,7 +833,7 @@ export default function App() {
             {turn.status === 'cancelled' && <p className="status" role="status">已取消，未交付回答</p>}
             {turn.status === 'interrupted' && <p className="turn-error" role="status">本轮已中断，未交付回答，不会自动继续。</p>}
             {turn.can_retry && <button type="button" disabled={busy || active || loading} onClick={() => void act('retry', turn)}>重试原消息</button>}
-            {turn.user_visible && turn.rationale && <section className="status" aria-label="处理进度"><p>{turn.rationale}</p>{turn.observation && <p>观察：{turn.observation}</p>}{turn.next_step && <p>下一步：{turn.next_step}</p>}</section>}
+            {turn.tool_progress?.length ? <TurnToolProgress calls={turn.tool_progress} /> : turn.user_visible && turn.rationale && <section className="status" aria-label="处理进度"><p>{turn.rationale}</p>{turn.observation && <p>观察：{turn.observation}</p>}{turn.next_step && <p>下一步：{turn.next_step}</p>}</section>}
             {turn.result_type && turn.investigation_id && <button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>{turn.result_type === 'report' ? '查看调查报告' : turn.result_type === 'handoff' ? '查看调查交接' : '查看调查详情'}</button>}
             {!turn.result_type && turn.status === 'handed_off' && turn.investigation_id && <p className="status">调查已可靠交接。<button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>查看调查报告</button></p>}
             {turn.status === 'queued' && <p className="status" role="status">已接收，等待后台处理</p>}

@@ -19,13 +19,12 @@ from faultlens.context.manager import protocol_messages
 from faultlens.context.turn_trajectory import disambiguate_replay
 from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
 from faultlens.conversations import read_context_message
-from faultlens.investigations import TURN_PROGRESS_PENDING, record_turn_progress as persist_turn_progress
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
 from faultlens.model import ModelFailure, complete
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
-from faultlens.persistence.postgres.tool_progress import record_tool_progress
+from faultlens.persistence.postgres.tool_progress import record_locked_tool_progress, record_tool_progress
 from faultlens.persistence.postgres.tool_wal import record_locked_tool_intent
 from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim, observation_selection_matches
@@ -102,7 +101,8 @@ def assemble_claimed_turn(
             raise ModelFailure("context_cancelled")
 
     def dispatch_locked(conn: Any, call: ToolCall) -> None:
-        notify_tool_dispatch(partial(record_locked_tool_intent, conn), call)
+        notify_tool_dispatch(partial(record_locked_tool_intent, conn), partial(record_locked_tool_progress, conn),
+                             call, registry.get(call.name), policy)
 
     def dispatch_question(call: ToolCall) -> Any:
         with pool.connection() as conn:
@@ -234,10 +234,6 @@ def assemble_claimed_turn(
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
                               connections=connections)
 
-    def record_progress(tool_name: str, result: Any = TURN_PROGRESS_PENDING) -> None:
-        if isinstance(pool, ConnectionPool):
-            persist_turn_progress(pool, turn_uuid, attempt_id, worker_run_id, tool_name, result)
-
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
@@ -252,7 +248,6 @@ def assemble_claimed_turn(
         publish_validated=publish_validated,
         bind_tool_context=bind_tool_context,
         tool_finished=lambda *args: asyncio.to_thread(record_tool_progress, pool, *args),
-        record_turn_progress=record_progress,
         worker_run_id=str(worker_run_id),
         attempt_id=str(attempt_id),
         tool_execution_mode=capability.execution_mode,

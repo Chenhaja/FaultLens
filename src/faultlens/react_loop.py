@@ -129,8 +129,6 @@ class AgentRunInput:
     tool_concurrency: int = 4
     before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
     tool_hooks: ToolCallHooks | Callable[[ToolCall], ToolCallHooks | None] | None = None
-    before_tool_progress: Callable[[int, list[ToolCall]], None] | None = None
-    after_tool_progress: Callable[[int, list[ToolCall]], None] | None = None
     non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
@@ -217,6 +215,9 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         return call
                     finally:
                         call.dispatched |= spec.get("dispatched") is True
+                        # Local dispatch updates the validated call; observation
+                        # access can also update this original pipeline call.
+                        call.display = call.display or spec.get("display")
                     if isinstance(result, TemporaryToolResult):
                         # Only metadata flows through Tool Pipeline hooks and WAL.
                         if runtime.stage_temporary_result is not None:
@@ -242,8 +243,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 runtime.messages.append(assistant)
                 if runtime.before_tool_batch is not None:
                     await runtime.before_tool_batch(model_turn, runtime.messages)
-                if runtime.before_tool_progress is not None:
-                    runtime.before_tool_progress(model_turn, calls)
                 batch = await execute_batch(
                     calls, run_tool, runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
@@ -265,8 +264,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 if runtime.trajectory is not None:
                     archive_batch(runtime.trajectory, assistant_step_seq, assistant, result_messages)
                 notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
-                if runtime.after_tool_progress is not None:
-                    runtime.after_tool_progress(model_turn, list(batch.calls))
                 if batch_failed:
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 handoff = None
@@ -285,8 +282,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         handoff = run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
                         break
                 notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
-                if runtime.after_tool_progress is not None:
-                    runtime.after_tool_progress(model_turn, list(batch.calls))
                 if handoff is not None:
                     return handoff
                 has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)

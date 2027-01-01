@@ -1750,17 +1750,21 @@ def tool_declarations() -> tuple[Any, ...]:
     from faultlens.context import READ_CONTEXT_TOOL
     from faultlens.tool_registry import AgentTool, ExecutionMode
 
+    public_choices: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+        "prometheus_query": (("mode", ("instant", "range")),),
+        "prometheus_discover": (("operation", ("label_names", "label_values", "series")),),
+        "loki_discover": (("operation", ("labels", "label_values")),),
+        "loki_query_logs": (("direction", ("forward", "backward")),),
+        "tempo_discover": (("operation", ("tags", "tag_values")),),
+    }
     return (
         AgentTool("ask_user", ASK_USER_TOOL, ask_user_receipt, "investigations"),
         AgentTool("submit_report", SUBMIT_REPORT_TOOL, complete, "investigations", schema_validation=False),
         AgentTool("read_context_message", READ_CONTEXT_TOOL, read_context_original, "investigations"),
-        *(AgentTool(cast(dict[str, Any], schema)["function"]["name"], schema, execute_prometheus_tool, "investigations",
-                    execution_mode=ExecutionMode.CONCURRENT)
-          for schema in PROMETHEUS_TOOLS),
-        *(AgentTool(cast(dict[str, Any], schema)["function"]["name"], schema, execute_loki_tool, "investigations",
-                    execution_mode=ExecutionMode.CONCURRENT)
-          for schema in LOKI_TOOLS),
-        *(AgentTool(cast(dict[str, Any], schema)["function"]["name"], schema, execute_tempo_tool, "investigations",
-                    execution_mode=ExecutionMode.CONCURRENT)
-          for schema in TEMPO_TOOLS),
+        *(AgentTool(name, schema, executor, "investigations", execution_mode=ExecutionMode.CONCURRENT,
+                    display_name="Prometheus 查询" if name == "prometheus_query" else None,
+                    public_input_choices=public_choices.get(name, ()))
+          for schemas, executor in ((PROMETHEUS_TOOLS, execute_prometheus_tool), (LOKI_TOOLS, execute_loki_tool),
+                                    (TEMPO_TOOLS, execute_tempo_tool))
+          for schema in schemas for name in (cast(dict[str, Any], schema)["function"]["name"],)),
     )

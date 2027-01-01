@@ -27,6 +27,8 @@ class AgentTool:
     owner: str = ""
     schema_validation: bool = True
     execution_mode: ExecutionMode = ExecutionMode.SERIAL
+    display_name: str | None = None
+    public_input_choices: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def advertisement(self) -> Mapping[str, Any]:
         return self.schema

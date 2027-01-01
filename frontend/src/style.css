@@ -31,6 +31,13 @@ h1 { font-size: 19px; margin: 0; font-weight: 550; }
 .message-content { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.85; }
 .user .message-content { background: #eef2ec; border-radius: 10px; padding: 12px 16px; }
 .status { color: #7a897e; font-size: 12px; }
+.turn-tool-progress { margin-block: 5px 8px; color: #425d50; font-size: 12px; }
+.turn-tool-progress summary { width: fit-content; max-width: 100%; cursor: pointer; padding-block: 3px; }
+.turn-tool-progress summary:focus-visible { outline: 3px solid #87b5a3; outline-offset: 2px; }
+.turn-tool-progress ul { list-style: none; margin: 3px 0 0; padding-inline-start: 14px; }
+.turn-tool-progress li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; padding-block: 5px; border-top: 1px solid #e1e5df; }
+.turn-tool-progress li small { display: block; font-size: inherit; overflow-wrap: anywhere; }
+.turn-tool-progress li > :first-child { overflow-wrap: anywhere; }
 .turn-error { color: #943f36; font-size: 13px; padding: 12px; border-left: 2px solid #c17b67; background: #fbf1ed; }
 .turn-error small { display: block; font-family: monospace; margin-top: 5px; }
 .error { color: #8e4035; background: #fcf0ed; padding: 10px 24px; font-size: 13px; max-height: 25vh; overflow: auto; flex-shrink: 0; }
