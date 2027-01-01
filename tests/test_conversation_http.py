@@ -1529,7 +1529,14 @@ def test_structured_logs_have_context_and_no_content(app: Harness) -> None:
     response = app.send(conversation, "独特输入不得出现在日志ABC")
     assert response.status_code == 202
     app.history(conversation, "succeeded")
-    lines = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+    turn_id = response.json()["id"]
+    deadline = time.monotonic() + 2
+    while True:
+        lines = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        if any(line.get("turn_id") == turn_id and line["event"] == "turn_completed" for line in lines):
+            break
+        assert time.monotonic() < deadline, "Worker did not log completion of the delivered Turn"
+        threading.Event().wait(0.05)
     required = {"timestamp", "level", "service", "environment", "logger", "event", "message"}
     assert all(required <= line.keys() for line in lines)
     request_events = [line for line in lines if line.get("request_id") == response.headers["x-request-id"]]

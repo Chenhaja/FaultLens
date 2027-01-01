@@ -141,8 +141,9 @@ def test_parallel_tool_progress_is_readable_before_the_batch_finishes(app: Harne
         upstream.close()
 
 
-@pytest.mark.parametrize("write_failure", [None, "wal", "start", "notification", "progress"],
-                         ids=["durable", "wal-unavailable", "start-unavailable", "notification-unavailable", "progress-unavailable"])
+@pytest.mark.parametrize("write_failure", [None, "wal", "start", "terminal", "notification", "progress"],
+                         ids=["durable", "wal-unavailable", "start-unavailable", "terminal-unavailable",
+                              "notification-unavailable", "progress-unavailable"])
 def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harness, write_failure: str | None) -> None:
     upstream = PrometheusFixture()
     try:
@@ -170,6 +171,7 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
                 table, when = {
                     "wal": ("tool_calls", ""), "progress": ("tool_progress", ""),
                     "start": ("tool_progress", "WHEN (NEW.status='running')"),
+                    "terminal": ("tool_progress", "WHEN (NEW.status='completed')"),
                     "notification": ("durable_changes", "WHEN (NEW.kind='tool_progress.updated')"),
                 }[write_failure]
                 conn.execute("""
@@ -216,11 +218,12 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert snapshot.status_code == 200 and snapshot.json()["value"]["data"]["result"] == [sample]
         calls = detail.json()["tool_calls"]
         assert len(calls) == (0 if write_failure in {"progress", "notification"} else 2)
+        terminal = "unknown" if write_failure == "terminal" else "completed"
         assert turn["tool_progress"] == ([] if not calls else [
             {"id": calls[0]["id"], "display_name": "prometheus query", "status": "not_executed", "input_preview": {}},
-            {"id": calls[1]["id"], "display_name": "Prometheus 查询", "status": "completed", "input_preview": {"mode": "instant"}},
+            {"id": calls[1]["id"], "display_name": "Prometheus 查询", "status": terminal, "input_preview": {"mode": "instant"}},
         ])
-        for index, (call, status) in enumerate(zip(calls, ("failed", "completed"))):
+        for index, (call, status) in enumerate(zip(calls, ("failed", terminal))):
             assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
                             "call_index": index, "status": status, "result": {}}
         assert "metric-one" not in detail.text + snapshot.text
@@ -244,6 +247,39 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert app.history(conversation) == history
         assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
         assert upstream.calls == ["/api/v1/query?query=up"] and len(app.calls) == 2
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("case,pattern", [
+    ("override", "^Prometheus 查询$"),
+    ("rejected_fallback", "^prometheus query$"),
+    ("historical_fallback", "^prometheus query$"),
+])
+def test_tool_label_obeys_sensitive_policy_after_rendering(app: Harness, case: str, pattern: str) -> None:
+    upstream = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, upstream)
+        app.env["FAULTLENS_SENSITIVE_PATTERNS"] = json.dumps([pattern])
+        query = "invalid;query" if case == "rejected_fallback" else "up"
+        app.replies = [conversation_metric_reply(query), {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "读取流程已结束。",
+        }}]}]
+        app.start(worker=True)
+        conversation = app.create()
+        assert app.send(conversation, "读取指标").status_code == 202
+        history = app.history(conversation, "handed_off")
+        if case == "historical_fallback":
+            # Reproduce a 053 display row that predates optional label metadata.
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("UPDATE tool_progress SET display_name=NULL,input_preview='{}' WHERE turn_id=%s",
+                             (history["turns"][0]["id"],))
+            history = app.history(conversation)
+        call, = history["turns"][0]["tool_progress"]
+        assert call["display_name"] == "工具调用"
+        assert call["status"] == ("not_executed" if case == "rejected_fallback" else "completed")
+        assert upstream.calls == ([] if case == "rejected_fallback" else ["/api/v1/query?query=up"])
+        assert len(app.calls) == 2 and not app.reply_overflow
     finally:
         upstream.close()
 

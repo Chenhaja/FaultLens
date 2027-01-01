@@ -132,6 +132,11 @@ test.describe('真实逐工具进度', () => {
       await expect(rows.nth(1)).toContainText('已完成');
       const appliedCursor = cursors.at(-1);
       const streamsBeforeDisconnect = cursors.length;
+      const historyPath = `/api/conversations/${new URL(page.url()).searchParams.get('conversation')}`;
+      let historyReads = 0;
+      page.on('request', request => {
+        if (request.method() === 'GET' && new URL(request.url()).pathname === historyPath) historyReads++;
+      });
       await disconnect(true);
       await expect(page.getByText(/正在从最后成功应用位置接续/)).toBeVisible();
       await signal('release');
@@ -155,6 +160,10 @@ test.describe('真实逐工具进度', () => {
       } else {
         await expect(rows.nth(0)).toContainText('已完成', { timeout: 20_000 });
         await expect(page.getByTestId('assistant-message')).toHaveText('两项读取已结束。');
+        // Replaying the settled batch should not trigger redundant history GETs.
+        // Sample over multiple SSE polls before refreshing the page itself.
+        await page.waitForTimeout(600);
+        expect(historyReads).toBe(1);
         await page.reload();
         await expect(progress.locator('summary')).toHaveText('工具进度 · 已结束 2/2');
       }

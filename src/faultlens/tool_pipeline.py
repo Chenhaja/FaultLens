@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 
+from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.tokens import decode_history_tool_arguments
 from faultlens.tool_registry import AgentTool, ExecutionMode, ToolRegistry, ToolSet, finite_json, validate_tool_call
 
@@ -89,13 +90,34 @@ ToolDispatch = Callable[[ToolExecutionIdentity, str], None]
 ToolProgressStatus = Literal["running", "completed", "failed", "unknown", "not_executed"]
 
 
+def _unchanged_display(value: Any, policy: SensitivePolicy) -> bool:
+    try:
+        safe, count = policy.process(value)
+        return count == 0 and safe == value
+    except SensitiveFailure:
+        return False
+
+
+def safe_tool_display_name(name: str, policy: SensitivePolicy) -> str | None:
+    """Reject labels modified by the active deployment policy, rather than clipping a secret."""
+    bounded = name[:96]
+    if _unchanged_display(name, policy) and (bounded == name or _unchanged_display(bounded, policy)):
+        return bounded
+    generic = "工具调用"
+    return generic if _unchanged_display(generic, policy) else None
+
+
+def safe_tool_input_preview(preview: dict[str, str], policy: SensitivePolicy) -> dict[str, str]:
+    return {key: value for key, value in preview.items() if _unchanged_display({key: value}, policy)}
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDisplay:
-    name: str
+    name: str | None
     input_preview: Mapping[str, str]
 
     @classmethod
-    def from_tool(cls, tool: AgentTool, arguments: Any) -> ToolDisplay:
+    def from_tool(cls, tool: AgentTool, arguments: Any, policy: SensitivePolicy) -> ToolDisplay:
         # Only fixed public choices are displayed. Arbitrary strings, nested
         # arguments, identifiers and query text never reach a display adapter.
         preview = {
@@ -106,14 +128,17 @@ class ToolDisplay:
         # Bound serialized bytes including multibyte characters/JSON escaping.
         if len(json.dumps(preview, ensure_ascii=False).encode("utf-8")) > 512:
             preview = {}
-        return cls((tool.display_name or tool.name.replace("_", " "))[:96], preview)
+        label = tool.display_name or tool.name.replace("_", " ")
+        return cls(safe_tool_display_name(label, policy), safe_tool_input_preview(preview, policy))
 
 
 RecordToolProgress = Callable[[ToolExecutionIdentity, int, str, ToolProgressStatus, ToolDisplay | None], None]
 ToolProgressRecorder = Callable[[ToolExecutionIdentity, int, str, ToolProgressStatus, ToolDisplay | None], Awaitable[None]]
 
 
-def notify_tool_dispatch(wal: ToolDispatch, progress: RecordToolProgress, call: ToolCall, tool: AgentTool) -> None:
+def notify_tool_dispatch(
+    wal: ToolDispatch, progress: RecordToolProgress, call: ToolCall, tool: AgentTool, policy: SensitivePolicy,
+) -> None:
     """Fan out tool.started at actual admission, isolating each adapter."""
     call.dispatched = True
     if call.execution_identity is None or call.identity is None:
@@ -125,7 +150,7 @@ def notify_tool_dispatch(wal: ToolDispatch, progress: RecordToolProgress, call: 
         logger.warning("Tool intent persistence failed", extra={"event": "tool_intent_persistence_failed",
                                                                  "turn_id": call.execution_identity.turn_id})
     try:
-        call.display = ToolDisplay.from_tool(tool, call.arguments)
+        call.display = ToolDisplay.from_tool(tool, call.arguments, policy)
         progress(call.execution_identity, call.identity.model_turn, call.name, "running", call.display)
     except Exception:
         _warn_tool_progress(call.execution_identity)

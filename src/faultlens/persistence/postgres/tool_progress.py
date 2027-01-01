@@ -9,6 +9,12 @@ from faultlens.persistence.postgres.turn_gate import lock_live_turn_claim
 from faultlens.tool_pipeline import ToolDisplay, ToolExecutionIdentity, ToolProgressStatus
 
 
+# Both public views select p (progress) relative to its current Turn t.
+# A terminal Turn does not prove that an open tool result was confirmed.
+PUBLIC_TOOL_STATUS = """CASE WHEN p.status='running' AND t.status NOT IN ('running','cancelling')
+                             THEN 'unknown' ELSE p.status END"""
+
+
 def record_locked_tool_progress(
     conn: Any, identity: ToolExecutionIdentity, model_turn: int,
     tool_name: str, status: ToolProgressStatus, display: ToolDisplay | None,

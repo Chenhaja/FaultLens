@@ -100,7 +100,7 @@ def assemble_claimed_turn(
 
     def dispatch_locked(conn: Any, call: ToolCall) -> None:
         notify_tool_dispatch(partial(record_locked_tool_intent, conn), partial(record_locked_tool_progress, conn),
-                             call, registry.get(call.name))
+                             call, registry.get(call.name), policy)
 
     def dispatch_question(call: ToolCall) -> Any:
         with pool.connection() as conn:
