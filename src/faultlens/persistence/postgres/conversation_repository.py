@@ -48,25 +48,27 @@ class PostgresConversationRepository:
                         SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
                           AND s.turn_id IS NOT NULL AND s.status<>'included'
                     )
-                ), deliverable_attempts AS (
-                    SELECT t.id,t.user_message_id,t.assistant_message_id,t.attempt_number,t.input_note,
-                           row_number() OVER (PARTITION BY t.user_message_id ORDER BY t.attempt_number) AS input_rank,
+                ), attempts AS (
+                    SELECT t.id,t.user_message_id,t.attempt_number,t.input_note,t.status,
+                           min(t.attempt_number) FILTER (WHERE t.id=%(turn)s OR t.assistant_message_id IS NOT NULL)
+                           OVER (PARTITION BY t.user_message_id) AS first_input_attempt,
                            max(answer.seq) OVER (PARTITION BY t.user_message_id ORDER BY t.attempt_number
                                                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous_answer_seq
                     FROM turns t LEFT JOIN messages answer ON answer.id=t.assistant_message_id
-                    WHERE t.conversation_id=%(conversation)s AND (t.id=%(turn)s OR t.assistant_message_id IS NOT NULL)
+                    WHERE t.conversation_id=%(conversation)s
                 )
                 SELECT id,role,content,input_note FROM (
-                    SELECT m.id::text,m.role,m.content,first.input_note,m.seq,0 AS attempt_number
-                    FROM visible_messages m LEFT JOIN deliverable_attempts first
-                      ON first.user_message_id=m.id AND first.input_rank=1 AND m.role='user'
+                    SELECT m.id::text,m.role,m.content,first.input_note,m.seq,coalesce(first.attempt_number,0) AS attempt_number
+                    FROM visible_messages m LEFT JOIN attempts first
+                      ON first.user_message_id=m.id AND first.attempt_number=first.first_input_attempt AND m.role='user'
                     WHERE m.role<>'user' OR first.id IS NOT NULL OR NOT EXISTS (
-                        SELECT 1 FROM turns t WHERE t.user_message_id=m.id AND t.status IN ('cancelled','interrupted')
+                        SELECT 1 FROM attempts t WHERE t.user_message_id=m.id
+                          AND (t.status IN ('cancelled','interrupted') OR t.input_note IS NOT NULL)
                     )
                     UNION ALL
                     SELECT t.id::text,'user','',t.input_note,coalesce(t.previous_answer_seq,m.seq),t.attempt_number
-                    FROM deliverable_attempts t JOIN visible_messages m ON m.id=t.user_message_id
-                    WHERE t.input_rank>1 AND t.input_note IS NOT NULL
+                    FROM attempts t JOIN visible_messages m ON m.id=t.user_message_id
+                    WHERE t.input_note IS NOT NULL AND t.attempt_number IS DISTINCT FROM t.first_input_attempt
                 ) segments ORDER BY seq,attempt_number
             """, {"conversation": self.conversation_id, "turn": self.turn_id}).fetchall()
             # Compacted prose is indivisible. Ignore only summaries with known

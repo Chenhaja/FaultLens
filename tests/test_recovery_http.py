@@ -240,6 +240,57 @@ worker.main()
     assert [m["content"] for m in app.history(conversation)["messages"] if m["role"] == "user"] == [question]
 
 
+@pytest.mark.parametrize("next_action", ["send", "retry"])
+def test_input_note_survives_when_receiving_turn_delivers_no_reply(app: Harness, next_action: str) -> None:
+    app.start()
+    conversation = app.create()
+    interrupted = app.send(conversation, "旧轮原文不能进入模型历史").json()
+    crash = '''
+import os
+from faultlens import worker
+original = worker.complete_conversation
+async def disappear(*args, **kwargs):
+    await original(*args, **kwargs)
+    os._exit(74)
+worker.complete_conversation = disappear
+worker.main()
+'''
+    assert supervised(app, crash).wait(25) == 74, app.log_text()
+    assert app.history(conversation)["turns"][-1]["status"] == "interrupted"
+
+    original = "接收附注但没有交付回复的输入"
+    receiver = app.send(conversation, original).json()
+    app.model_status = 503
+    assert supervised(app, ONCE + "\nworker.main()\n").wait(25) == 0, app.log_text()
+    history = app.history(conversation, "failed")
+    assert history["turns"][-1]["assistant_message_id"] is None
+    annotation, = [m["content"] for m in app.calls[-1]["body"]["messages"] if "[处理附注：" in (m.get("content") or "")]
+    note, source_text = annotation.split("\n\n", 1)
+    assert source_text == original
+
+    later = "另一个问题"
+    if next_action == "retry":
+        accepted = app.client.post(f"/api/conversations/{conversation}/turns/{receiver['id']}/retry",
+                                   json={"submission_id": str(uuid4())})
+        assert accepted.json()["user_message_id"] == receiver["user_message_id"]
+    else:
+        accepted = app.send(conversation, later)
+    assert accepted.status_code == 202, accepted.text
+    app.model_status = 200
+    assert supervised(app, ONCE + "\nworker.main()\n").wait(25) == 0, app.log_text()
+    assert len(app.calls) == 3 and not app.reply_overflow
+    users = [m["content"] for m in app.calls[-1]["body"]["messages"] if m["role"] == "user"]
+    assert users[-2:] == [note, original if next_action == "retry" else later]
+    assert sum(original in entry for entry in users) == (1 if next_action == "retry" else 0)
+    assert not any("旧轮原文不能进入模型历史" in entry for entry in users)
+    history = app.history(conversation, "succeeded")
+    assert history["turns"][0]["id"] == interrupted["id"]
+    assert [m["content"] for m in history["messages"] if m["role"] == "user"] == [
+        "旧轮原文不能进入模型历史", original, *([later] if next_action == "send" else []),
+    ]
+    assert note not in json.dumps(history, ensure_ascii=False)
+
+
 @pytest.mark.parametrize("queue_state", ["todo", "doing"], ids=["legacy-staged", "legacy-staged-fetched"])
 def test_supervisor_does_not_execute_preexisting_staged_turn(app: Harness, queue_state: str) -> None:
     """The old version staged a proven dead Turn as queued with no live owner."""

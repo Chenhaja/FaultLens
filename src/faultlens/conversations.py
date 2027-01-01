@@ -42,24 +42,29 @@ def read_context_message(
     with pool.connection() as conn:
         if claim is not None:
             claim(conn)
-        row = conn.execute(
-            "SELECT m.role,m.id,retired.reason "
-            "FROM messages m LEFT JOIN canonical_report_retirements retired "
+        scope = (
+            " FROM messages m LEFT JOIN canonical_report_retirements retired "
             "ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id "
             "WHERE m.id=%s AND m.conversation_id=%s AND NOT EXISTS ("
             "SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id "
-            "AND s.turn_id IS NOT NULL AND s.status<>'included')",
-            (message_id, conversation_id),
+            "AND s.turn_id IS NOT NULL AND s.status<>'included')"
+        )
+        params = (message_id, conversation_id)
+        if on_dispatch is not None:
+            admitted = conn.execute("SELECT retired.reason" + scope, params).fetchone()
+            if admitted is not None and admitted["reason"] is None:
+                on_dispatch(conn)
+        # The payload read itself must check retirement and scope at the same
+        # snapshot as the content; admission may precede a concurrent tombstone.
+        row = conn.execute(
+            "SELECT m.role,CASE WHEN retired.report_id IS NULL THEN m.content END AS content,retired.reason" + scope,
+            params,
         ).fetchone()
         if row is None:
             return {"message_id": str(message_id), "status": "unavailable"}
         if row["reason"] is not None:
             return {"message_id": str(message_id), "status": "unavailable", "report_unavailable_reason": row["reason"]}
-        if on_dispatch is not None:
-            on_dispatch(conn)
-        content = conn.execute("SELECT content FROM messages WHERE id=%s AND conversation_id=%s", (
-            message_id, conversation_id,
-        )).fetchone()["content"]
+        content = row["content"]
     end = min(len(content), offset + 1024)
     return {"message_id": str(message_id), "source": row["role"], "content": content[offset:end],
             "offset": offset, "next_offset": end if end < len(content) else None,
