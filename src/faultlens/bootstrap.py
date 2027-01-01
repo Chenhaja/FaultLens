@@ -15,6 +15,8 @@ from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.evidence_request import (
     EvidenceRef, TemporaryEvidence, project_available_evidence, project_evidence_request,
 )
+from faultlens.context.manager import protocol_messages
+from faultlens.context.turn_trajectory import disambiguate_replay
 from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
 from faultlens.conversations import read_context_message
 from faultlens.investigations import TURN_PROGRESS_PENDING, record_turn_progress as persist_turn_progress
@@ -223,7 +225,8 @@ def assemble_claimed_turn(
             # transport. Only the local claim/availability check fences task creation.
             view = project_evidence_request(settings, request, tools, pending)
             view = preparer.project_historical_topology(view, tools)
-            return await complete(settings, project_conversation_dialogue(settings, view, tools), tools=tools)
+            view = protocol_messages(project_conversation_dialogue(settings, disambiguate_replay(view), tools))
+            return await complete(settings, view, tools=tools)
 
         return send()
 
@@ -259,4 +262,5 @@ def assemble_claimed_turn(
         stage_temporary_result=temporary.stage,
         session_source=store,
         snapshot_preparer=preparer,
+        count_tool_body=settings.token_counter.count_tool_body,
     )

@@ -5,10 +5,12 @@ import asyncio
 import copy
 import logging
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
 
 from faultlens.context.request import ConversationContextPreparer, SnapshotPreparer
+from faultlens.context.turn_trajectory import TurnTrajectory, bounded_tool_content
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import (
     ConversationContextSource, ConversationDelivery, SessionLoad, SessionSource, TurnSaveError,
@@ -85,6 +87,7 @@ class ClaimedTurnInput:
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
     session_source: SessionSource | None = None
     snapshot_preparer: SnapshotPreparer | None = None
+    count_tool_body: Callable[[str], int] | None = None
 
 
 async def _assemble_turn(
@@ -138,12 +141,14 @@ async def _assemble_turn(
         sensitive_processed = sensitive_processed or count > 0
         return value
 
+    trajectory: TurnTrajectory | None = [] if turn.count_tool_body is not None else None
+
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
         summary = prepared.summary
         if sessions is not None and session is not None and loaded is not None:
             # Stage before any finalization I/O. Only the formal transaction
             # decides whether cancellation or a lost claim rejects delivery.
-            sessions.stage(turn.conversation_id, session, loaded.current, result, summary)
+            sessions.stage(turn.conversation_id, session, loaded.current, result, summary, trajectory)
         if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
             # Temporary fragments are optional, not part of formal delivery.
             try:
@@ -156,6 +161,7 @@ async def _assemble_turn(
             saved = await turn.delivery.deliver(
                 messages, result, summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+                **({"trajectory": trajectory} if trajectory is not None else {}),
             )
         except TurnSaveError as exc:
             if exc.rejected and sessions is not None and session is not None:
@@ -202,6 +208,9 @@ async def _assemble_turn(
             non_investigative_tools=turn.non_investigative_tools,
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
+            trajectory=trajectory,
+            **({"encode_result": partial(bounded_tool_content, count_tokens=turn.count_tool_body)}
+               if turn.count_tool_body is not None else {}),
         ),
         deliver=deliver, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
         selected_investigation_id=selected_investigation_id,

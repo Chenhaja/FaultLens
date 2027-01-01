@@ -1,10 +1,11 @@
 """Conversation history and Turn delivery interfaces used by the Harness."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import UUID
 
+from faultlens.context.turn_trajectory import TurnTrajectory
 from faultlens.react_loop import AgentRunResult
 
 
@@ -49,6 +50,7 @@ class TurnSegment:
     assistant: dict[str, Any] | None = None
     input_note: dict[str, Any] | None = None
     include_user: bool = True
+    trajectory: TurnTrajectory = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,5 +92,5 @@ class ConversationDelivery(Protocol):
     async def deliver(
         self, messages: list[dict[str, Any]], result: AgentRunResult, *,
         summary: dict[str, Any] | None, sensitive_processed: bool,
-        selected_investigation_id: UUID | None = None,
+        selected_investigation_id: UUID | None = None, trajectory: TurnTrajectory | None = None,
     ) -> SavedTurn | None: ...

@@ -11,6 +11,7 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from faultlens.context.turn_trajectory import TurnTrajectory
 from faultlens.investigation_title import investigation_display_name
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import (
@@ -99,7 +100,10 @@ class PostgresConversationRepository:
             # The historical read interface permits a non-matching Turn, but
             # must never project that Turn's references into this conversation.
             return ConversationHistory([], None, [])
-        return replace(loaded.context, messages=Session.project(loaded.segments, loaded.legacy_messages, loaded.current))
+        return replace(loaded.context, messages=Session.project(
+            loaded.segments, loaded.legacy_messages, loaded.current,
+            include_history_transcript=bool(loaded.snapshot and loaded.snapshot.include_history_transcript),
+        ))
 
     def _load_turn_context(self, conn: Any, *, summary_needed: bool) -> ConversationHistory:
         running = _running_investigation(conn, self.conversation_id)
@@ -147,7 +151,7 @@ class PostgresConversationRepository:
     async def deliver(
         self, messages: list[dict[str, Any]], result: AgentRunResult, *,
         summary: dict[str, Any] | None, sensitive_processed: bool,
-        selected_investigation_id: UUID | None = None,
+        selected_investigation_id: UUID | None = None, trajectory: TurnTrajectory | None = None,
     ) -> SavedTurn | None:
         rejected = False
 
@@ -160,7 +164,7 @@ class PostgresConversationRepository:
                 _deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
                 owner=(self.attempt_id, self.worker_run_id), summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
-                save_execution_context=False, mark_rejected=mark_rejected,
+                save_execution_context=False, mark_rejected=mark_rejected, trajectory=trajectory,
             )
         except (PostgresError, PoolTimeout) as exc:
             raise TurnSaveError(rejected=rejected) from exc
@@ -176,7 +180,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
         return []
     rows = conn.execute("""
         SELECT t.turn_seq,um.id AS user_id,um.seq AS user_seq,um.content AS user_content,
-               t.input_note,
+               t.input_note,CASE WHEN retired.report_id IS NULL THEN t.tool_trajectory END AS tool_trajectory,
                (t.status IN ('succeeded','handed_off') OR
                 (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted')) AS include_user,
                CASE WHEN retired.report_id IS NULL THEN am.id END AS assistant_id,
@@ -197,7 +201,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
         {"id": str(row["user_id"]), "role": "user", "content": row["user_content"], "seq": row["user_seq"]},
         {"id": str(row["assistant_id"]), "role": "assistant", "content": row["assistant_content"], "seq": row["assistant_seq"]}
         if row["assistant_id"] is not None else None,
-        input_note=row["input_note"], include_user=row["include_user"],
+        input_note=row["input_note"], include_user=row["include_user"], trajectory=row["tool_trajectory"] or [],
     ) for row in rows]
 
 
@@ -253,7 +257,7 @@ def _deliver_turn(
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
     save_execution_context: bool = True,
-    mark_rejected: Callable[[], None] | None = None,
+    mark_rejected: Callable[[], None] | None = None, trajectory: TurnTrajectory | None = None,
 ) -> tuple[UUID | None, SavedTurn] | None:
     """Atomically persist one Turn and any Investigation materialization.
 
@@ -488,6 +492,9 @@ def _deliver_turn(
                     "VALUES (%s,%s,%s,'failed')",
                     (investigation_id, turn_id, conversation_id),
                 )
+            if trajectory is not None:
+                conn.execute("UPDATE turns SET tool_trajectory=%s WHERE conversation_id=%s AND id=%s",
+                             (Jsonb(trajectory), conversation_id, turn_id))
             saved = SavedTurn(
                 conversation["next_seq"] - int(assistant_id is None),
                 {"id": str(assistant_id), "role": "assistant", "content": assistant_body} if assistant_id else None,

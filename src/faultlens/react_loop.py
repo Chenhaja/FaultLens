@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Any, Awaitable, Callable
 
 from faultlens.model import ModelFailure
+from faultlens.context.turn_trajectory import TurnTrajectory, archive_batch
 from faultlens.tool_pipeline import (
     AfterBatch,
     CallState,
@@ -133,6 +134,8 @@ class AgentRunInput:
     non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
+    trajectory: TurnTrajectory | None = None
+    encode_result: Callable[[Any], str] = encode_tool_result
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -235,7 +238,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     return ToolExecutionIdentity(runtime.conversation_id, runtime.turn_id, attempt_id, worker_run_id,
                                                  assistant_step_seq, index, call_id)
 
-                runtime.messages.append({"content": None, **message, "tool_calls": history_calls})
+                assistant = {"content": None, **message, "tool_calls": history_calls}
+                runtime.messages.append(assistant)
                 if runtime.before_tool_batch is not None:
                     await runtime.before_tool_batch(model_turn, runtime.messages)
                 if runtime.before_tool_progress is not None:
@@ -251,11 +255,15 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     tool_finished=runtime.tool_finished,
                 )
                 batch_failed = any(call.state is CallState.FAILED for call in batch.calls)
+                result_messages = []
                 for call in batch.calls:
-                    tool_message = {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
+                    tool_message = {"role": "tool", "tool_call_id": call.call_id, "content": runtime.encode_result(call.result)}
                     if runtime.stage_temporary_result is not None and (pending := temporary.pop(call.call_id, None)) is not None:
                         runtime.stage_temporary_result(tool_message, pending)
-                    runtime.messages.append(tool_message)
+                    result_messages.append(tool_message)
+                runtime.messages.extend(result_messages)
+                if runtime.trajectory is not None:
+                    archive_batch(runtime.trajectory, assistant_step_seq, assistant, result_messages)
                 notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                 if runtime.after_tool_progress is not None:
                     runtime.after_tool_progress(model_turn, list(batch.calls))

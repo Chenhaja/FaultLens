@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from faultlens.context.input_note import render_input_note
+from faultlens.context.turn_trajectory import TurnTrajectory, replay_trajectory
 from faultlens.persistence.contracts.conversation_repository import (
     ConversationSnapshot, SavedTurn, SessionCursor, SessionLoad, TurnSegment,
 )
@@ -27,7 +28,7 @@ class Session:
 
     @staticmethod
     def project(segments: list[TurnSegment], legacy_messages: list[dict[str, Any]],
-                current: TurnSegment) -> list[dict[str, Any]]:
+                current: TurnSegment, *, include_history_transcript: bool = False) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = []
         seen: set[str] = set()
         legacy = iter(legacy_messages)
@@ -48,6 +49,8 @@ class Session:
                 # The receiving Turn owns the note, even when its input is
                 # excluded or its original has already appeared in history.
                 history.append({"role": "user", "content": note, "id": f"input-note:{turn.turn_seq}"})
+            if turn is not current and include_history_transcript:
+                history.extend(replay_trajectory(turn.turn_seq, turn.trajectory))
             if turn.assistant is not None:
                 append_legacy_before(turn.assistant["seq"])
                 history.append(turn.assistant)
@@ -59,7 +62,8 @@ class Session:
         return history
 
     def messages(self, current: TurnSegment) -> list[dict[str, Any]]:
-        return deepcopy(self.project(self.segments, self.legacy_messages, current))
+        return deepcopy(self.project(self.segments, self.legacy_messages, current,
+                                     include_history_transcript=self.snapshot.include_history_transcript))
 
 
 @dataclass(slots=True)
@@ -100,11 +104,11 @@ class Sessions:
         )
 
     def stage(self, conversation_id: str, session: Session, current: TurnSegment,
-              result: AgentRunResult, summary: dict[str, Any] | None) -> None:
+              result: AgentRunResult, summary: dict[str, Any] | None, trajectory: TurnTrajectory | None) -> None:
         body = result.failure_notice if result.status is AgentRunStatus.FAILED else result.assistant_content
         assistant = {"id": str(uuid4()), "role": "assistant", "content": body,
                      "seq": session.cursor.message_seq + 1} if body else None
-        session.segments.append(replace(current, assistant=assistant))
+        session.segments.append(replace(current, assistant=assistant, trajectory=trajectory or []))
         if summary is not None and result.status is not AgentRunStatus.FAILED:
             session.summary = summary
         self._entries[conversation_id] = session
