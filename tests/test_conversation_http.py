@@ -1933,6 +1933,54 @@ def test_conversation_turn_rejects_unadmitted_tool_without_extra_model_call(
         assert conn.execute("SELECT count(*) FROM investigation_tool_calls").fetchone() == (0,)
 
 
+def test_cold_session_replays_complete_batches_without_provider_id_collisions(app: Harness) -> None:
+    from test_recovery_http import ONCE, supervised
+
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="4096", FAULTLENS_MODEL_CONTEXT_TOKENS="4224",
+                   FAULTLENS_MAX_CONTEXT_BYTES="16384")
+    app.start()
+    conversation = app.create()
+    first_user = "First observation: queues were slow."
+    first = app.send(conversation, first_user).json()
+    calls = [{"id": call_id, "type": "function", "function": {"name": "read_context_message",
+              "arguments": json.dumps({"message_id": source, "offset": 0})}}
+             for call_id, source in [("provider-reused", first["user_message_id"]), ("bad-source", "not-a-uuid")]]
+    batch = {"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": "Reading the supplied record.", "tool_calls": calls,
+    }}]}
+    report = "Only a user statement was available; the second record could not be read."
+    reply = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]}
+    app.replies = [batch, reply]
+    assert supervised(app, ONCE + "worker.main()").wait(timeout=25) == 0, app.log_text()
+    assert app.history(conversation)["messages"][-1]["content"] == report
+    first_round_results = app.calls[-1]["body"]["messages"][-2:]
+    assert [item["role"] for item in first_round_results] == ["tool", "tool"]
+    assert json.loads(first_round_results[0]["content"])["content"] == first_user
+    assert json.loads(first_round_results[1]["content"])["status"] == "unavailable"
+
+    newer = "Compare the historical record to this new question."
+    assert app.send(conversation, newer).status_code == 202
+    app.replies = [batch, app.reply]
+    assert supervised(app, ONCE + "worker.main()").wait(timeout=25) == 0, app.log_text()
+    assert len(app.calls) == 4 and not app.reply_overflow
+    previous_user, assistant, first_tool, second_tool, final_reply, current = app.calls[2]["body"]["messages"][2:]
+    assert previous_user == {"role": "user", "content": first_user}
+    assert assistant["content"] == "Reading the supplied record."
+    assert [c["function"] for c in assistant["tool_calls"]] == [c["function"] for c in calls]
+    historical_ids = [call["id"] for call in assistant["tool_calls"]]
+    assert len(set(historical_ids)) == 2 and set(historical_ids).isdisjoint({"provider-reused", "bad-source"})
+    assert [first_tool, second_tool] == [
+        {**item, "tool_call_id": historical_id}
+        for item, historical_id in zip(first_round_results, historical_ids, strict=True)
+    ]
+    assert final_reply == {"role": "assistant", "content": report}
+    assert current == {"role": "user", "content": newer}
+    assert app.calls[3]["body"]["messages"][-2:] == first_round_results
+    assert [message["content"] for message in app.history(conversation)["messages"]] == [
+        first_user, report, newer, "模型审计回答",
+    ]
+
+
 def test_conversation_turn_rejects_repeated_model_wire_id_before_next_request(app: Harness) -> None:
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="4096", FAULTLENS_MODEL_CONTEXT_TOKENS="4224",
                    FAULTLENS_MAX_CONTEXT_BYTES="16384")
