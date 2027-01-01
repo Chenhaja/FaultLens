@@ -741,12 +741,12 @@ def test_worker_keeps_control_receipts_scoped_to_their_conversation_turn(deliver
                         "SELECT task_name,args->>'turn_id' AS turn_id FROM procrastinate_jobs ORDER BY id"
                     ).fetchall() == [{"task_name": "faultlens.answer", "turn_id": turn["id"]}
                                      for turn in (foreign, first, next_turn, fresh)]
-                    delivered = conn.execute(
+                    question_receipt = conn.execute(
                         "SELECT response->'question_receipt' AS receipt FROM turns WHERE id=%s", (first["id"],),
                     ).fetchone()["receipt"]
-                    assert delivered == {"status": "question", "call_id": "clarify", "question": assistant["content"],
-                                         "missing_information_significance": "Limits the scope", "question_id": delivered["question_id"]}
-                    UUID(delivered["question_id"])
+                    assert question_receipt == {"status": "question", "call_id": "clarify", "question": assistant["content"],
+                                         "missing_information_significance": "Limits the scope", "question_id": question_receipt["question_id"]}
+                    UUID(question_receipt["question_id"])
                     wal = conn.execute(
                         "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                         "WHERE turn_id=ANY(%s) ORDER BY intended_at,call_index",
