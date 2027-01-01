@@ -86,19 +86,49 @@ class ToolExecutionIdentity:
 
 
 ToolDispatch = Callable[[ToolExecutionIdentity, str], None]
+ToolProgressStatus = Literal["running", "completed", "failed", "unknown", "not_executed"]
 
 
-def notify_tool_dispatch(callback: ToolDispatch | None, call: ToolCall) -> None:
-    """Notify an isolated adapter after actual admission and before dispatch."""
+@dataclass(frozen=True, slots=True)
+class ToolDisplay:
+    name: str
+    input_preview: Mapping[str, str]
+
+    @classmethod
+    def from_tool(cls, tool: AgentTool, arguments: Any) -> ToolDisplay:
+        # Only fixed public choices are displayed. Arbitrary strings, nested
+        # arguments, identifiers and query text never reach a display adapter.
+        preview = {
+            key: value for key, choices in tool.public_input_choices[:4]
+            if len(key) <= 40 and isinstance(arguments, dict)
+            and isinstance(value := arguments.get(key), str) and len(value) <= 40 and value in choices
+        }
+        # Bound serialized bytes including multibyte characters/JSON escaping.
+        if len(json.dumps(preview, ensure_ascii=False).encode("utf-8")) > 512:
+            preview = {}
+        return cls((tool.display_name or tool.name.replace("_", " "))[:96], preview)
+
+
+RecordToolProgress = Callable[[ToolExecutionIdentity, int, str, ToolProgressStatus, ToolDisplay | None], None]
+ToolProgressRecorder = Callable[[ToolExecutionIdentity, int, str, ToolProgressStatus, ToolDisplay | None], Awaitable[None]]
+
+
+def notify_tool_dispatch(wal: ToolDispatch, progress: RecordToolProgress, call: ToolCall, tool: AgentTool) -> None:
+    """Fan out tool.started at actual admission, isolating each adapter."""
     call.dispatched = True
-    if callback is None or call.execution_identity is None:
+    if call.execution_identity is None or call.identity is None:
         return
     try:
-        callback(call.execution_identity, call.name)
+        wal(call.execution_identity, call.name)
     except Exception:
         # Exception messages and call arguments can contain private material.
         logger.warning("Tool intent persistence failed", extra={"event": "tool_intent_persistence_failed",
                                                                  "turn_id": call.execution_identity.turn_id})
+    try:
+        call.display = ToolDisplay.from_tool(tool, call.arguments)
+        progress(call.execution_identity, call.identity.model_turn, call.name, "running", call.display)
+    except Exception:
+        _warn_tool_progress(call.execution_identity)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,10 +168,12 @@ class ToolCall:
     identity: ToolWalIdentity | None = None
     execution_identity: ToolExecutionIdentity | None = None
     dispatched: bool = False
+    display: ToolDisplay | None = None
 
 
-ToolProgressStatus = Literal["running", "completed", "failed", "unknown", "not_executed"]
-ToolProgressRecorder = Callable[[ToolExecutionIdentity, int, str, ToolProgressStatus], Awaitable[None]]
+def _warn_tool_progress(identity: ToolExecutionIdentity) -> None:
+    logger.warning("Tool progress persistence failed", extra={"event": "tool_progress_persistence_failed",
+                                                               "turn_id": identity.turn_id})
 
 
 async def _notify_tool_finished(recorder: ToolProgressRecorder | None, call: ToolCall) -> None:
@@ -159,10 +191,10 @@ async def _notify_tool_finished(recorder: ToolProgressRecorder | None, call: Too
     else:
         status = "completed"
     try:
-        await recorder(call.execution_identity, call.identity.model_turn, call.name, status)
+        await recorder(call.execution_identity, call.identity.model_turn, call.name, status,
+                       call.display if call.dispatched else None)
     except Exception:
-        logger.warning("Tool progress persistence failed", extra={"event": "tool_progress_persistence_failed",
-                                                                   "turn_id": call.execution_identity.turn_id})
+        _warn_tool_progress(call.execution_identity)
 
 
 class _MalformedToolArguments(dict[str, str]):

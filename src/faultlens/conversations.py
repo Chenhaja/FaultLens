@@ -143,7 +143,21 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         canonical_results = {result["id"]: result for result in canonical_turn_results(conn, conversation_id)}
+        progress_by_turn: dict[UUID, list[dict[str, Any]]] = {}
+        for call in conn.execute("""
+            SELECT p.turn_id,p.id,
+                   COALESCE(p.display_name, left(replace(p.tool_name,'_',' '),96)) AS display_name,
+                   p.input_preview,
+                   CASE WHEN p.status='running' AND t.status NOT IN ('running','cancelling')
+                        THEN 'unknown' ELSE p.status END AS status
+            FROM tool_progress p JOIN turns t
+              ON t.conversation_id=p.conversation_id AND t.id=p.turn_id AND t.attempt_id=p.attempt_id
+            WHERE p.conversation_id=%s
+            ORDER BY p.turn_id,p.assistant_step_seq,p.call_index
+        """, (conversation_id,)).fetchall():
+            progress_by_turn.setdefault(call.pop("turn_id"), []).append(call)
         for turn in turns:
+            turn["tool_progress"] = progress_by_turn.get(turn["id"], [])
             turn["can_retry"] = turn["status"] in {"failed", "interrupted"} and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
             if (result := canonical_results.get(turn["id"])) is not None:
                 # The formal assistant body is already in messages. Keep one

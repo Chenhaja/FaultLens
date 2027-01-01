@@ -65,6 +65,99 @@ test('实时半帧及跨中文字符 EOF 可恢复但确定坏编码永久失败
   } finally { globalThis.fetch = original; }
 });
 
+test.describe('真实逐工具进度', () => {
+  for (const interrupted of [false, true]) {
+    test(interrupted ? '中断后刷新保留已完成和结果未确认项' : '快工具独立更新，刷新和断线重连恢复进度', async ({ page }) => {
+      const directory = process.env.FAULTLENS_TOOL_PROGRESS_FIXTURE;
+      test.skip(!directory, 'Run with the real tool progress browser fixture');
+      test.setTimeout(90_000);
+      await page.addInitScript(() => {
+        const fetchNative = window.fetch.bind(window);
+        let stream: AbortController | undefined;
+        let disconnected = false;
+        const disconnectProgressStream = (disconnect: boolean) => {
+          disconnected = disconnect;
+          if (disconnect) stream?.abort();
+        };
+        window.addEventListener('faultlens-test-progress-connection', event => {
+          disconnectProgressStream((event as CustomEvent<boolean>).detail);
+        });
+        window.fetch = (input, init) => {
+          if (!String(input).includes('/events?')) return fetchNative(input, init);
+          if (disconnected) return Promise.reject(new TypeError('Connection closed by test'));
+          stream = new AbortController();
+          const signal = init?.signal ? AbortSignal.any([stream.signal, init.signal]) : stream.signal;
+          return fetchNative(input, { ...init, signal });
+        };
+      });
+      const disconnect = (value: boolean) => page.evaluate(disconnected => {
+        window.dispatchEvent(new CustomEvent('faultlens-test-progress-connection', { detail: disconnected }));
+      }, value);
+      const cursors: string[] = [];
+      page.on('response', response => {
+        if (response.ok() && response.url().includes('/events?')) {
+          const cursor = new URL(response.url()).searchParams.get('cursor');
+          if (cursor) cursors.push(cursor);
+        }
+      });
+      const signal = (name: string) => writeFile(`${directory}/${name}`, '');
+      const question = '并行读取指标';
+      await page.goto('/');
+      await page.getByRole('button', { name: '新建会话' }).click();
+      await page.getByLabel('消息', { exact: true }).fill(question);
+      const accepted = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/messages'));
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      expect((await accepted).status()).toBe(202);
+      await signal('queued');
+
+      const progress = page.locator('details').filter({ has: page.locator('summary', { hasText: '工具进度' }) });
+      const rows = progress.locator('li');
+      const initial = '工具进度 · 已结束 1/2 · 运行中 1';
+      await expect(progress.locator('summary')).toHaveText(initial, { timeout: 20_000 });
+      await expect(rows.first()).toBeHidden();
+      await progress.locator('summary').click();
+      await expect(rows.nth(0)).toContainText('运行中');
+      await expect(rows.nth(1)).toContainText('已完成');
+      await expect(rows.first()).toContainText('mode: instant');
+      await expect(page.locator('body')).not.toContainText(/slow_metric|fast_metric|hidden_observation_output/);
+
+      const streamsBeforeReload = cursors.length;
+      await page.reload();
+      await expect(progress.locator('summary')).toHaveText(initial);
+      await expect.poll(() => cursors.length).toBeGreaterThan(streamsBeforeReload);
+      await expect(rows.first()).toBeHidden();
+      await progress.locator('summary').click();
+      await expect(rows.nth(1)).toContainText('已完成');
+      const appliedCursor = cursors.at(-1);
+      const streamsBeforeDisconnect = cursors.length;
+      await disconnect(true);
+      await expect(page.getByText(/正在从最后成功应用位置接续/)).toBeVisible();
+      await signal('release');
+      await disconnect(false);
+      await expect.poll(() => cursors.length).toBeGreaterThan(streamsBeforeDisconnect);
+      expect(cursors[streamsBeforeDisconnect]).toBe(appliedCursor);
+
+      if (interrupted) {
+        await expect(page.getByText(/本轮已中断，未交付回答/)).toBeVisible({ timeout: 20_000 });
+        await expect(rows.nth(0)).toContainText('结果未确认');
+        await expect(rows.nth(1)).toContainText('已完成');
+        await page.reload();
+        await expect(progress.locator('summary')).toHaveText('工具进度 · 已结束 2/2 · 结果未确认 1');
+        await progress.locator('summary').click();
+        await expect(rows.nth(0)).toContainText('结果未确认');
+        await expect(rows.nth(1)).toContainText('已完成');
+        await expect(page.getByTestId('assistant-message')).toHaveCount(0);
+      } else {
+        await expect(rows.nth(0)).toContainText('已完成', { timeout: 20_000 });
+        await expect(page.getByTestId('assistant-message')).toHaveText('两项读取已结束。');
+        await page.reload();
+        await expect(progress.locator('summary')).toHaveText('工具进度 · 已结束 2/2');
+      }
+      await expect(page.getByText(question, { exact: true })).toHaveCount(1);
+    });
+  }
+});
+
 test('实时收到变化但历史读取失败后从应用游标接续', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();

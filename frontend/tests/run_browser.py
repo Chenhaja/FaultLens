@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from legacy_handoff_fixture import LegacyEvidence, seed_legacy_completed_investigation  # noqa: E402
 from test_conversation_http import Harness, runtime_items  # noqa: E402
-from test_prometheus_http import PrometheusFixture  # noqa: E402
+from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply  # noqa: E402
+from test_recovery_http import ONCE, supervised  # noqa: E402
 
 
 def run_large_answer(app: Harness, env: dict[str, str], cli: Path, config: Path, expired_sequence: int | None = None) -> None:
@@ -178,6 +179,86 @@ def run_legacy_details(app: Harness, prometheus: PrometheusFixture, env: dict[st
     assert not prometheus.calls, "Reading historical snapshots must not query Prometheus"
 
 
+def run_tool_progress(interrupted: bool) -> None:
+    """Run the real Chrome progress scenario with a supervised native Worker."""
+    with tempfile.TemporaryDirectory(prefix="faultlens-browser-tool-progress-") as directory:
+        app = Harness(Path(directory))
+        upstream = PrometheusFixture()
+        browser = worker = None
+        release = threading.Event()
+        try:
+            configure_conversation_metric(app, upstream)
+            app.env.update(FAULTLENS_CONVERSATION_CONCURRENCY="2", FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS="45")
+            first = conversation_metric_reply("slow_metric", "slow-wire")
+            first["choices"][0]["message"]["tool_calls"].extend(
+                conversation_metric_reply("fast_metric", "fast-wire")["choices"][0]["message"]["tool_calls"],
+            )
+            app.replies = [first, *([] if interrupted else [{"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "两项读取已结束。",
+            }}]}])]
+            upstream.payload = {"status": "success", "data": {"resultType": "vector", "result": [{
+                "metric": {"job": "hidden_observation_output"}, "value": [1700000000, "1"],
+            }]}}
+
+            def hold_slow(path: str) -> None:
+                if "query=slow_metric" in path:
+                    release.wait(40)
+
+            upstream.on_request = hold_slow
+            app.start()
+            env = dict(os.environ, FAULTLENS_BROWSER_URL=app.origin,
+                       FAULTLENS_AUTH_USER=app.env["FAULTLENS_AUTH_USER"],
+                       FAULTLENS_AUTH_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"],
+                       FAULTLENS_TOOL_PROGRESS_FIXTURE=directory)
+            browser = subprocess.Popen([
+                "node", str(ROOT / "frontend/node_modules/@playwright/test/cli.js"), "test", "tests/realtime.spec.ts",
+                "--grep", "中断后刷新保留" if interrupted else "快工具独立更新", "--retries=0",
+            ], cwd=ROOT / "frontend", env=env)
+            def wait_for_browser_marker(name: str, seconds: int) -> None:
+                deadline = time.monotonic() + seconds
+                while not (app.tmp / name).exists():
+                    assert browser is not None and browser.poll() is None, f"Chrome stopped before {name}"
+                    assert time.monotonic() < deadline, f"Chrome did not reach {name}\n{app.log_text()}"
+                    threading.Event().wait(0.05)
+
+            wait_for_browser_marker("queued", 20)
+            child = ONCE
+            if interrupted:
+                # Exit the Worker only after the slow query comes back from the
+                # local stub; Supervisor supplies the real confirmed-exit proof.
+                child += '''
+import os
+from faultlens.prometheus import PrometheusAdapter
+request = PrometheusAdapter._request
+def exit_after_slow(self, endpoint, params):
+    result = request(self, endpoint, params)
+    if isinstance(params, dict) and params.get("query") == "slow_metric":
+        os._exit(74)
+    return result
+PrometheusAdapter._request = exit_after_slow
+'''
+            worker = supervised(app, child + "\nworker.main()\n")
+            wait_for_browser_marker("release", 35)
+            release.set()
+            assert worker.wait(timeout=25) == (74 if interrupted else 0), app.log_text()
+            assert browser.wait(timeout=35) == 0, "Real Chrome tool progress scenario failed"
+            assert len(app.calls) == (1 if interrupted else 2) and not app.reply_overflow
+            assert sorted(upstream.calls) == ["/api/v1/query?query=fast_metric", "/api/v1/query?query=slow_metric"]
+            print(json.dumps({"scenario": "interrupted" if interrupted else "completed", "model_stub_calls": len(app.calls),
+                              "observation_stub_calls": len(upstream.calls), "paid_model_calls": 0}), flush=True)
+        finally:
+            release.set()
+            try:
+                if worker is not None and worker.poll() is None:
+                    worker.wait(timeout=50)  # Let the supervisor reap its own child.
+                if browser is not None and browser.poll() is None:
+                    browser.terminate()
+                    browser.wait(timeout=10)
+            finally:
+                upstream.close()
+                app.close()
+
+
 def run() -> None:
     """启动隔离产品环境，逐个外部模型场景执行浏览器验收。
 
@@ -186,6 +267,10 @@ def run() -> None:
         AssertionError: 实际模型调用或敏感字段检查不符合预期。
     """
     os.environ.setdefault("PGPASSFILE", str(Path.home() / ".pgpass"))
+    if os.environ.get("FAULTLENS_BROWSER_TOOL_PROGRESS_ONLY") == "1":
+        for interrupted in (False, True):
+            run_tool_progress(interrupted)
+        return
     with tempfile.TemporaryDirectory(prefix="faultlens-browser-") as directory:
         app = Harness(Path(directory))
         prometheus = PrometheusFixture()

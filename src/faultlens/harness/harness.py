@@ -18,14 +18,13 @@ from faultlens.recovery import (
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.safety import SensitiveFailure
 from faultlens.tool_pipeline import (
-    AfterBatch, TemporaryToolResult, ToolCall, ToolContextFactory, ToolProgressRecorder, ToolWalRecorder,
+    AfterBatch, TemporaryToolResult, ToolContextFactory, ToolProgressRecorder, ToolWalRecorder,
 )
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
 
 
-_NO_PROGRESS_RESULT = object()
 _JOIN_ON_CANCEL_TOOLS = frozenset({
     "prometheus_discover", "prometheus_query", "loki_discover", "loki_query_logs", "loki_query_stats",
     "tempo_discover", "tempo_search", "tempo_read_trace",
@@ -78,7 +77,6 @@ class ClaimedTurnInput:
     tool_concurrency: int = 4
     non_investigative_tools: frozenset[str] = frozenset()
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
-    record_turn_progress: Callable[[str, Any], None] | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
 
 
@@ -125,24 +123,6 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
         )
 
-    def record_progress(tool_name: str, result: Any) -> None:
-        if turn.record_turn_progress is None:
-            return
-        try:
-            turn.record_turn_progress(tool_name, result)
-        except Exception:
-            logging.getLogger(__name__).warning("turn progress persistence failed", extra={
-                "event": "turn_progress_persistence_failed", "turn_id": turn.turn_id,
-            })
-
-    def progress_batch(_model_turn: int, calls: list[ToolCall]) -> None:
-        for call in calls:
-            record_progress(call.name, _NO_PROGRESS_RESULT)
-
-    def progress_after_batch(_model_turn: int, calls: list[ToolCall]) -> None:
-        for call in calls:
-            record_progress(call.name, call.result)
-
     return TurnInput(
         run=AgentRunInput(
             prepared.messages, model_call, tools=prepared.tools, execute_tool=execute_tool,
@@ -150,8 +130,6 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             attempt_id=turn.attempt_id,
             tool_context_factory=tool_context, tool_wal=turn.tool_wal, tool_finished=turn.tool_finished,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
-            before_tool_progress=progress_batch if turn.record_turn_progress is not None else None,
-            after_tool_progress=progress_after_batch if turn.record_turn_progress is not None else None,
             non_investigative_tools=turn.non_investigative_tools,
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
@@ -203,8 +181,15 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
     without implying a domain-level Investigation failure.
     """
     if isinstance(turn, ClaimedTurnInput):
-        prepared_turn = await _assemble_turn(turn)
-        return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
+        logger = logging.getLogger(__name__)
+        identity = {"turn_id": turn.turn_id, "attempt_id": turn.attempt_id, "worker_run_id": turn.worker_run_id}
+        logger.info("Turn execution started", extra={"event": "turn.started", **identity})
+        try:
+            prepared_turn = await _assemble_turn(turn)
+            return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
+        finally:
+            # This local execution boundary says nothing about persistence.
+            logger.info("Turn execution ended", extra={"event": "turn.finished", **identity})
     return await _run_and_deliver(turn)
 
 
