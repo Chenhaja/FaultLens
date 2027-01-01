@@ -159,14 +159,12 @@ def assemble_claimed_turn(
 
     async def historical_topology() -> list[dict[str, Any]]:
         try:
-            return await asyncio.to_thread(
-                load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"], include_passive=True,
-            )
+            return await asyncio.to_thread(load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"])
         except (PostgresError, PoolTimeout):
             logging.getLogger(__name__).warning("Historical topology unavailable", extra={
                 "event": "historical_turn_topology_unavailable", "turn_id": turn_id,
             })
-            return []
+            raise ModelFailure("conversation_snapshot_unavailable") from None
 
     preparer = ConversationContextPreparerAdapter(
         settings, policy, capability.schemas,

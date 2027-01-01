@@ -10,7 +10,6 @@ from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evi
 from faultlens.persistence.postgres.turn_gate import observation_selection_matches
 from faultlens.refresh import _RefreshDatabase
 from faultlens.service_mappings import insert_mapping_version
-from faultlens.topology import query_observations
 from faultlens.turn_topology import Acquisition, DerivedObservation, MAX_DERIVED_WRITES, MAX_EVIDENCE_BYTES, TurnTopologyBatch, derive
 
 
@@ -168,12 +167,8 @@ def _append(conn: Any, batch_id: UUID, turn_id: UUID, investigation_id: UUID | N
 
 
 def load_historical_turn_topology(pool: Any, conversation_id: UUID, turn_id: UUID,
-                                  tempo_connection: str, *, include_passive: bool = False) -> list[dict[str, Any]]:
-    """Return bounded historical observations; never inspect the executing Turn.
-
-    Snapshot capture may also use saved passive observations for the configured
-    connection and unknown scope. It cannot inherit another Turn's private data.
-    """
+                                  tempo_connection: str) -> list[dict[str, Any]]:
+    """Return only bounded derived observations, never observations from the executing Turn."""
     # Request projection must come only from an older formally linked Turn.
     with pool.connection(timeout=0.25) as conn:
         conn.execute("SET LOCAL statement_timeout='250ms'")
@@ -194,13 +189,5 @@ def load_historical_turn_topology(pool: Any, conversation_id: UUID, turn_id: UUI
                    OR (b.selected_investigation_id IS NULL AND i.source_turn_id=b.turn_id))
             ORDER BY o.recorded_at DESC,o.id LIMIT 12
         """, (turn_id, conversation_id, tempo_connection)).fetchall()
-        if include_passive and len(rows) < 12:
-            passive = query_observations(conn, connection_id=tempo_connection, scope=None,
-                                         limit=12 - len(rows), passive_only=True)
-            rows.extend({
-                **row,
-                "edges": [{"caller": edge["caller"], "callee": edge["callee"]} for edge in row["edges"][:32]],
-            } for row in passive)
-    return [{"observed_start": row["observed_start"].isoformat() if row["observed_start"] else None,
-             "observed_end": row["observed_end"].isoformat() if row["observed_end"] else None,
+    return [{"observed_start": row["observed_start"].isoformat(), "observed_end": row["observed_end"].isoformat(),
              "completeness": row["completeness"], "edges": row["edges"], "scope": "unknown"} for row in rows]

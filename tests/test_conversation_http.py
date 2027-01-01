@@ -679,6 +679,64 @@ def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> No
         assert not turn_events & {"turn_completed", "turn_failed"}
 
 
+def test_cancelled_observation_never_reaches_hot_history_when_late_audit_fails(app: Harness) -> None:
+    from test_tempo_http import TempoFixture
+    from test_turn_tempo_search import _tempo_reply, _trace_with_two_services
+
+    tempo = TempoFixture()
+    started, release = threading.Event(), threading.Event()
+
+    def trace():
+        started.set()
+        assert release.wait(20), "test did not release the admitted observation"
+        return 200, _trace_with_two_services()
+
+    tempo.replies["/api/traces/trace-1"] = trace
+    app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_TEMPO_TIMEOUT_SECONDS="25",
+                   FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320",
+                   FAULTLENS_MAX_CONTEXT_BYTES="32768")
+    app.replies = [_tempo_reply(("cancelled-observation", "tempo_read_trace", {"trace_id": "trace-1"})), app.reply]
+    try:
+        app.start()
+        conversation = app.create()
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("""
+                CREATE SEQUENCE rejected_late_audit;
+                CREATE FUNCTION reject_late_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF OLD.status='cancelled' AND NEW.response IS DISTINCT FROM OLD.response THEN
+                        PERFORM nextval('rejected_late_audit');
+                        RAISE EXCEPTION 'test rejects the already fenced late audit';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE CONSTRAINT TRIGGER reject_late_audit AFTER UPDATE ON turns
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_late_audit()
+            """)
+        assert app.send(conversation, "Cancelled original must not be replayed").status_code == 202
+        app.worker()
+        assert started.wait(15), app.log_text()
+        cancelled = app.client.post(f"/api/conversations/{conversation}/cancel")
+        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelling", cancelled.text
+        release.set()
+        assert app.history(conversation, "cancelled")["turns"][-1]["assistant_message_id"] is None
+        assert app.send(conversation, "Independent next question").status_code == 202
+        history = app.history(conversation, "succeeded")
+        assert [turn["status"] for turn in history["turns"]] == ["cancelled", "succeeded"]
+        assert [message["content"] for message in history["messages"]] == [
+            "Cancelled original must not be replayed", "Independent next question", "模型审计回答",
+        ]
+        assert tempo.calls == [("/api/traces/trace-1", {})] and len(app.calls) == 2
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute("SELECT last_value,is_called FROM rejected_late_audit").fetchone() == (1, True)
+        assert '"event": "turn_delivery_persistence_failed"' in app.log_text()
+        assert app.calls[-1]["body"]["messages"][-2]["content"].startswith('{"type":"faultlens_request_context"')
+        assert app.calls[-1]["body"]["messages"][-1]["content"] == "Independent next question"
+    finally:
+        release.set()
+        tempo.close()
+
+
 def test_cancel_before_model_admission_starts_no_call(app: Harness) -> None:
     """取消先于模型准入提交时，Worker 不得在准备阶段结束后发出调用。
 
@@ -955,78 +1013,123 @@ worker.main()
     ]
 
 
-def test_first_turn_freezes_snapshot_for_hot_and_cold_requests(app: Harness) -> None:
-    app.env.update(FAULTLENS_TEMPO_URL="http://127.0.0.1:1", FAULTLENS_MAX_INPUT_TOKENS="4096",
-                   FAULTLENS_MODEL_CONTEXT_TOKENS="4224", FAULTLENS_MAX_CONTEXT_BYTES="16384")
-    app.start()
-    created = app.client.post("/api/conversations", json={"include_history_transcript": False})
-    assert created.status_code == 201
-    conversation = created.json()["id"]
-    default_conversation = app.create()
-    from psycopg.rows import dict_row
-    from test_topology import save_evidence, trace_payload
-    from faultlens.topology import append_trace_observation
+@pytest.mark.parametrize("read_fails", [False, True], ids=["capture", "read-timeout"])
+def test_first_turn_freezes_snapshot_for_hot_and_cold_requests(app: Harness, read_fails: bool) -> None:
+    from test_tempo_http import TempoFixture
+    from test_turn_tempo_search import _tempo_reply, _trace_with_two_services
 
-    def seed_topology(version: str) -> None:
-        payload = trace_payload()
-        payload["data"]["batches"][0]["resource"]["attributes"][0]["value"]["stringValue"] = version
-        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
-            evidence = save_evidence(conn, payload)
-            append_trace_observation(conn, evidence, connection_id=app.env["FAULTLENS_TEMPO_URL"],
-                                     scope=None, trigger="scheduled", reason="Observed passive trace")
-            for connection, scope in [("http://unconfigured.invalid", None), (app.env["FAULTLENS_TEMPO_URL"], "other-scope")]:
-                append_trace_observation(conn, evidence, connection_id=connection, scope=scope,
-                                         trigger="scheduled", reason="Outside authorized baseline")
-
+    tempo = TempoFixture()
+    wrong_tempo = TempoFixture()
+    tempo.trace_payload = _trace_with_two_services()
+    wrong_tempo.trace_payload = _trace_with_two_services()
     source = app.tmp / "snapshot-source.txt"
     source.write_text("initial", encoding="utf-8")
-    seed_topology("initial")
-    worker_code = f"""
+    setup = f"""
 from pathlib import Path
 from faultlens import bootstrap, worker
 from faultlens.context import request
-
 source = Path({str(source)!r})
 request.CORE_SYSTEM_PROMPT = 'System settings revision: ' + source.read_text(encoding='utf-8')
 bootstrap.load_verified_service_mappings = lambda *_: [{{'service': source.read_text(encoding='utf-8')}}]
+"""
+    pre_session = """
+original = worker.run_claimed_attempt
+async def without_sessions(assemble, **kwargs):
+    return await original(assemble, **dict(kwargs, sessions=None))
+worker.run_claimed_attempt = without_sessions
 worker.main()
 """
-    app.worker(worker_code)
-    assert app.send(conversation, "First question").status_code == 202
-    app.history(conversation, "succeeded")
-    source.write_text("new material", encoding="utf-8")
-    seed_topology("new material")
-    assert app.send(conversation, "Second question").status_code == 202
-    app.history(conversation, "succeeded")
-    worker = app.processes[-1]
-    worker.terminate()
-    worker.wait(timeout=10)
-    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp()",
-                     (worker.returncode,))
-    app.worker(worker_code)
-    assert app.send(conversation, "Third question").status_code == 202
-    app.history(conversation, "succeeded")
-    assert app.send(default_conversation, "Other conversation").status_code == 202
-    app.history(default_conversation, "succeeded")
-    assert len(app.calls) == 4
-    for index, (call, version) in enumerate(zip(app.calls, ["initial"] * 3 + ["new material"], strict=True)):
-        request = call["body"]
-        assert request["messages"][0]["content"] == f"System settings revision: {version}"
-        assert runtime_items(request, "verified_service_mappings")[0]["data"] == [{"service": version}]
-        topology, = runtime_items(request, "historical_topology")
-        assert [row["edges"] for row in topology["data"]] == [
-            [{"caller": caller, "callee": "database"}] for caller in (["initial"] if index < 3 else ["new material", "initial"])
-        ]
-        assert all(row["scope"] == "unknown" for row in topology["data"])
-        assert not runtime_items(request, "http_health_authorizations")
-    # Until transcript replay lands (#84), the configured switch is observable
-    # at its durable freeze boundary rather than as an extra prompt item.
-    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT session_snapshot->'include_history_transcript' FROM conversations WHERE id=%s",
-                            (conversation,)).fetchone() == (False,)
-        assert conn.execute("SELECT session_snapshot->'include_history_transcript' FROM conversations WHERE id=%s",
-                            (default_conversation,)).fetchone() == (True,)
+
+    def stop_worker() -> None:
+        worker = app.processes[-1]
+        worker.terminate()
+        worker.wait(timeout=10)
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp() "
+                         "WHERE exited_at IS NULL", (worker.returncode,))
+
+    def seed_observation(conversation: str, caller: str, target: TempoFixture) -> None:
+        assert target.trace_payload is not None
+        target.trace_payload["batches"][0]["resource"]["attributes"][0]["value"]["stringValue"] = caller
+        app.replies = [_tempo_reply(("sample", "tempo_read_trace", {"trace_id": "trace-1"})), app.reply]
+        receipt = app.send(conversation, f"Observe {caller} once")
+        assert receipt.status_code == 202, receipt.text
+        settled = app.history(conversation, "handed_off")
+        assert settled["turns"][-1]["result_type"] == "report"
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            deadline = time.monotonic() + 8
+            while not conn.execute("SELECT 1 FROM turn_topology_batches WHERE turn_id=%s", (receipt.json()["id"],)).fetchone():
+                assert time.monotonic() < deadline, app.log_text()
+                threading.Event().wait(0.025)
+
+    try:
+        app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
+                       FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768")
+        app.start()
+        created = app.client.post("/api/conversations", json={"include_history_transcript": False})
+        assert created.status_code == 201
+        conversation = created.json()["id"]
+        sibling, default_conversation = app.create(), app.create()
+        app.worker(setup + pre_session)
+        seed_observation(conversation, "initial", tempo)
+        seed_observation(sibling, "sibling", tempo)
+        stop_worker()
+        app.env["FAULTLENS_TEMPO_URL"] = wrong_tempo.url
+        app.worker(setup + pre_session)
+        seed_observation(conversation, "wrong-connection", wrong_tempo)
+        stop_worker()
+        app.env["FAULTLENS_TEMPO_URL"] = tempo.url
+        app.replies = None
+        call_start = len(app.calls)
+        app.worker(setup + "\nworker.main()\n")
+        if read_fails:
+            with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                conn.execute("LOCK TABLE topology_observations IN ACCESS EXCLUSIVE MODE")
+                result = app.send(conversation, "First Session question")
+                assert result.status_code == 202, result.text
+                failed = app.history(conversation, "failed")
+                assert len(app.calls) == call_start
+                assert failed["turns"][-1]["error_code"] == "conversation_snapshot_unavailable"
+                assert conn.execute("SELECT session_snapshot FROM conversations WHERE id=%s", (conversation,)).fetchone() == (None,)
+            retry = app.client.post(f"/api/conversations/{conversation}/turns/{result.json()['id']}/retry",
+                                    json={"submission_id": str(uuid4())})
+            assert retry.status_code == 202, retry.text
+        else:
+            assert app.send(conversation, "First Session question").status_code == 202
+        app.history(conversation, "succeeded")
+        source.write_text("new material", encoding="utf-8")
+        assert app.send(conversation, "Second Session question").status_code == 202
+        app.history(conversation, "succeeded")
+        stop_worker()
+        app.worker(setup + "\nworker.main()\n")
+        assert app.send(conversation, "Third Session question").status_code == 202
+        app.history(conversation, "succeeded")
+        assert app.send(default_conversation, "Unrelated question").status_code == 202
+        app.history(default_conversation, "succeeded")
+        calls = app.calls[call_start:]
+        assert len(calls) == 4 and not app.reply_overflow
+        for index, (call, version) in enumerate(zip(calls, ["initial"] * 3 + ["new material"], strict=True)):
+            request = call["body"]
+            assert request["messages"][0]["content"] == f"System settings revision: {version}"
+            assert runtime_items(request, "verified_service_mappings")[0]["data"] == [{"service": version}]
+            topology = runtime_items(request, "historical_topology")
+            if index < 3:
+                relation, = topology[0]["data"]
+                assert [(edge["caller"], edge["callee"]) for edge in relation["edges"]] == [("initial", "payments")]
+                assert relation["scope"] == "unknown"
+            else:
+                assert topology == []
+            assert not runtime_items(request, "http_health_authorizations")
+        assert tempo.calls == [("/api/traces/trace-1", {})] * 2
+        assert wrong_tempo.calls == [("/api/traces/trace-1", {})]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute("SELECT session_snapshot->'include_history_transcript' FROM conversations WHERE id=%s",
+                                (conversation,)).fetchone() == (False,)
+            assert conn.execute("SELECT session_snapshot->'include_history_transcript' FROM conversations WHERE id=%s",
+                                (default_conversation,)).fetchone() == (True,)
+    finally:
+        tempo.close()
+        wrong_tempo.close()
 
 
 @pytest.mark.parametrize("reply", [
@@ -1262,6 +1365,8 @@ def test_success_commit_fault_is_atomic_and_keeps_last_durable_state(app: Harnes
     assert turn["assistant_message_id"] is None and turn["error_code"] is None and turn["error_message"] is None
     assert len(app.calls) == 1 and not app.reply_overflow
     assert app.history(conversation) == data
+    # The failed transaction left the existing admission fence closed.
+    assert app.send(conversation, "Must wait for the unresolved Turn").status_code == 409
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT last_value, is_called FROM delivery_attempts").fetchone() == (1, True)
     assert "test success commit rejected" not in app.log_text()
@@ -2572,7 +2677,7 @@ def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history
     assert next_request["messages"][-3:] == [
         {"role": "user", "content": followup},
         {"role": "assistant", "content": notice["content"]},
-        {"role": "user", "content": "Retry the preceding user message." if retry else prompt},
+        {"role": "user", "content": "Retry the original user input associated with this attempt." if retry else prompt},
     ]
     if retry:
         assert sum(m.get("content") == followup for m in next_request["messages"]) == 1

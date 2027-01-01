@@ -157,7 +157,9 @@ async def _assemble_turn(
                 messages, result, summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
             )
-        except TurnSaveError:
+        except TurnSaveError as exc:
+            if exc.rejected and sessions is not None and session is not None:
+                sessions.reject(turn.conversation_id, session)
             if on_save_error is not None:
                 on_save_error()
             logging.getLogger(__name__).warning("Turn result could not be saved", extra={

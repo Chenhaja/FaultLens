@@ -79,7 +79,11 @@ class ConversationContextSource(Protocol):
 
 
 class TurnSaveError(Exception):
-    """The formal delivery transaction could not be saved."""
+    """The formal save failed, possibly after its fence already rejected delivery."""
+
+    def __init__(self, *, rejected: bool = False) -> None:
+        super().__init__("Turn result could not be saved")
+        self.rejected = rejected
 
 
 class ConversationDelivery(Protocol):

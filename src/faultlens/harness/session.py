@@ -32,10 +32,14 @@ class Session:
         seen: set[str] = set()
         legacy = iter(legacy_messages)
         earlier = next(legacy, None)
-        for turn in (*segments, current):
-            while earlier is not None and earlier["seq"] < turn.user["seq"]:
+        def append_legacy_before(seq: int) -> None:
+            nonlocal earlier
+            while earlier is not None and earlier["seq"] < seq:
                 history.append(earlier)
                 earlier = next(legacy, None)
+
+        for turn in (*segments, current):
+            append_legacy_before(turn.user["seq"])
             user_id = turn.user["id"]
             if turn.include_user and user_id not in seen:
                 history.append({**turn.user, "content": render_input_note(turn.user["content"], turn.input_note)})
@@ -45,11 +49,12 @@ class Session:
                 # excluded or its original has already appeared in history.
                 history.append({"role": "user", "content": note, "id": f"input-note:{turn.turn_seq}"})
             if turn.assistant is not None:
+                append_legacy_before(turn.assistant["seq"])
                 history.append(turn.assistant)
         if history and history[-1]["role"] == "assistant":
             # The provider needs a user-role continuation after a prior attempt's
             # safe reply. This boundary is model-only and does not duplicate U1.
-            history.append({"role": "user", "content": "Retry the preceding user message.",
+            history.append({"role": "user", "content": "Retry the original user input associated with this attempt.",
                             "id": f"retry:{current.turn_seq}"})
         return history
 
@@ -97,7 +102,8 @@ class Sessions:
     def stage(self, conversation_id: str, session: Session, current: TurnSegment,
               result: AgentRunResult, summary: dict[str, Any] | None) -> None:
         body = result.failure_notice if result.status is AgentRunStatus.FAILED else result.assistant_content
-        assistant = {'id': str(uuid4()), 'role': 'assistant', 'content': body} if body else None
+        assistant = {"id": str(uuid4()), "role": "assistant", "content": body,
+                     "seq": session.cursor.message_seq + 1} if body else None
         session.segments.append(replace(current, assistant=assistant))
         if summary is not None and result.status is not AgentRunStatus.FAILED:
             session.summary = summary
@@ -107,7 +113,8 @@ class Sessions:
             self._entries.popitem(last=False)
 
     def saved(self, session: Session, saved: SavedTurn) -> None:
-        session.segments[-1] = replace(session.segments[-1], assistant=saved.assistant)
+        assistant = {**saved.assistant, "seq": saved.message_seq} if saved.assistant is not None else None
+        session.segments[-1] = replace(session.segments[-1], assistant=assistant)
         # A concurrent retirement can invalidate the loaded prefix; don't
         # acknowledge that revision using a prefix that predated it.
         session.cursor = replace(session.cursor, message_seq=saved.message_seq)

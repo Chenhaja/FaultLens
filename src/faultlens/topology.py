@@ -39,8 +39,7 @@ def append_trace_observation(conn: Any, evidence_id: UUID, *, connection_id: str
     return identifier
 
 
-def query_observations(conn: Any, *, connection_id: str, scope: str | None, limit: int = 100,
-                       passive_only: bool = False) -> list[dict[str, Any]]:
+def query_observations(conn: Any, *, connection_id: str, scope: str | None, limit: int = 100) -> list[dict[str, Any]]:
     """Return bounded history in exactly one scope; empty results mean unknown."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise ValueError("invalid topology query limit")
@@ -51,8 +50,7 @@ def query_observations(conn: Any, *, connection_id: str, scope: str | None, limi
         "OR EXISTS(SELECT 1 FROM topology_refresh_evidence r WHERE r.id=o.evidence_id)) AS evidence_available "
         "FROM topology_observations o WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s "
         "AND o.turn_topology_batch_id IS NULL "
-        "AND (NOT %s OR o.trigger IN ('scheduled','manual')) "
-        "ORDER BY recorded_at DESC,id LIMIT %s", (connection_id, scope, passive_only, limit)).fetchall()
+        "ORDER BY recorded_at DESC,id LIMIT %s", (connection_id, scope, limit)).fetchall()
     return [dict(row, absence="unknown") for row in rows]
 
 

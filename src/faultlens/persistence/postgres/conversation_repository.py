@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 from uuid import UUID, uuid4
@@ -148,15 +149,21 @@ class PostgresConversationRepository:
         summary: dict[str, Any] | None, sensitive_processed: bool,
         selected_investigation_id: UUID | None = None,
     ) -> SavedTurn | None:
+        rejected = False
+
+        def mark_rejected() -> None:
+            nonlocal rejected
+            rejected = True
+
         try:
             saved = await asyncio.to_thread(
                 _deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
                 owner=(self.attempt_id, self.worker_run_id), summary=summary,
                 sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
-                save_execution_context=False,
+                save_execution_context=False, mark_rejected=mark_rejected,
             )
         except (PostgresError, PoolTimeout) as exc:
-            raise TurnSaveError from exc
+            raise TurnSaveError(rejected=rejected) from exc
         return saved[1] if saved else None
 
 
@@ -172,7 +179,8 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
                t.input_note,
                (t.status IN ('succeeded','handed_off') OR
                 (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted')) AS include_user,
-               CASE WHEN retired.report_id IS NULL THEN am.id END AS assistant_id,am.content AS assistant_content
+               CASE WHEN retired.report_id IS NULL THEN am.id END AS assistant_id,
+               am.content AS assistant_content,am.seq AS assistant_seq
         FROM turns t
         JOIN messages um ON um.conversation_id=t.conversation_id AND um.id=t.user_message_id
         LEFT JOIN messages am ON am.conversation_id=t.conversation_id AND am.id=t.assistant_message_id
@@ -187,7 +195,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
     return [TurnSegment(
         row["turn_seq"],
         {"id": str(row["user_id"]), "role": "user", "content": row["user_content"], "seq": row["user_seq"]},
-        {"id": str(row["assistant_id"]), "role": "assistant", "content": row["assistant_content"]}
+        {"id": str(row["assistant_id"]), "role": "assistant", "content": row["assistant_content"], "seq": row["assistant_seq"]}
         if row["assistant_id"] is not None else None,
         input_note=row["input_note"], include_user=row["include_user"],
     ) for row in rows]
@@ -245,6 +253,7 @@ def _deliver_turn(
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
     save_execution_context: bool = True,
+    mark_rejected: Callable[[], None] | None = None,
 ) -> tuple[UUID | None, SavedTurn] | None:
     """Atomically persist one Turn and any Investigation materialization.
 
@@ -291,28 +300,29 @@ def _deliver_turn(
             ).fetchone()
             if turn is None:
                 raise ValueError("turn not found")
+            def reject_delivery() -> None:
+                if mark_rejected is not None:
+                    mark_rejected()
+
             if owner is not None:
                 if (turn["attempt_id"], turn["worker_run_id"]) != owner:
+                    reject_delivery()
                     return None
                 live_worker = conn.execute(
                     "SELECT id FROM worker_runs WHERE id=%s AND exited_at IS NULL "
                     "AND reconciled_at IS NULL FOR SHARE", (owner[1],),
                 ).fetchone()
                 if live_worker is None:
+                    reject_delivery()
                     return None
             elif turn["attempt_id"] is not None or turn["worker_run_id"] is not None:
                 # Unclaimed delivery (the stand-alone seam) cannot bypass a claim.
+                reject_delivery()
                 return None
-            user = conn.execute(
-                "SELECT content FROM messages WHERE id=%s AND conversation_id=%s",
-                (turn["user_message_id"], conversation_id),
-            ).fetchone()
-            fallback = user["content"] if user else "Investigation"
-
-            # Cancellation is a durable fence.  Keep a late result for audit,
-            # but never create messages, investigations, or active-pointer
-            # changes after cancellation was accepted.
+            # Decide rejection under the transaction's fence, before any audit
+            # work that could fail (including the transaction's COMMIT).
             if turn["status"] in {"cancelled", "cancelling"}:
+                reject_delivery()
                 late_payload = {**result_payload, "faultlens_delivery": {**delivery_metadata, "late": True}}
                 conn.execute(
                     "UPDATE turns SET response=%s,error_code=%s,error_message=%s,"
@@ -324,6 +334,7 @@ def _deliver_turn(
                 return None
 
             if turn["status"] != ("running" if owner is not None else "queued"):
+                reject_delivery()
                 return None
             is_investigation_result = result.status in {AgentRunStatus.REPORT, AgentRunStatus.HANDOFF}
             active = None
@@ -342,6 +353,7 @@ def _deliver_turn(
                 if is_investigation_result and active is None and (
                     selected_investigation_id is not None or current is not None
                 ):
+                    reject_delivery()
                     late = {"faultlens_delivery": {
                         "status": result.status.value, "late": True, "model_turn": result.model_turn,
                     }}
@@ -411,6 +423,11 @@ def _deliver_turn(
                          result.model_turn, investigation_id),
                     )
                 else:
+                    user = conn.execute(
+                        "SELECT content FROM messages WHERE id=%s AND conversation_id=%s",
+                        (turn["user_message_id"], conversation_id),
+                    ).fetchone()
+                    fallback = user["content"] if user else "Investigation"
                     investigation_id = uuid4()
                     investigation_status = (
                         "completed" if result.status is AgentRunStatus.REPORT else "running"

@@ -55,13 +55,18 @@ class ConversationContextPreparerAdapter:
     load_historical_topology: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     _topology: list[dict[str, Any]] = field(default_factory=list, init=False)
 
-    async def _read_historical_topology(self) -> tuple[list[dict[str, Any]], int]:
+    async def _read_historical_topology(self, *, required: bool = False) -> tuple[list[dict[str, Any]], int]:
         if self.load_historical_topology is None:
             return [], 0
         try:
             return self.policy.process(await self.load_historical_topology())
+        except ModelFailure as exc:
+            if required or exc.code != "conversation_snapshot_unavailable":
+                raise
         except SensitiveFailure:
-            return [], 0  # Never forward unprocessed optional historical data.
+            if required:
+                raise
+        return [], 0  # Historical non-Session requests still use an optional overlay.
 
     def project_historical_topology(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
@@ -70,7 +75,7 @@ class ConversationContextPreparerAdapter:
 
     async def capture_snapshot(self) -> ConversationSnapshot:
         mappings, _ = await self._read_service_mappings()
-        topology, _ = await self._read_historical_topology()
+        topology, _ = await self._read_historical_topology(required=True)
         return ConversationSnapshot(CORE_SYSTEM_PROMPT, topology, mappings, True)
 
     async def _read_service_mappings(self) -> tuple[list[dict[str, Any]], int]:
