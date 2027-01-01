@@ -21,10 +21,10 @@ _LIVE_EVIDENCE = """
 """
 
 
-def _evidence(conn: Any, batch: TurnTopologyBatch, retention: int, *, values: bool) -> dict[UUID, Any]:
+def _evidence(conn: Any, batch: TurnTopologyBatch, retention: int, *, values: bool) -> dict[UUID | None, Any]:
     payload = (",e.observed_start,e.observed_end,e.observed_at,e.completeness,"
                "CASE WHEN octet_length(e.value::text)<=%s THEN e.value END AS value" if values else "")
-    ids = [item.evidence_id for item in batch.acquisitions]
+    ids = [item.evidence_id for item in batch.acquisitions if item.evidence_id is not None]
     bound = (MAX_EVIDENCE_BYTES,) if values else ()
     rows = conn.execute(
         f"SELECT e.id,e.xmin AS revision,e.call_id,e.source,e.connection_id{payload}"
@@ -88,12 +88,15 @@ def _owner(conn: Any, batch: TurnTopologyBatch) -> tuple[bool, UUID | None]:
 def refresh_turn_batch(dsn: str, retention: int, batch: TurnTopologyBatch) -> None:
     """Derive outside locks; append once under current claim and availability."""
     database = _RefreshDatabase(dsn)
-    with database.connection() as conn:
-        rows = _evidence(conn, batch, retention, values=True)
+    live_batch = all(item.live_value is not None for item in batch.acquisitions)
+    rows: dict[UUID | None, Any] = {}
+    if not live_batch:
+        with database.connection() as conn:
+            rows = _evidence(conn, batch, retention, values=True)
     observations: list[tuple[Acquisition, DerivedObservation]] = []
     for acquisition in batch.acquisitions:
-        row = rows.get(acquisition.evidence_id)
-        if row is None or not _matches(acquisition, row):
+        row = acquisition.live_value if live_batch else rows.get(acquisition.evidence_id)
+        if row is None or (not live_batch and not _matches(acquisition, row)):
             continue
         try:
             observation = derive(acquisition, row)
@@ -115,18 +118,19 @@ def refresh_turn_batch(dsn: str, retention: int, batch: TurnTopologyBatch) -> No
         owned, investigation_id = _owner(conn, batch)
         if not owned:
             return
-        lock_turn_evidence_availability(conn)
-        # Refuse a concurrently changed row as well as expired/tombstoned evidence.
-        # xmin is an equality check across this one bounded operation, not a durable identity.
-        live = _evidence(conn, batch, retention, values=False)
-        current_observations: list[tuple[Acquisition, DerivedObservation]] = []
-        for item, derived in observations:
-            live_row = live.get(item.evidence_id)
-            original_row = rows.get(item.evidence_id)
-            if (live_row is not None and original_row is not None and _matches(item, live_row)
-                    and live_row["revision"] == original_row["revision"]):
-                current_observations.append((item, derived))
-        observations = current_observations
+        if not live_batch:
+            lock_turn_evidence_availability(conn)
+            # Refuse a concurrently changed row as well as expired/tombstoned evidence.
+            # xmin is an equality check across this one bounded operation, not a durable identity.
+            live = _evidence(conn, batch, retention, values=False)
+            current_observations = []
+            for item, derived in observations:
+                live_row = live.get(item.evidence_id)
+                original_row = rows.get(item.evidence_id)
+                if (live_row is not None and original_row is not None and _matches(item, live_row)
+                        and live_row["revision"] == original_row["revision"]):
+                    current_observations.append((item, derived))
+            observations = current_observations
         if not observations:
             return
         batch_id = conn.execute("""
@@ -149,19 +153,24 @@ def _append(conn: Any, batch_id: UUID, turn_id: UUID, investigation_id: UUID | N
     if derived.trace_id is not None and derived.edges:
         conn.execute("""
             INSERT INTO topology_observations(id,evidence_id,investigation_id,connection_id,scope,source,trace_id,
-                observed_start,observed_end,completeness,trigger,reason,edges,limitations,turn_topology_batch_id)
-            VALUES (%s,%s,%s,%s,NULL,'tempo',%s,%s,%s,%s,'investigation','Sampled from Turn evidence',%s,%s,%s)
+                observed_start,observed_end,completeness,trigger,reason,edges,limitations,turn_topology_batch_id,
+                observation_step_seq)
+            VALUES (%s,%s,%s,%s,NULL,'tempo',%s,%s,%s,%s,'investigation',%s,%s,%s,%s,%s)
         """, (uuid4(), item.evidence_id, investigation_id, item.connection, derived.trace_id, derived.start,
-              derived.end, derived.completeness, Jsonb(derived.edges), Jsonb(derived.limitations), batch_id))
+              derived.end, derived.completeness,
+              "Sampled from Turn observation" if item.step_seq is not None else "Sampled from Turn evidence",
+              Jsonb(derived.edges), Jsonb(derived.limitations), batch_id, item.step_seq))
         count = 1
     services = derived.services[:limit - count]
     for service in services:
         insert_mapping_version(
             conn, service=service, connection_id=item.connection, scope=None, source=item.source,
             query_identifier=service, status="candidate", evidence_id=item.evidence_id,
-            uncertainty="Service label sampled from saved Turn evidence; identity and scope unverified.",
+            uncertainty=("Service label sampled from Turn observation; identity and scope unverified."
+                         if item.step_seq is not None else
+                         "Service label sampled from saved Turn evidence; identity and scope unverified."),
             evidence_fields=(item.source, None, None, None), evidence_turn_id=turn_id,
-            turn_topology_batch_id=batch_id,
+            turn_topology_batch_id=batch_id, observation_step_seq=item.step_seq,
         )
     return count + len(services)
 

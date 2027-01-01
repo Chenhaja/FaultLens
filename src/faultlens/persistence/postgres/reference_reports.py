@@ -38,6 +38,7 @@ def retire_canonical_reports(conn: Any, retention_seconds: int, max_bytes: int) 
               ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
             WHERE i.status='completed' AND it.result_type='report' AND t.status IN ('handed_off','succeeded')
               AND am.role='assistant' AND am.content ~ '[^[:space:]]' AND retired.report_id IS NULL
+              AND t.tool_trajectory IS NULL
         ), legacy AS (
             SELECT COALESCE(sum(pg_column_size(content)),0) AS retained_bytes FROM investigation_reports
         ), saved AS (

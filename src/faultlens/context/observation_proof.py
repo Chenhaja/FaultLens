@@ -1,0 +1,49 @@
+"""Private mapping provenance carried by the exact visible trajectory member."""
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+from typing import Any
+from uuid import UUID
+
+from faultlens.tools.observation import ObservationSnapshot
+
+
+def _digest(*parts: str) -> str:
+    return sha256(json.dumps(parts, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def observation_proof(snapshot: ObservationSnapshot, *, turn_id: str, step_seq: int,
+                      model_turn: int, body: str) -> dict[str, Any] | None:
+    if (snapshot.result.get("status") != "success" or snapshot.result.get("completeness") != "complete"
+            or json.loads(body).get("truncated")):
+        return None
+    identifiers = {snapshot.target, snapshot.query}
+    if snapshot.source == "tempo" and snapshot.target.startswith("trace:"):
+        identifiers.add(snapshot.target.removeprefix("trace:"))
+    if snapshot.source in {"loki", "prometheus"} and snapshot.target.startswith("label_values:"):
+        identifiers.add(snapshot.target.removeprefix("label_values:"))
+    return {"turn_id": turn_id, "step_seq": step_seq, "model_turn": model_turn, "body": _digest(body),
+            "matches": sorted(_digest(snapshot.source, snapshot.connection_id, value)
+                              for value in identifiers if value is not None)}
+
+
+def visible_proofs(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Run on the final tools-enabled request, before internal fields are stripped."""
+    proofs = []
+    for message in messages:
+        member = message.get("trajectory_position")
+        proof = message.get("observation_proof")
+        body = message.get("content")
+        if (message.get("role") == "tool" and isinstance(proof, dict) and isinstance(body, str)
+                and member == (proof.get("turn_id"), proof.get("step_seq"))
+                and proof.get("body") == _digest(body)):
+            proofs.append(proof)
+    return tuple(proofs)
+
+
+def matching_proofs(proofs: tuple[dict[str, Any], ...], source: str, connection: str,
+                    identifier: str) -> list[tuple[UUID, int, int]]:
+    digest = _digest(source, connection, identifier)
+    return [(UUID(proof["turn_id"]), proof["model_turn"], proof["step_seq"])
+            for proof in reversed(proofs) if digest in proof["matches"]]

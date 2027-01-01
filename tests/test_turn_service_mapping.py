@@ -22,7 +22,8 @@ from faultlens.service_mappings import list_mappings
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import build_default_registry
-from test_conversation_http import runtime_items, stream_reply
+from test_conversation_http import Harness, app, runtime_items, stream_reply  # noqa: F401
+from test_recovery_http import ONCE, supervised
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 from test_turn_loki_queries import loki
 from test_turn_tempo_search import tempo
@@ -81,6 +82,57 @@ def _claim(pool, model, *, conversation=None, **settings_overrides):
 
 def _tool_results(messages):
     return {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+
+
+@pytest.mark.parametrize('case', ['same-turn', 'earlier-report', 'transcript-off', 'wrong-target',
+                                  'partial', 'truncated', 'foreign-conversation', 'incomplete-batch'])
+def test_native_verified_mapping_uses_only_complete_visible_observations(app: Harness, loki, case):
+    import psycopg
+    from test_turn_loki_queries import LOGS, REPORT, _report_reply
+
+    app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_LOKI_TIMEOUT_SECONDS='2',
+                   FAULTLENS_MAX_INPUT_TOKENS='24576', FAULTLENS_MODEL_CONTEXT_TOKENS='24704',
+                   FAULTLENS_MAX_CONTEXT_BYTES='131072', FAULTLENS_MAX_RESPONSE_BYTES='32768')
+    line = 'visible log material' + (' alpha beta gamma delta' * 3_000 if case == 'truncated' else '')
+    loki.payload = {'status': 'success', 'data': {'resultType': 'streams', 'result': [
+        {'stream': {'app': 'api'}, 'values': [['1700000000000000000', line]]},
+    ]}, 'warnings': ['synthetic incomplete sample'] if case == 'partial' else []}
+    source_reply = _batch(_call('observation', LOGS, 'loki_query_logs'))
+    arguments = {**MAPPING, 'status': 'verified',
+                 'query_identifier': '{app="wrong"}' if case == 'wrong-target' else LOGS['query']}
+    mapping_reply = _batch(_call('mapping', arguments))
+    app.start()
+    response = app.client.post('/api/conversations', json={'include_history_transcript': case != 'transcript-off'})
+    assert response.status_code == 201
+    original = response.json()['id']
+    assert app.send(original, 'Read the configured service log range').status_code == 202
+    app.replies = [source_reply, mapping_reply, _report_reply()] if case == 'same-turn' else [source_reply, _report_reply()]
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    assert app.history(original)['messages'][-1]['content'] == REPORT
+    if case == 'incomplete-batch':
+        # A historical incomplete member set is an upgrade/corruption fixture;
+        # only the final model request and ordinary history are asserted below.
+        with psycopg.connect(app.env['FAULTLENS_DATABASE_DSN']) as conn:
+            conn.execute("UPDATE turns SET tool_trajectory=jsonb_set(tool_trajectory,'{0,results}','[]'::jsonb) "
+                         "WHERE conversation_id=%s", (original,))
+    if case != 'same-turn':
+        receiver = app.create() if case == 'foreign-conversation' else original
+        assert app.send(receiver, 'Verify the mapping only if the observation is available.').status_code == 202
+        app.replies = [mapping_reply, _answer()]
+        assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+        assert app.history(receiver, 'succeeded')['messages'][-1]['content'] == 'Mapping reviewed.'
+    request = app.calls[-2]['body']
+    function = next(tool['function'] for tool in request['tools'] if tool['function']['name'] == TOOL)
+    assert 'evidence_id' not in function['parameters']['properties']
+    saw_observation = case not in {'transcript-off', 'foreign-conversation', 'incomplete-batch'}
+    assert any(item['role'] == 'tool' for item in request['messages']) is saw_observation
+    assert 'observation_proof' not in json.dumps(request) and 'trajectory_position' not in json.dumps(request)
+    receipt = _tool_results(app.calls[-1]['body']['messages'])['mapping']
+    if case in {'same-turn', 'earlier-report'}:
+        assert receipt['status'] == 'saved' and receipt['mapping_status'] == 'verified'
+    else:
+        assert receipt == {'status': 'rejected', 'error_code': 'service_mapping_evidence_unavailable'}
+    assert len(loki.calls) == 1 and len(app.calls) == (3 if case == 'same-turn' else 4) and not app.reply_overflow
 
 
 def test_mapping_only_turn_saves_a_candidate_without_creating_investigation(delivery_db):

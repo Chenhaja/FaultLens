@@ -51,6 +51,7 @@ class TurnSegment:
     input_note: dict[str, Any] | None = None
     include_user: bool = True
     trajectory: TurnTrajectory = field(default_factory=list)
+    turn_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

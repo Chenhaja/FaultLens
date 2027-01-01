@@ -26,6 +26,7 @@ def _receipt(mapping_id: UUID | None, status: str | None, error_code: str | None
 class PostgresTurnServiceMapping:
     owner: PostgresTurnObservation
     evidence_retention_seconds: int
+    visible_observations: Callable[[str, str, str], list[tuple[UUID, int, int]]] | None = None
 
     def settle(
         self, identity: ToolWalIdentity, arguments: Any, connection_id: str | None, rejection: str | None, *,
@@ -73,7 +74,16 @@ class PostgresTurnServiceMapping:
     ) -> tuple[UUID | None, str | None]:
         source, identifier, status = arguments["source"], arguments["query_identifier"], arguments["status"]
         evidence_id = evidence_turn_id = None
-        if "evidence_id" in arguments:
+        observation_step_seq = None
+        if self.visible_observations is not None:
+            if "evidence_id" in arguments:
+                return None, "invalid_service_mapping_arguments"
+            if status == "verified":
+                match = self._observed_proof(conn, identity.model_turn, source, connection_id, identifier)
+                if match is None:
+                    return None, "service_mapping_evidence_unavailable"
+                evidence_turn_id, observation_step_seq = match
+        elif "evidence_id" in arguments:
             try:
                 evidence_id = UUID(arguments["evidence_id"])
             except ValueError:
@@ -89,10 +99,38 @@ class PostgresTurnServiceMapping:
         mapping_id = insert_mapping_version(
             conn, service=arguments["service"], source=source, connection_id=connection_id,
             scope=None, query_identifier=identifier, status=status, evidence_id=evidence_id,
-            evidence_fields=(source if evidence_id else None, None, None, None),
-            evidence_turn_id=evidence_turn_id, uncertainty=arguments["uncertainty"],
+            evidence_fields=(source if evidence_turn_id else None, None, None, None),
+            evidence_turn_id=evidence_turn_id, observation_step_seq=observation_step_seq,
+            uncertainty=arguments["uncertainty"],
         )
         return mapping_id, None
+
+    def _observed_proof(self, conn: Any, model_turn: int, source: str, connection: str,
+                        identifier: str) -> tuple[UUID, int] | None:
+        assert self.visible_observations is not None
+        owner = self.owner
+        for turn_id, earlier_round, step_seq in self.visible_observations(source, connection, identifier):
+            if turn_id == owner.turn_id:
+                if earlier_round < model_turn:
+                    return turn_id, step_seq
+                continue
+            # Hot staging alone is not delivery; check formal status and an
+            # earlier input, not Investigation selection, while holding claim.
+            delivered = conn.execute("""
+                SELECT 1 FROM turns prior
+                JOIN turns current ON current.conversation_id=prior.conversation_id AND current.id=%s
+                JOIN messages older ON (older.conversation_id,older.id)=(prior.conversation_id,prior.user_message_id)
+                JOIN messages newer ON (newer.conversation_id,newer.id)=(current.conversation_id,current.user_message_id)
+                JOIN messages assistant ON (assistant.conversation_id,assistant.id)=(prior.conversation_id,prior.assistant_message_id)
+                JOIN investigation_turns formal ON (formal.conversation_id,formal.turn_id)=(prior.conversation_id,prior.id)
+                WHERE prior.conversation_id=%s AND prior.id=%s AND prior.tool_trajectory IS NOT NULL
+                  AND formal.result_type IN ('report','handoff') AND prior.status IN ('succeeded','handed_off')
+                  AND assistant.role='assistant' AND prior.error_code IS NULL
+                  AND %s<prior.model_turn AND older.seq<newer.seq
+            """, (owner.turn_id, owner.conversation_id, turn_id, earlier_round)).fetchone()
+            if delivered is not None:
+                return turn_id, step_seq
+        return None
 
     def _proof(
         self, conn: Any, model_turn: int, evidence_id: UUID, source: str, connection_id: str,

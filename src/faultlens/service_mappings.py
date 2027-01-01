@@ -37,6 +37,21 @@ SUBMIT_SERVICE_MAPPING_TOOL = {
 }
 
 
+# Model-facing native schema: verify only against an observation in the
+# emitted transcript. Keep legacy/RCAEval declarations unmodified.
+def trajectory_mapping_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    function = schema["function"]
+    parameters = function["parameters"]
+    return {**schema, "function": {**function,
+        "description": "提交服务标识映射候选或 verified 断言。verified 必须有当前可见的完整成功观测，"
+                       "其数据源与查询标识须准确匹配；被移除或截断时如仍需要请重新查询。"
+                       "不要从名称推断环境、范围或权限。",
+        "parameters": {**parameters, "properties": {
+            key: value for key, value in parameters["properties"].items() if key != "evidence_id"
+        }},
+    }}
+
+
 @dataclass(frozen=True, slots=True)
 class TurnMappingAccess:
     """Claim-bound persistence capability for a canonical mapping assertion."""
@@ -145,6 +160,7 @@ def insert_mapping_version(
     source: str, query_identifier: str, status: str, evidence_id: UUID | None,
     uncertainty: str, evidence_fields: tuple[Any, ...],
     evidence_turn_id: UUID | None = None, turn_topology_batch_id: UUID | None = None,
+    observation_step_seq: int | None = None,
 ) -> UUID:
     """Allocate and insert a version with already validated provenance."""
     if turn_topology_batch_id is not None and (status != "candidate" or evidence_turn_id is None):
@@ -164,10 +180,11 @@ def insert_mapping_version(
         """INSERT INTO service_mapping_versions
            (id,service,connection_id,scope,source,query_identifier,status,evidence_id,
             evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version,
-            evidence_turn_id,turn_topology_batch_id)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            evidence_turn_id,turn_topology_batch_id,observation_step_seq)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (identifier, service, connection_id, scope, source, query_identifier, status,
-         evidence_id, *evidence_fields, uncertainty, next_version, evidence_turn_id, turn_topology_batch_id),
+         evidence_id, *evidence_fields, uncertainty, next_version, evidence_turn_id, turn_topology_batch_id,
+         observation_step_seq),
     )
     return identifier
 

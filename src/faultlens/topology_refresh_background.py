@@ -11,6 +11,7 @@ from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.persistence.postgres.turn_topology import refresh_turn_batch
 from faultlens.refresh import LegacyObservationBatch, refresh_legacy_batch
 from faultlens.tool_pipeline import AfterBatch, PipelineResult, ToolBatchIdentity
+from faultlens.tools.observation import ObservationSnapshot
 from faultlens.turn_topology import TurnTopologyBatch
 
 logger = logging.getLogger(__name__)
@@ -29,13 +30,15 @@ class BackgroundTopologyRefresh:
         })
 
     def turn_observer(self, selected_investigation_id: UUID | None, *, attempt_id: UUID, worker_run_id: UUID,
-                      connections: Mapping[str, str]) -> AfterBatch:
+                      connections: Mapping[str, str],
+                      live_observations: Mapping[tuple[str, str, int, str], ObservationSnapshot] | None = None) -> AfterBatch:
         retention = getattr(self._settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS)
 
         def observe(identity: ToolBatchIdentity, result: PipelineResult) -> None:
             batch = TurnTopologyBatch.from_accepted_results(
                 identity, result, attempt_id=attempt_id, worker_run_id=worker_run_id,
                 selected_investigation_id=selected_investigation_id, connections=connections,
+                live_observations=live_observations,
             )
             if batch is not None:
                 self._submit(partial(refresh_turn_batch, self._settings.dsn, retention, batch), {

@@ -67,7 +67,7 @@ class PostgresConversationRepository:
             context = self._load_turn_context(conn, summary_needed=not incremental or bool(segments))
             current = TurnSegment(cursor.turn_seq, {
                 "id": str(row["user_message_id"]), "role": "user", "content": row["content"], "seq": row["user_seq"],
-            }, input_note=row["input_note"])
+            }, input_note=row["input_note"], turn_id=str(self.turn_id))
             snapshot = ConversationSnapshot(**row["session_snapshot"]) if row["session_snapshot"] is not None else None
         return SessionLoad(cursor, incremental, segments, legacy, current, context, snapshot)
 
@@ -179,7 +179,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
     if before == after + 1:
         return []
     rows = conn.execute("""
-        SELECT t.turn_seq,um.id AS user_id,um.seq AS user_seq,um.content AS user_content,
+        SELECT t.turn_seq,um.id AS user_id,um.seq AS user_seq,um.content AS user_content,t.id AS turn_id,
                t.input_note,CASE WHEN retired.report_id IS NULL THEN t.tool_trajectory END AS tool_trajectory,
                (t.status IN ('succeeded','handed_off') OR
                 (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted')) AS include_user,
@@ -202,6 +202,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
         {"id": str(row["assistant_id"]), "role": "assistant", "content": row["assistant_content"], "seq": row["assistant_seq"]}
         if row["assistant_id"] is not None else None,
         input_note=row["input_note"], include_user=row["include_user"], trajectory=row["tool_trajectory"] or [],
+        turn_id=str(row["turn_id"]),
     ) for row in rows]
 
 

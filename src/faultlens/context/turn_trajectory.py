@@ -44,27 +44,32 @@ def archive_batch(trajectory: TurnTrajectory, step_seq: int, assistant: dict[str
     """Copy only the assistant call and result protocol, not reasoning or dialogue."""
     trajectory.append({"step_seq": step_seq, "content": assistant.get("content"),
                        "tool_calls": assistant["tool_calls"], "results": [
-        {"step_seq": step_seq + offset, "tool_call_id": result["tool_call_id"], "content": result["content"]}
+        {"step_seq": step_seq + offset, "tool_call_id": result["tool_call_id"], "content": result["content"],
+         **({"observation_proof": proof} if (proof := result.get("observation_proof")) else {})}
         for offset, result in enumerate(results, start=1)
     ]})
 
 
-def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory) -> list[dict[str, Any]]:
+def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str = "") -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
+    next_step = 0
     for batch in trajectory:
+        if not isinstance(batch, dict):
+            continue
         calls, results = batch.get("tool_calls"), batch.get("results")
         if not isinstance(calls, list) or not calls or not isinstance(results, list) or len(calls) != len(results):
             continue
         step = batch.get("step_seq")
-        if type(step) is not int or step < 0:
+        if type(step) is not int or step < next_step:
             continue
-        names: set[str] = set()
+        next_step = step + 1 + len(calls)
+        ids: set[str] = set()
         batch_calls, batch_results = [], []
         for offset, (call, result) in enumerate(zip(calls, results, strict=True), start=1):
             if not isinstance(call, dict) or not isinstance(result, dict):
                 break
             call_id, result_body = call.get("id"), result.get("content")
-            if (not isinstance(call_id, str) or not call_id or call_id in names
+            if (not isinstance(call_id, str) or not call_id or call_id in ids
                     or result.get("tool_call_id") != call_id or result.get("step_seq") != step + offset
                     or not isinstance(result_body, str)):
                 break
@@ -72,11 +77,14 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory) -> list[dict[st
                 json.loads(result_body)
             except (ValueError, RecursionError):
                 break
-            names.add(call_id)
-            replay_id = f"history-{turn_seq}-{step + offset}"
+            ids.add(call_id)
+            result_step = step + offset
+            replay_id = f"history-{turn_seq}-{result_step}"
             batch_calls.append({**call, "id": replay_id})
             batch_results.append({"role": "tool", "tool_call_id": replay_id, "content": result_body,
-                                  "id": f"trajectory:{turn_seq}:{step + offset}", "historical_tool": True})
+                                  "id": f"trajectory:{turn_seq}:{result_step}", "historical_tool": True,
+                                  "trajectory_position": (turn_id, result_step),
+                                  "observation_proof": result.get("observation_proof")})
         else:
             messages.append({"role": "assistant", "content": batch.get("content"), "tool_calls": batch_calls,
                              "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True})

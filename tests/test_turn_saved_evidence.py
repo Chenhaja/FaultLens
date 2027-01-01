@@ -166,7 +166,8 @@ def test_read_is_scoped_to_owned_or_delivered_selected_turn_and_exact_config(del
     assert requests == 2 and not loki.calls
 
 
-def test_native_observation_only_replays_bounded_history_and_report_survives_cleanup(app: Harness, loki):
+@pytest.mark.parametrize('transcript', [True, False], ids=['replay', 'transcript-off'])
+def test_native_observation_only_replays_bounded_history_and_report_survives_cleanup(app: Harness, loki, transcript):
     from test_recovery_http import ONCE, supervised
     from test_turn_loki_queries import LOGS, REPORT
 
@@ -181,7 +182,9 @@ def test_native_observation_only_replays_bounded_history_and_report_survives_cle
     assert len(counter.tokenizer.encode(saved_payload, add_special_tokens=False).ids) > 8_000
     app.replies = [_tool_reply(('query', 'loki_query_logs', LOGS)), _report_reply()]
     app.start()
-    conversation = app.create()
+    created = app.client.post('/api/conversations', json={'include_history_transcript': transcript})
+    assert created.status_code == 201
+    conversation = created.json()['id']
     assert app.send(conversation, 'Inspect the configured log source').status_code == 202
     assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
     first = app.history(conversation)
@@ -214,8 +217,8 @@ def test_native_observation_only_replays_bounded_history_and_report_survives_cle
     app.replies = [app.reply, app.reply]
     assert app.send(conversation, 'Explain what was known at the time').status_code == 202
     assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
-    replay, = [item for item in app.calls[-1]['body']['messages'] if item['role'] == 'tool']
-    assert replay['content'] == observation['content']
+    replay = [item['content'] for item in app.calls[-1]['body']['messages'] if item['role'] == 'tool']
+    assert replay == ([observation['content']] if transcript else [])
     assert app.history(conversation, 'succeeded')['messages'][-1]['content'] == '模型审计回答'
     target = app.create()
     assert app.send(target, 'Explain the expressly attached report', reference_ids=[investigation]).status_code == 202

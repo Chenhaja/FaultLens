@@ -134,6 +134,7 @@ class AgentRunInput:
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
     trajectory: TurnTrajectory | None = None
     encode_result: Callable[[Any], str] = encode_tool_result
+    observation_proof: Callable[[ToolCall, str], dict[str, Any] | None] | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -255,16 +256,21 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 )
                 batch_failed = any(call.state is CallState.FAILED for call in batch.calls)
                 result_messages = []
-                for call in batch.calls:
-                    tool_message = {"role": "tool", "tool_call_id": call.call_id, "content": runtime.encode_result(call.result)}
+                for index, call in enumerate(batch.calls, start=1):
+                    body = runtime.encode_result(call.result)
+                    tool_message: dict[str, Any] = {"role": "tool", "tool_call_id": call.call_id, "content": body}
+                    if runtime.trajectory is not None:
+                        tool_message["trajectory_position"] = (runtime.turn_id, assistant_step_seq + index)
+                        if runtime.observation_proof is not None and (proof := runtime.observation_proof(call, body)):
+                            tool_message["observation_proof"] = proof
                     if runtime.stage_temporary_result is not None and (pending := temporary.pop(call.call_id, None)) is not None:
                         runtime.stage_temporary_result(tool_message, pending)
                     result_messages.append(tool_message)
                 runtime.messages.extend(result_messages)
                 if runtime.trajectory is not None:
                     archive_batch(runtime.trajectory, assistant_step_seq, assistant, result_messages)
-                notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                 if batch_failed:
+                    notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 handoff = None
                 for call in batch.calls:

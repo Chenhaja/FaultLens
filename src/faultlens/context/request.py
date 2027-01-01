@@ -53,6 +53,7 @@ class ConversationContextPreparerAdapter:
     tool_schemas: Callable[[], list[dict[str, Any]]]
     load_service_mappings: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     load_historical_topology: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+    archive_tool_history: bool = False
     _topology: list[dict[str, Any]] = field(default_factory=list, init=False)
 
     async def _read_historical_topology(self, *, required: bool = False) -> tuple[list[dict[str, Any]], int]:
@@ -99,7 +100,7 @@ class ConversationContextPreparerAdapter:
             input_count += reference_count
         running = history.running_investigation
         request_data = list(reference_data)
-        if running is not None:
+        if running is not None and not self.archive_tool_history:
             # Historical references are data, never old checkpoint protocol,
             # tool configuration or authorization for this Turn.
             material, material_count = self.policy.process({
@@ -127,13 +128,14 @@ class ConversationContextPreparerAdapter:
             messages, settings=self.settings, generate=summarize_context,
             saved_summary=history.saved_summary, tools=tools,
             render_request=lambda candidate: project_conversation_dialogue(self.settings, request(candidate), tools),
-            anchor_message_id=str(running.source_message_id) if running is not None else None,
+            anchor_message_id=str(running.source_message_id) if running is not None and not self.archive_tool_history else None,
+            preserve_historical_tool_results=self.archive_tool_history,
         )
-        # Retain only our request-local historical marker beside provider fields;
-        # it is needed to remap replay IDs against future current batches.
-        rendered = request(safe_messages)
-        view = [wire | ({"historical_tool": True} if original.get("historical_tool") else {})
-                for wire, original in zip(protocol_messages(rendered), rendered, strict=True)]
+        # Keep local trajectory coordinates and proof on the working copy.
+        # The transport projects protocol fields only, after all request shaping.
+        view = request(safe_messages)
+        if not self.archive_tool_history:
+            view = protocol_messages(view)
         mappings, mapping_count = (await self._read_service_mappings() if snapshot is None
                                    else self.policy.process(snapshot.service_mappings))
         if mappings:

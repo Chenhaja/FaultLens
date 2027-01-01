@@ -111,6 +111,18 @@ class PostgresTurnObservation:
             self._mark_admitted(True)
 
 
+    def accept_live(self, identity: ToolWalIdentity) -> None:
+        """Accept an observation under the live owner without writing a second archive."""
+        try:
+            if (not self._admitted_on_this_thread() or (identity.conversation_id, identity.turn_id, identity.worker_run_id) != (
+                str(self.conversation_id), str(self.turn_id), str(self.worker_run_id),
+            )):
+                raise ObservationDenied("observation_not_allowed")
+            with self.active_transaction():
+                pass
+        finally:
+            self._mark_admitted(False)
+
     def save(self, identity: ToolWalIdentity, snapshot: ObservationSnapshot) -> None:
         if (identity.conversation_id, identity.turn_id, identity.worker_run_id) != (
             str(self.conversation_id), str(self.turn_id), str(self.worker_run_id),
