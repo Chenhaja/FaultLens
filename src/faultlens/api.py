@@ -74,6 +74,11 @@ class RefreshInput(BaseModel):
     limit: int = Field(default=20, ge=1, le=25)
 
 
+class ConversationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    include_history_transcript: bool = True
+
+
 class MessageInput(BaseModel):
     """接收带稳定身份的正文，拒绝未知协议字段。
 
@@ -275,16 +280,11 @@ def create_app() -> FastAPI:
         return JSONResponse({"detail": "输入格式无效"}, 422)
 
     @app.post("/api/conversations", status_code=201)
-    def create(request: Request) -> dict[str, object]:
-        """创建会话。
-
-        Args:
-            request: 当前请求。
-
-        Returns:
-            会话标识和创建时间。
-        """
-        return conversations.create_conversation(request.app.state.pool)
+    def create(request: Request, body: ConversationInput | None = None) -> dict[str, object]:
+        """Create a conversation with an optional pre-freeze transcript choice."""
+        return conversations.create_conversation(
+            request.app.state.pool, include_history_transcript=body.include_history_transcript if body else True,
+        )
 
     @app.get("/api/conversations")
     def listing(request: Request) -> dict[str, object]:

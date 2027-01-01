@@ -807,14 +807,9 @@ def test_worker_publishes_committed_batch_while_topology_write_is_delayed(
             release_follow_up.set()
             runner.run(asyncio.wait_for(live_worker, timeout=15))
             assert len(requests) == 3
-            topology = runtime_items(requests[2], "historical_topology")
-            if write_fails:
-                assert not topology
-            else:
-                item, = topology
-                relationship, = item["data"]
-                assert item["source"] == "derived_turn_topology" and relationship["scope"] == "unknown"
-                assert relationship["edges"] == [{"caller": "checkout", "callee": "payments"}]
+            # The first Turn froze an empty topology baseline before taking
+            # observations. Saving the derived observation must not change it.
+            assert not runtime_items(requests[2], "historical_topology")
             assert sorted(tempo.calls) == [("/api/search/tags", {}), ("/api/traces/trace-1", {})]
 
 

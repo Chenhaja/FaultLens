@@ -620,6 +620,9 @@ def test_retry_original_message_and_send_share_gate(app: Harness, winner: str) -
         app.history(conversation, "succeeded")
         assert app.client.post(url, json={"submission_id": retry_id}).status_code == 409
     assert len(app.calls) == 2
+    assert app.calls[-1]["body"]["messages"][2:] == [
+        {"role": "user", "content": "原消息" if winner == "retry" else "后续消息"},
+    ]
     assert all(not turn["can_retry"] for turn in app.history(conversation)["turns"])
 
 
@@ -666,6 +669,9 @@ def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> No
     done = app.history(conversation, "succeeded")
     assert len(done["messages"]) == 3
     assert len(app.calls) == int(running) + 1
+    assert app.calls[-1]["body"]["messages"][2:] == [
+        {"role": "user", "content": "取消后的新消息"},
+    ]
     if running:
         events = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
         turn_events = {line["event"] for line in events if line.get("turn_id") == turn["id"]}
@@ -888,6 +894,124 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     assert updated["messages"][-1]["content"] == "第二次模型回答"
 
 
+def test_worker_sessions_read_deltas_and_rebuild_after_switching_workers(app: Harness) -> None:
+    """The real queue path keeps the conversation isolated and uses a bounded PG delta when hot."""
+    app.start()
+    conversation, other = app.create(), app.create()
+    audit = app.tmp / "history-reads.jsonl"
+    app.worker(f"""
+import json
+from pathlib import Path
+import psycopg
+from faultlens import worker
+
+original_execute = psycopg.Connection.execute
+
+def audit_execute(self, query, params=None, **kwargs):
+    if isinstance(query, str):
+        if 'FROM messages m LEFT JOIN canonical_report_retirements' in query:
+            record = ['full_messages', str(params[0])]
+        elif 'SELECT t.turn_seq,um.id AS user_id' in query:
+            record = ['turns', str(params[0]), *params[1:]]
+        elif 'SELECT m.id,m.role,m.content,m.seq FROM messages m' in query:
+            record = ['legacy', str(params[0]), params[1]]
+        else:
+            record = None
+        if record is not None:
+            with Path({str(audit)!r}).open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(record) + '\\n')
+    return original_execute(self, query, params, **kwargs)
+
+psycopg.Connection.execute = audit_execute
+worker.main()
+""")
+    for target, question in [(conversation, "Session A / first"), (other, "Session B / private"),
+                             (conversation, "Session A / second")]:
+        assert app.send(target, question).status_code == 202
+        app.history(target, "succeeded")
+    assert app.calls[2]["body"]["messages"][2:] == [
+        {"role": "user", "content": "Session A / first"},
+        {"role": "assistant", "content": "模型审计回答"},
+        {"role": "user", "content": "Session A / second"},
+    ]
+    assert len(app.calls) == 3
+    records = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert [r for r in records if r[1] == conversation] == [
+        ["legacy", conversation, 0], ["legacy", conversation, 2],
+    ]
+    worker = app.processes[-1]
+    worker.terminate()
+    worker.wait(timeout=10)
+    # The test owns this short-lived child and has observed its actual exit.
+    # Record that proof only in its isolated schema; don't bypass live ownership.
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp()",
+                     (worker.returncode,))
+    assert app.send(conversation, "Session A / cold").status_code == 202
+    app.worker()
+    app.history(conversation, "succeeded")
+    assert len(app.calls) == 4
+    assert app.calls[-1]["body"]["messages"][2:] == [
+        *app.calls[2]["body"]["messages"][2:],
+        {"role": "assistant", "content": "模型审计回答"},
+        {"role": "user", "content": "Session A / cold"},
+    ]
+
+
+def test_first_turn_freezes_snapshot_for_hot_and_cold_requests(app: Harness) -> None:
+    app.env.update(FAULTLENS_TEMPO_URL="http://127.0.0.1:1", FAULTLENS_MAX_INPUT_TOKENS="4096",
+                   FAULTLENS_MODEL_CONTEXT_TOKENS="4224", FAULTLENS_MAX_CONTEXT_BYTES="16384")
+    app.start()
+    created = app.client.post("/api/conversations", json={"include_history_transcript": False})
+    assert created.status_code == 201
+    conversation = created.json()["id"]
+    default_conversation = app.create()
+    source = app.tmp / "snapshot-source.txt"
+    source.write_text("initial", encoding="utf-8")
+    worker_code = f"""
+from pathlib import Path
+from faultlens import bootstrap, worker
+from faultlens.context import request
+
+source = Path({str(source)!r})
+request.CORE_SYSTEM_PROMPT = 'System settings revision: ' + source.read_text(encoding='utf-8')
+bootstrap.load_verified_service_mappings = lambda *_: [{{'service': source.read_text(encoding='utf-8')}}]
+bootstrap.load_historical_turn_topology = lambda *_: [{{'scope': 'unknown', 'edges': [source.read_text(encoding='utf-8')]}}]
+worker.main()
+"""
+    app.worker(worker_code)
+    assert app.send(conversation, "First question").status_code == 202
+    app.history(conversation, "succeeded")
+    source.write_text("new material", encoding="utf-8")
+    assert app.send(conversation, "Second question").status_code == 202
+    app.history(conversation, "succeeded")
+    worker = app.processes[-1]
+    worker.terminate()
+    worker.wait(timeout=10)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp()",
+                     (worker.returncode,))
+    app.worker(worker_code)
+    assert app.send(conversation, "Third question").status_code == 202
+    app.history(conversation, "succeeded")
+    assert app.send(default_conversation, "Other conversation").status_code == 202
+    app.history(default_conversation, "succeeded")
+    assert len(app.calls) == 4
+    for call, version in zip(app.calls, ["initial"] * 3 + ["new material"], strict=True):
+        request = call["body"]
+        assert request["messages"][0]["content"] == f"System settings revision: {version}"
+        assert runtime_items(request, "verified_service_mappings")[0]["data"] == [{"service": version}]
+        assert runtime_items(request, "historical_topology")[0]["data"] == [{"scope": "unknown", "edges": [version]}]
+        assert not runtime_items(request, "http_health_authorizations")
+    # Until transcript replay lands (#84), the configured switch is observable
+    # at its durable freeze boundary rather than as an extra prompt item.
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT session_snapshot->'include_history_transcript' FROM conversations WHERE id=%s",
+                            (conversation,)).fetchone() == (False,)
+        assert conn.execute("SELECT session_snapshot->'include_history_transcript' FROM conversations WHERE id=%s",
+                            (default_conversation,)).fetchone() == (True,)
+
+
 @pytest.mark.parametrize("reply", [
     {}, {"choices": []}, {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "截断"}}]},
     {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": " "}}]},
@@ -1071,22 +1195,46 @@ def test_sensitive_content_sanitized_before_storage_and_egress(app: Harness) -> 
     assert '"event": "sensitive_processed"' in app.log_text()
 
 
-def test_success_commit_fault_is_atomic_and_visible(app: Harness) -> None:
-    """真实 PG 提交故障不得留下助手消息或伪成功，验收只读 HTTP。"""
+def test_success_commit_fault_is_atomic_and_keeps_last_durable_state(app: Harness) -> None:
+    """Only one formal save is attempted; its rollback adds no public failure or fallback."""
     app.start()
     conversation = app.create()
-    # 仅用数据库注入持久化故障，不从数据库读取业务结果进行验收。
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        conn.execute("CREATE FUNCTION reject_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status='succeeded' THEN RAISE EXCEPTION 'test success write rejected'; END IF; RETURN NEW; END $$")
-        conn.execute("CREATE TRIGGER reject_success BEFORE UPDATE ON turns FOR EACH ROW EXECUTE FUNCTION reject_success()")
-    assert app.send(conversation).status_code == 202
+        # A sequence observes commit attempts without rolling back its own count.
+        conn.execute("CREATE SEQUENCE delivery_attempts")
+        conn.execute("""
+            CREATE FUNCTION reject_success() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.status = 'succeeded' THEN
+                    PERFORM nextval('delivery_attempts');
+                    RAISE EXCEPTION 'test success commit rejected';
+                END IF;
+                RETURN NEW;
+            END $$
+        """)
+        conn.execute("""
+            CREATE CONSTRAINT TRIGGER reject_success AFTER UPDATE ON turns
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_success()
+        """)
+    assert app.send(conversation, "First question with unsaved answer").status_code == 202
+    app.replies = [app.reply]
     app.worker()
-    data = app.history(conversation, "failed")
-    assert len(data["messages"]) == 1
-    assert data["turns"][0]["assistant_message_id"] is None
-    assert data["turns"][0]["error_code"] == "internal_error"
-    assert len(app.calls) == 1
+    deadline = time.monotonic() + 10
+    while '"event": "turn_delivery_persistence_failed"' not in app.log_text():
+        if '"error_code": "internal_error"' in app.log_text() or time.monotonic() >= deadline:
+            pytest.fail(app.log_text())
+        threading.Event().wait(0.05)
+    data = app.history(conversation, "running")
+    assert [(item["role"], item["content"]) for item in data["messages"]] == [
+        ("user", "First question with unsaved answer"),
+    ]
+    turn, = data["turns"]
+    assert turn["assistant_message_id"] is None and turn["error_code"] is None and turn["error_message"] is None
+    assert len(app.calls) == 1 and not app.reply_overflow
     assert app.history(conversation) == data
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        assert conn.execute("SELECT last_value, is_called FROM delivery_attempts").fetchone() == (1, True)
+    assert "test success commit rejected" not in app.log_text()
 
 
 def test_enqueue_fault_rolls_back_user_and_turn(app: Harness) -> None:
@@ -1793,11 +1941,15 @@ def test_conversation_report_commit_fault_leaves_no_formal_delivery(app: Harness
     ]
     app.worker()
 
-    history = app.history(conversation, "failed")
+    deadline = time.monotonic() + 10
+    while '"event": "turn_delivery_persistence_failed"' not in app.log_text():
+        assert time.monotonic() < deadline, app.log_text()
+        threading.Event().wait(0.05)
+    history = app.history(conversation, "running")
     turn, = history["turns"]
-    assert turn["id"] == turn_id and turn["can_retry"]
+    assert turn["id"] == turn_id and not turn["can_retry"]
     assert turn["assistant_message_id"] is None and turn["investigation_id"] is None
-    assert "result_type" not in turn and turn["error_code"] == "internal_error"
+    assert "result_type" not in turn and turn["error_code"] is None
     assert history["active_investigation"] is None
     assert [(item["role"], item["content"]) for item in history["messages"]] == [("user", content)]
     assert app.history(conversation) == history
@@ -2291,7 +2443,8 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
         ]
 
 
-def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history(app: Harness) -> None:
+@pytest.mark.parametrize("retry", [False, True], ids=["new-input", "retry-original"])
+def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history(app: Harness, retry: bool) -> None:
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
                    FAULTLENS_MAX_CONTEXT_BYTES="8192")
     question = "超时是从几点开始的？"
@@ -2353,18 +2506,24 @@ def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history
     app.replies = [{"choices": [{"finish_reason": "stop", "message": {
         "role": "assistant", "content": "核对超时发生前后的队列指标。",
     }}]}]
-    next_turn = app.send(conversation, prompt)
+    next_turn = (app.client.post(f"/api/conversations/{conversation}/turns/{turn['id']}/retry",
+                                json={"submission_id": str(uuid4())}) if retry else app.send(conversation, prompt))
     assert next_turn.status_code == 202, next_turn.text
     continued = app.history(conversation, "succeeded")
     assert continued["turns"][-1]["id"] == next_turn.json()["id"] != turn["id"]
+    if retry:
+        assert next_turn.json()["user_message_id"] == accepted.json()["user_message_id"]
+        assert [m["content"] for m in continued["messages"] if m["role"] == "user"] == [opening, followup]
     assert continued["turns"][-2] == {**turn, "can_retry": False}
     assert len(app.calls) == 5 and not app.reply_overflow
     next_request = app.calls[-1]["body"]
     assert next_request["messages"][-3:] == [
         {"role": "user", "content": followup},
         {"role": "assistant", "content": notice["content"]},
-        {"role": "user", "content": prompt},
+        {"role": "user", "content": "Retry the preceding user message." if retry else prompt},
     ]
+    if retry:
+        assert sum(m.get("content") == followup for m in next_request["messages"]) == 1
     assert all(message["role"] != "tool" and "tool_calls" not in message for message in next_request["messages"])
     for payload in (detail.text, *(json.dumps(body, ensure_ascii=False) for body in (failed, compensation, next_request))):
         assert report_fragment not in payload and handoff_fragment not in payload

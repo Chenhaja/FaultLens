@@ -340,4 +340,6 @@ def assemble_claimed_turn(
         check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
         stage_temporary_result=temporary.stage,
+        session_source=store,
+        snapshot_preparer=preparer,
     )

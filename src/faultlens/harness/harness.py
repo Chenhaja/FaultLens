@@ -9,9 +9,11 @@ from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
 
-from faultlens.context.request import ConversationContextPreparer
+from faultlens.context.request import ConversationContextPreparer, SnapshotPreparer
 from faultlens.model import ModelFailure
-from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
+from faultlens.persistence.contracts.conversation_repository import (
+    ConversationContextSource, ConversationDelivery, SessionLoad, SessionSource, TurnSaveError,
+)
 from faultlens.recovery import (
     ReadOnlyReplay, RecoveryCall, RecoveryDecision, RecoveryFenceLost, RecoveryFrontierWriter, RecoveryRefused,
     RecoverySnapshot, RecoverySource, encode_result, plan_recovery,
@@ -24,6 +26,7 @@ from faultlens.tool_pipeline import (
 from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
+from .session import Session, Sessions
 
 
 _NO_PROGRESS_RESULT = object()
@@ -86,11 +89,26 @@ class ClaimedTurnInput:
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
     record_turn_progress: Callable[[str, Any], None] | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
+    session_source: SessionSource | None = None
+    snapshot_preparer: SnapshotPreparer | None = None
 
 
-async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
+async def _assemble_turn(turn: ClaimedTurnInput, sessions: Sessions | None = None) -> TurnInput:
     frontier = turn.recovery_frontier
-    history = await turn.context.load()
+    loaded: SessionLoad | None = None
+    session: Session | None = None
+    if sessions is not None and turn.session_source is not None and turn.snapshot_preparer is not None and turn.recovery_source is None:
+        cached = sessions.get(turn.conversation_id)
+        loaded = await turn.session_source.load_session(cached.cursor if cached else None)
+        snapshot = loaded.snapshot
+        if snapshot is None:
+            snapshot = await turn.session_source.freeze_snapshot(await turn.snapshot_preparer.capture_snapshot())
+            if snapshot is None:
+                raise ModelFailure("context_cancelled")
+        session = sessions.begin(loaded, snapshot, cached)
+        history = replace(loaded.context, messages=session.messages(loaded.current), saved_summary=session.summary)
+    else:
+        history = await turn.context.load()
     # Reuse the initial context read's claim-scoped absence proof; an adapter
     # that cannot prove absence still has to invalidate before any model work.
     frontier_may_exist = frontier is not None and not history.recovery_frontier_absent
@@ -135,6 +153,8 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             prepared = await turn.preparer.prepare(history, no_recovery_summary)
         except (ModelFailure, SensitiveFailure):
             prepared = None
+    elif session is not None and turn.snapshot_preparer is not None:
+        prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)
     else:
         prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
     messages = prepared.messages if prepared is not None else []
@@ -174,10 +194,31 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             # Temporary SSE fragments are only emitted after full validation and
             # redaction; they are not a recovery checkpoint or formal answer.
             turn.publish_validated(result.assistant_content)
-        await turn.delivery.deliver(
-            messages, result, summary=prepared.summary if prepared is not None else None,
-            sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
-        )
+        summary = prepared.summary if prepared is not None else None
+        keep = (sessions is not None and session is not None and loaded is not None
+                and (result.status is not AgentRunStatus.FAILED or bool(result.failure_notice)))
+        if keep and sessions is not None and session is not None and loaded is not None:
+            # A stale/cancelling owner must not stage anything, even when the
+            # later database attempt would fail before returning a rejection.
+            with turn.gate.watch() as status:
+                keep = status == "running"
+            if keep:
+                sessions.stage(turn.conversation_id, session, loaded.current, result, summary)
+        try:
+            saved = await turn.delivery.deliver(
+                messages, result, summary=summary,
+                sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+            )
+        except TurnSaveError:
+            logging.getLogger(__name__).warning("Turn result could not be saved", extra={
+                "event": "turn_delivery_persistence_failed", "turn_id": turn.turn_id,
+            })
+        else:
+            if keep and sessions is not None and session is not None:
+                if saved is None:
+                    sessions.reject(turn.conversation_id, session)
+                else:
+                    sessions.saved(session, saved)
 
     async def resume_observation(call: RecoveryCall) -> Any:
         nonlocal sensitive_processed
@@ -252,6 +293,7 @@ async def run_claimed_attempt(
     current_status: Callable[[], str | None],
     settle_cancel: Callable[[], None],
     settle_failure: Callable[[str], None],
+    sessions: Sessions | None = None,
 ) -> tuple[bool, str | None]:
     """Coordinate fallback settlement for one owned production attempt.
 
@@ -260,7 +302,7 @@ async def run_claimed_attempt(
     Return whether to observe the durable outcome and the safe log code.
     """
     try:
-        result = await run_turn(assemble())
+        result = await run_turn(assemble(), sessions=sessions)
         if result.status is AgentRunStatus.FAILED and result.error_code in {
             "turn_execution_failed", "turn_recovery_owner_lost",
         }:
@@ -285,7 +327,7 @@ async def run_claimed_attempt(
         raise
 
 
-async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
+async def run_turn(turn: TurnInput | ClaimedTurnInput, *, sessions: Sessions | None = None) -> AgentRunResult:
     """Run one Turn, append any delivered assistant message, and persist the result.
 
     A failed result may deliver a server-authored notice, but not a report.
@@ -293,11 +335,18 @@ async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:
     without implying a domain-level Investigation failure.
     """
     if isinstance(turn, ClaimedTurnInput):
-        prepared_turn = await _assemble_turn(turn)
-        if turn.recovery_source is not None:
-            return await recover_turn(prepared_turn, turn.recovery_source, replay_read_only=prepared_turn.replay_read_only)
-        return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
+        if sessions is not None:
+            async with sessions.turn(turn.conversation_id):
+                return await _run_claimed_turn(turn, sessions)
+        return await _run_claimed_turn(turn, None)
     return await _run_and_deliver(turn)
+
+
+async def _run_claimed_turn(turn: ClaimedTurnInput, sessions: Sessions | None) -> AgentRunResult:
+    prepared_turn = await _assemble_turn(turn, sessions)
+    if turn.recovery_source is not None:
+        return await recover_turn(prepared_turn, turn.recovery_source, replay_read_only=prepared_turn.replay_read_only)
+    return await _run_and_deliver(prepared_turn, propagate_delivery_error=True)
 
 
 async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = False) -> AgentRunResult:

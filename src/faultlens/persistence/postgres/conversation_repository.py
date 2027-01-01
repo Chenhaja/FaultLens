@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 from uuid import UUID, uuid4
 
+from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.investigation_title import investigation_display_name
-from faultlens.persistence.contracts.conversation_repository import ConversationHistory, RunningInvestigationContext
+from faultlens.model import ModelFailure
+from faultlens.persistence.contracts.conversation_repository import (
+    ConversationHistory, ConversationSnapshot, RunningInvestigationContext, SavedTurn, SessionCursor,
+    SessionLoad, TurnSaveError, TurnSegment,
+)
+from faultlens.persistence.postgres.turn_gate import lock_live_turn_claim
 from faultlens.persistence.postgres.reference_reports import CANONICAL_REPORT_JOIN
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
@@ -23,21 +29,67 @@ class PostgresConversationRepository:
     attempt_id: UUID
     worker_run_id: UUID
 
-    async def load(self) -> ConversationHistory:
+    async def load_session(self, after: SessionCursor | None) -> SessionLoad:
+        return await asyncio.to_thread(self._load_session, after)
+
+    def _load_session(self, after: SessionCursor | None) -> SessionLoad:
         with self.pool.connection() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            running = _running_investigation(conn, self.conversation_id)
-            evidence = conn.execute(
-                "SELECT e.id AS evidence_id,e.source,e.completeness,e.observed_at "
-                "FROM investigation_turns it JOIN turn_evidence e "
-                "ON e.conversation_id=it.conversation_id AND e.turn_id=it.turn_id "
-                "WHERE it.conversation_id=%s AND it.investigation_id=%s "
-                "ORDER BY e.observed_at DESC NULLS LAST,e.id LIMIT 20",
-                (self.conversation_id, running["id"]),
-            ).fetchall() if running is not None else []
-            # The public timeline keeps the formal identity. Omit the retired
-            # report from model input so a rebuilt summary cannot acquire it
-            # as a source again. Other dialogue is unchanged, even if equal.
+            row = conn.execute("""
+                SELECT t.turn_seq,t.user_message_id,t.status,t.recovery_frontier IS NULL AS recovery_frontier_absent,
+                       c.next_seq-1 AS message_seq,c.session_snapshot,cs.model_history_revision,
+                       m.content,m.seq AS user_seq,t.recovery_count
+                FROM turns t JOIN conversations c ON c.id=t.conversation_id
+                JOIN change_scopes cs ON cs.scope_kind='conversation' AND cs.scope_id=c.id
+                JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=c.id
+                JOIN worker_runs w ON w.id=t.worker_run_id
+                WHERE c.id=%s AND t.id=%s AND t.attempt_id=%s AND w.id=%s
+                  AND w.exited_at IS NULL AND w.reconciled_at IS NULL
+            """, (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id)).fetchone()
+            if row is None or row["status"] != "running":
+                raise ModelFailure("context_cancelled")
+            cursor = SessionCursor(row["turn_seq"], row["message_seq"], row["model_history_revision"])
+            incremental = (
+                after is not None and after.history_revision == cursor.history_revision
+                and after.turn_seq < cursor.turn_seq and after.message_seq <= cursor.message_seq
+                and row["recovery_count"] == 0
+            )
+            turn_boundary = after.turn_seq if incremental and after else 0
+            message_boundary = after.message_seq if incremental and after else 0
+            segments = _load_segments(conn, self.conversation_id, turn_boundary, cursor.turn_seq)
+            legacy = _load_legacy_messages(conn, self.conversation_id, message_boundary)
+            context = self._load_turn_context(conn, summary_needed=not incremental or bool(segments),
+                                              frontier_absent=row["recovery_frontier_absent"])
+            current = TurnSegment(cursor.turn_seq, {
+                "id": str(row["user_message_id"]), "role": "user", "content": row["content"], "seq": row["user_seq"],
+            })
+            snapshot = ConversationSnapshot(**row["session_snapshot"]) if row["session_snapshot"] is not None else None
+        return SessionLoad(cursor, incremental, segments, legacy, current, context, snapshot)
+
+    async def freeze_snapshot(self, snapshot: ConversationSnapshot) -> ConversationSnapshot | None:
+        return await asyncio.to_thread(self._freeze_snapshot, snapshot)
+
+    def _freeze_snapshot(self, snapshot: ConversationSnapshot) -> ConversationSnapshot | None:
+        with self.pool.connection() as conn:
+            conversation = conn.execute(
+                "SELECT session_snapshot,include_history_transcript FROM conversations WHERE id=%s FOR UPDATE",
+                (self.conversation_id,),
+            ).fetchone()
+            if conversation is None or lock_live_turn_claim(
+                conn, self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id,
+            ) != "running":
+                return None
+            if conversation["session_snapshot"] is not None:
+                return ConversationSnapshot(**conversation["session_snapshot"])
+            snapshot = replace(snapshot, include_history_transcript=conversation["include_history_transcript"])
+            conn.execute("UPDATE conversations SET session_snapshot=%s WHERE id=%s",
+                         (Jsonb(asdict(snapshot)), self.conversation_id))
+        return snapshot
+
+    async def load(self) -> ConversationHistory:
+        """Keep the old read contract available for historical execution adapters."""
+        with self.pool.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             rows = conn.execute("""
                 SELECT m.id,m.role,m.content
                 FROM messages m LEFT JOIN canonical_report_retirements retired
@@ -47,35 +99,46 @@ class PostgresConversationRepository:
                       AND s.turn_id IS NOT NULL AND s.status<>'included'
                 ) ORDER BY m.seq
             """, (self.conversation_id,)).fetchall()
-            # Compacted prose is indivisible. Ignore only summaries with known
-            # retired inputs and reconstruct from the safe formal history above.
-            summary = conn.execute("""
-                SELECT CASE WHEN EXISTS (
-                    SELECT 1 FROM canonical_report_retirements retired WHERE retired.conversation_id=c.id
-                    AND ((c.context_summary->'source_message_ids') ? retired.report_id::text
-                         OR c.context_summary->>'retired_through_message_id'=retired.report_id::text)
-                ) THEN NULL ELSE c.context_summary END AS context_summary,
-                EXISTS (SELECT 1 FROM turns t WHERE t.conversation_id=c.id AND t.id=%s
-                        AND t.attempt_id=%s AND t.worker_run_id=%s AND t.status='running'
-                        AND t.recovery_frontier IS NULL) AS recovery_frontier_absent
-                FROM conversations c WHERE c.id=%s
-            """, (self.turn_id, self.attempt_id, self.worker_run_id, self.conversation_id)).fetchone()
-            if summary is None:
-                raise RuntimeError("处理所属会话缺失")
-            referenced = conn.execute(f"""
-                SELECT x.message_id,i.id AS investigation_id,i.status,COALESCE(r.id,canonical.report_id) AS report_id,
-                       COALESCE(r.content,to_jsonb(canonical.report)) AS report
-                FROM turns t JOIN message_investigation_references x
-                  ON x.message_id=t.user_message_id AND x.conversation_id=t.conversation_id
-                JOIN investigations i ON i.id=x.investigation_id
-                LEFT JOIN investigation_reports r ON r.investigation_id=i.id
-                {CANONICAL_REPORT_JOIN}
-                WHERE t.id=%s AND t.conversation_id=%s AND (r.id IS NOT NULL OR canonical.report IS NOT NULL)
-                ORDER BY x.investigation_id
-            """, (self.turn_id, self.conversation_id)).fetchall()
+            frontier = conn.execute("""
+                SELECT recovery_frontier IS NULL AS absent FROM turns
+                WHERE conversation_id=%s AND id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'
+            """, (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id)).fetchone()
+            context = self._load_turn_context(conn, summary_needed=True, frontier_absent=bool(frontier and frontier["absent"]))
+        context.messages = [_message(row) for row in rows]
+        return context
+
+    def _load_turn_context(self, conn: Any, *, summary_needed: bool, frontier_absent: bool) -> ConversationHistory:
+        running = _running_investigation(conn, self.conversation_id)
+        evidence = conn.execute(
+            "SELECT e.id AS evidence_id,e.source,e.completeness,e.observed_at "
+            "FROM investigation_turns it JOIN turn_evidence e "
+            "ON e.conversation_id=it.conversation_id AND e.turn_id=it.turn_id "
+            "WHERE it.conversation_id=%s AND it.investigation_id=%s "
+            "ORDER BY e.observed_at DESC NULLS LAST,e.id LIMIT 20",
+            (self.conversation_id, running["id"]),
+        ).fetchall() if running is not None else []
+        # Compacted prose is indivisible: don't reinstate a summary of a retired report.
+        summary = conn.execute("""
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM canonical_report_retirements retired WHERE retired.conversation_id=c.id
+                AND ((c.context_summary->'source_message_ids') ? retired.report_id::text
+                     OR c.context_summary->>'retired_through_message_id'=retired.report_id::text)
+            ) THEN NULL ELSE c.context_summary END AS context_summary
+            FROM conversations c WHERE c.id=%s
+        """, (self.conversation_id,)).fetchone() if summary_needed else None
+        referenced = conn.execute(f"""
+            SELECT x.message_id,i.id AS investigation_id,i.status,COALESCE(r.id,canonical.report_id) AS report_id,
+                   COALESCE(r.content,to_jsonb(canonical.report)) AS report
+            FROM turns t JOIN message_investigation_references x
+              ON x.message_id=t.user_message_id AND x.conversation_id=t.conversation_id
+            JOIN investigations i ON i.id=x.investigation_id
+            LEFT JOIN investigation_reports r ON r.investigation_id=i.id
+            {CANONICAL_REPORT_JOIN}
+            WHERE t.id=%s AND t.conversation_id=%s AND (r.id IS NOT NULL OR canonical.report IS NOT NULL)
+            ORDER BY x.investigation_id
+        """, (self.turn_id, self.conversation_id)).fetchall()
         return ConversationHistory(
-            [{"id": str(row["id"]), "role": row["role"], "content": row["content"]} for row in rows],
-            summary["context_summary"],
+            [], summary["context_summary"] if summary else None,
             [{
                 "message_id": str(row["message_id"]), "investigation_id": str(row["investigation_id"]),
                 "status": row["status"], "report_id": str(row["report_id"]), "report": row["report"],
@@ -85,19 +148,66 @@ class PostgresConversationRepository:
                 "completeness": row["completeness"],
                 "observed_at": row["observed_at"].isoformat() if row["observed_at"] else None,
             } for row in evidence]) if running is not None else None,
-            recovery_frontier_absent=summary["recovery_frontier_absent"],
+            recovery_frontier_absent=frontier_absent,
         )
 
     async def deliver(
         self, messages: list[dict[str, Any]], result: AgentRunResult, *,
         summary: dict[str, Any] | None, sensitive_processed: bool,
         selected_investigation_id: UUID | None = None,
-    ) -> None:
-        await asyncio.to_thread(
-            deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
-            owner=(self.attempt_id, self.worker_run_id), summary=summary,
-            sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
-        )
+    ) -> SavedTurn | None:
+        try:
+            saved = await asyncio.to_thread(
+                _deliver_turn, self.pool, self.conversation_id, self.turn_id, messages, result,
+                owner=(self.attempt_id, self.worker_run_id), summary=summary,
+                sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id,
+            )
+        except (PostgresError, PoolTimeout) as exc:
+            raise TurnSaveError from exc
+        return saved[1] if saved else None
+
+
+def _message(row: Any) -> dict[str, Any]:
+    return {"id": str(row["id"]), "role": row["role"], "content": row["content"]}
+
+
+def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) -> list[TurnSegment]:
+    if before == after + 1:
+        return []
+    rows = conn.execute("""
+        SELECT t.turn_seq,um.id AS user_id,um.seq AS user_seq,um.content AS user_content,
+               CASE WHEN retired.report_id IS NULL THEN am.id END AS assistant_id,am.content AS assistant_content
+        FROM turns t
+        JOIN messages um ON um.conversation_id=t.conversation_id AND um.id=t.user_message_id
+        LEFT JOIN messages am ON am.conversation_id=t.conversation_id AND am.id=t.assistant_message_id
+        LEFT JOIN canonical_report_retirements retired ON retired.conversation_id=t.conversation_id
+            AND retired.report_id=t.assistant_message_id
+        WHERE t.conversation_id=%s AND t.turn_seq>%s AND t.turn_seq<%s
+          AND (t.status IN ('succeeded','handed_off') OR
+               (t.status='failed' AND t.assistant_message_id IS NOT NULL
+                AND t.error_code NOT IN ('execution_interrupted','investigation_context_stale')))
+        ORDER BY t.turn_seq
+    """, (conversation_id, after, before)).fetchall()
+    return [TurnSegment(
+        row["turn_seq"],
+        {"id": str(row["user_id"]), "role": "user", "content": row["user_content"], "seq": row["user_seq"]},
+        {"id": str(row["assistant_id"]), "role": "assistant", "content": row["assistant_content"]}
+        if row["assistant_id"] is not None else None,
+    ) for row in rows]
+
+
+def _load_legacy_messages(conn: Any, conversation_id: UUID, after: int) -> list[dict[str, Any]]:
+    rows = conn.execute("""
+        SELECT m.id,m.role,m.content,m.seq FROM messages m
+        WHERE m.conversation_id=%s AND m.seq>%s
+          AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.user_message_id=m.id OR t.assistant_message_id=m.id)
+          AND NOT EXISTS (SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
+                          AND s.turn_id IS NOT NULL AND s.status<>'included')
+          AND NOT EXISTS (SELECT 1 FROM canonical_report_retirements r
+                          WHERE r.conversation_id=m.conversation_id AND r.report_id=m.id)
+        ORDER BY m.seq
+    """, (conversation_id, after)).fetchall()
+    return [{**_message(row), "seq": row["seq"]} for row in rows]
 
 
 def _running_investigation(conn: Any, conversation_id: UUID) -> dict[str, Any] | None:
@@ -124,6 +234,18 @@ def deliver_turn(
     owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
     sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
 ) -> UUID | None:
+    """Historical delivery interface exposes the linked Investigation, if any."""
+    saved = _deliver_turn(pool, conversation_id, turn_id, messages, result, owner=owner, summary=summary,
+                          sensitive_processed=sensitive_processed, selected_investigation_id=selected_investigation_id)
+    return saved[0] if saved else None
+
+
+def _deliver_turn(
+    pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID,
+    messages: list[dict[str, Any]], result: AgentRunResult, *,
+    owner: tuple[UUID, UUID] | None = None, summary: dict[str, Any] | None = None,
+    sensitive_processed: bool = False, selected_investigation_id: UUID | None = None,
+) -> tuple[UUID | None, SavedTurn] | None:
     """Atomically persist one Turn and any Investigation materialization.
 
     ``selected_investigation_id`` is the snapshot chosen before model work.
@@ -347,4 +469,8 @@ def deliver_turn(
                     "VALUES (%s,%s,%s,'failed')",
                     (investigation_id, turn_id, conversation_id),
                 )
-    return investigation_id
+            saved = SavedTurn(
+                conversation["next_seq"] - int(assistant_id is None),
+                {"id": str(assistant_id), "role": "assistant", "content": assistant_body} if assistant_id else None,
+            )
+    return investigation_id, saved

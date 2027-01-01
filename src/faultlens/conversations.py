@@ -16,17 +16,13 @@ from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.realtime import cursor, scope_snapshot
 
 
-def create_conversation(pool: ConnectionPool[Any]) -> dict[str, Any]:
-    """创建持久化会话。
-
-    Args:
-        pool: 当前进程连接池。
-
-    Returns:
-        会话标识和创建时间。
-    """
+def create_conversation(pool: ConnectionPool[Any], *, include_history_transcript: bool = True) -> dict[str, Any]:
+    """Create a persistent conversation with its initial transcript preference."""
     with pool.connection() as conn:
-        row = conn.execute("INSERT INTO conversations(id) VALUES (%s) RETURNING id,created_at", (uuid4(),)).fetchone()
+        row = conn.execute(
+            "INSERT INTO conversations(id,include_history_transcript) VALUES (%s,%s) RETURNING id,created_at",
+            (uuid4(), include_history_transcript),
+        ).fetchone()
         return dict(row)
 
 
