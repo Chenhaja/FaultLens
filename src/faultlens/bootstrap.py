@@ -23,6 +23,7 @@ from faultlens.llm.response import prepare_turn_response
 from faultlens.model import ModelFailure, complete
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
+from faultlens.persistence.postgres.tool_progress import record_tool_progress
 from faultlens.persistence.postgres.tool_wal import record_locked_tool_intent
 from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim, observation_selection_matches
@@ -247,6 +248,7 @@ def assemble_claimed_turn(
         execute_tool=execute_tool,
         publish_validated=publish_validated,
         bind_tool_context=bind_tool_context,
+        tool_finished=lambda *args: asyncio.to_thread(record_tool_progress, pool, *args),
         record_turn_progress=record_progress,
         worker_run_id=str(worker_run_id),
         attempt_id=str(attempt_id),

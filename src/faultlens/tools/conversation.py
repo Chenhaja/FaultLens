@@ -74,7 +74,11 @@ class ConversationTools:
         prepared = ToolCall(call["id"], call["name"], call["arguments"],
                             context=call.get("context"), identity=call.get("identity"),
                             execution_identity=call.get("execution_identity"))
-        admitted = await self._pipeline.execute(prepared)
+        try:
+            admitted = await self._pipeline.execute(prepared)
+        finally:
+            # Local tools use a validated copy; propagate actual admission, not WAL success.
+            call["dispatched"] = prepared.dispatched
         if admitted.state is CallState.FAILED:
             if admitted.result["error_code"] == "invalid_arguments":
                 if admitted.name in self._observation_tools:

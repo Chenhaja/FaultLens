@@ -1869,7 +1869,10 @@ def test_conversation_turn_delivers_report_on_final_round_without_compensation(a
     }]
     assert all(message["references"] == [] for message in history["messages"])
     assert view["evidence"] == view["related_investigations"] == []
-    assert view["tool_calls"] == []  # intent WAL is not a public progress feed
+    assert len(view["tool_calls"]) == 29
+    for index, call in enumerate(view["tool_calls"], 1):
+        assert call == {"id": str(UUID(call["id"])), "tool_name": "read_context_message", "model_turn": index,
+                        "call_index": 0, "status": "completed", "result": {}}
     public = response.text + json.dumps(history, ensure_ascii=False)
     assert all(field not in public for field in ('"tool_call_id"', '"arguments"', '"turn_checkpoint"', '"message_id"'))
     assert all(f'"read-{index}"' not in public for index in range(1, 30))

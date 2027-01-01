@@ -151,7 +151,7 @@ with psycopg.connect(os.environ['FAULTLENS_DATABASE_DSN']) as conn:
     formal_id = formal["active_investigation"]["id"]
     detail = app.client.get(f"/api/investigations/{formal_id}").json()
     assert detail["report"] == report and detail["status"] == "completed"
-    assert detail["tool_calls"] == []  # new intent WAL is not a public progress feed
+    assert [call["tool_name"] for call in detail["tool_calls"]] == ["read_context_message"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT tool_name FROM tool_calls WHERE turn_id=%s", (request.json()["id"],)).fetchall() == [
             ("read_context_message",),

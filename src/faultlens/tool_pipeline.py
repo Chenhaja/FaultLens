@@ -18,7 +18,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 
 from faultlens.tokens import decode_history_tool_arguments
 from faultlens.tool_registry import AgentTool, ExecutionMode, ToolRegistry, ToolSet, finite_json, validate_tool_call
@@ -90,6 +90,7 @@ ToolDispatch = Callable[[ToolExecutionIdentity, str], None]
 
 def notify_tool_dispatch(callback: ToolDispatch | None, call: ToolCall) -> None:
     """Notify an isolated adapter after actual admission and before dispatch."""
+    call.dispatched = True
     if callback is None or call.execution_identity is None:
         return
     try:
@@ -136,6 +137,32 @@ class ToolCall:
     error: str | None = None
     identity: ToolWalIdentity | None = None
     execution_identity: ToolExecutionIdentity | None = None
+    dispatched: bool = False
+
+
+ToolProgressStatus = Literal["running", "completed", "failed", "unknown", "not_executed"]
+ToolProgressRecorder = Callable[[ToolExecutionIdentity, int, str, ToolProgressStatus], Awaitable[None]]
+
+
+async def _notify_tool_finished(recorder: ToolProgressRecorder | None, call: ToolCall) -> None:
+    if recorder is None or call.execution_identity is None or call.identity is None:
+        return
+    outcome = call.result.get("status") if isinstance(call.result, dict) else None
+    status: ToolProgressStatus
+    if not call.dispatched:
+        # A domain-valid request might still be ineligible at the last-use fence.
+        status = "not_executed"
+    elif call.state is CallState.UNKNOWN or outcome in ("unknown", "cancelled", "temporary"):
+        status = "unknown"
+    elif call.state is CallState.FAILED or outcome in ("denied", "rejected", "failed"):
+        status = "failed"
+    else:
+        status = "completed"
+    try:
+        await recorder(call.execution_identity, call.identity.model_turn, call.name, status)
+    except Exception:
+        logger.warning("Tool progress persistence failed", extra={"event": "tool_progress_persistence_failed",
+                                                                   "turn_id": call.execution_identity.turn_id})
 
 
 class _MalformedToolArguments(dict[str, str]):
@@ -655,6 +682,7 @@ async def execute_batch(
     toolset: ToolSet | None = None,
     assistant_content: str | None = None,
     execution_identity: Callable[[int, str], ToolExecutionIdentity] | None = None,
+    tool_finished: ToolProgressRecorder | None = None,
 ) -> PipelineResult:
     """Execute one model-response batch, splitting modes and preserving order.
 
@@ -707,6 +735,7 @@ async def execute_batch(
             call.state = CallState.FAILED
             call.result = {"status": "failed", "error_code": "tool_execution_failed"}
         await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
+        await _notify_tool_finished(tool_finished, call)
 
     index = 0
     while index < len(calls):

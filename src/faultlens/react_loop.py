@@ -21,7 +21,7 @@ from faultlens.tool_pipeline import (
     execute_batch,
     is_invalid_arguments_result,
     notify_after_batch,
-    prepare_model_tool_batch, ToolExecutionIdentity,
+    prepare_model_tool_batch, ToolExecutionIdentity, ToolProgressRecorder,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -115,6 +115,7 @@ class AgentRunInput:
     max_model_turns: int = MAX_MODEL_TURNS
     tool_context_factory: ToolContextFactory | None = None
     tool_wal: ToolWalRecorder | None = None
+    tool_finished: ToolProgressRecorder | None = None
     wal_identity_factory: Callable[[int, str], ToolWalIdentity] | None = None
     conversation_id: str = ""
     turn_id: str = ""
@@ -211,6 +212,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
                         return call
+                    finally:
+                        call.dispatched |= spec.get("dispatched") is True
                     if isinstance(result, TemporaryToolResult):
                         # Only metadata flows through Tool Pipeline hooks and WAL.
                         if runtime.stage_temporary_result is not None:
@@ -245,6 +248,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     wal=runtime.tool_wal, wal_identity=identity,
                     assistant_content=message.get("content"),
                     execution_identity=execution_identity if attempt_id is not None and worker_run_id is not None else None,
+                    tool_finished=runtime.tool_finished,
                 )
                 batch_failed = any(call.state is CallState.FAILED for call in batch.calls)
                 for call in batch.calls:

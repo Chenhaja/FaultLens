@@ -611,7 +611,10 @@ def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(de
     assert detail["report"] == REPORT["choices"][0]["message"]["content"]
     card, = detail["evidence"]
     assert str(card["id"]) == evidence_id and card["target"] == "series" and card["available"]
-    assert detail["tool_calls"] == []
+    call, = detail["tool_calls"]
+    assert isinstance(call["id"], UUID)
+    assert call == {"id": call["id"], "tool_name": "prometheus_discover", "model_turn": 1,
+                    "call_index": 0, "status": "completed", "result": {}}
     assert "raw-series-marker" not in json.dumps(detail, default=str)
     assert prometheus.calls == ["/api/v1/series?start=1700000000.000&end=1700000060.000&match%5B%5D=%7Bjob%3D%22api%22%7D"]
     assert mappings == [
@@ -944,7 +947,9 @@ def test_worker_keeps_cross_source_read_only_sibling_after_failure(
         root = f"/api/investigations/{turn['investigation_id']}"
         detail = client.get(root)
         assert detail.status_code == 200 and detail.json()["status"] == "completed" and detail.json()["report"] == report
-        assert detail.json()["tool_calls"] == []
+        assert [(call["tool_name"], call["status"]) for call in detail.json()["tool_calls"]] == [
+            (failed_tool, "failed"), (sibling_tool, "completed"),
+        ]
         index = client.get(f"{root}/evidence")
         assert index.status_code == 200 and index.json()["evidence"] == detail.json()["evidence"]
         card, = index.json()["evidence"]

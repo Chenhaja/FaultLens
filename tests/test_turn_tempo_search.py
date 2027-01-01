@@ -655,7 +655,7 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
-    _assert_public_timeline(detail.json(), [])
+    _assert_public_timeline(detail.json(), [("tempo_search", "failed"), ("tempo_search", "completed")])
     _assert_public_evidence(app, detail_url, detail.json(), {evidence_id: ("search", observed["data"]["data"])})
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
@@ -772,7 +772,7 @@ def test_worker_publishes_committed_batch_while_topology_write_is_delayed(
                 root = f"/api/investigations/{turn['investigation_id']}"
                 detail = client.get(root)
                 assert detail.status_code == 200 and detail.json()["report"] == REPORT
-                _assert_public_timeline(detail.json(), [])
+                _assert_public_timeline(detail.json(), [("tempo_read_trace", "completed"), ("tempo_discover", "completed")])
                 assert len(requests) == 2
                 results = _observations((requests[1]["messages"], None))
                 assert [(call, result["status"]) for call, result in results] == [("trace", "success"), ("sibling", "success")]
@@ -868,7 +868,7 @@ def test_native_worker_topology_write_failure_does_not_interrupt_committed_obser
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url).json()
     assert detail["report"] == REPORT
-    _assert_public_timeline(detail, [])
+    _assert_public_timeline(detail, [("tempo_read_trace", "failed"), ("tempo_read_trace", "completed")])
     _assert_public_evidence(app, detail_url, detail, {evidence_id: ("trace", sample[1]["data"]["data"])})
     assert tempo.calls == [("/api/traces/trace-1", {})] and len(app.calls) == 2
 
@@ -914,7 +914,9 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_e
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
-    _assert_public_timeline(detail.json(), [])
+    _assert_public_timeline(detail.json(), [
+        ("tempo_read_trace", "failed"), ("tempo_discover", "completed"), ("tempo_read_trace", "completed"),
+    ])
     _assert_public_evidence(app, detail_url, detail.json(), {
         discovery["evidence_ids"][0]: ("tag_values", discovery["data"]["data"]),
         trace["evidence_ids"][0]: ("trace", trace["data"]["data"]),

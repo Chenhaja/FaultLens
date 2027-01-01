@@ -18,7 +18,7 @@ from faultlens.recovery import (
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 from faultlens.safety import SensitiveFailure
 from faultlens.tool_pipeline import (
-    AfterBatch, TemporaryToolResult, ToolCall, ToolContextFactory, ToolWalRecorder,
+    AfterBatch, TemporaryToolResult, ToolCall, ToolContextFactory, ToolProgressRecorder, ToolWalRecorder,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -71,6 +71,7 @@ class ClaimedTurnInput:
     publish_validated: Callable[[str], None] | None = None
     bind_tool_context: Callable[[UUID | None], ToolContextFactory] | None = None
     tool_wal: ToolWalRecorder | None = None
+    tool_finished: ToolProgressRecorder | None = None
     worker_run_id: str | None = None
     attempt_id: str | None = None
     tool_execution_mode: Callable[[str], ExecutionMode] | None = None
@@ -147,7 +148,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             prepared.messages, model_call, tools=prepared.tools, execute_tool=execute_tool,
             conversation_id=turn.conversation_id, turn_id=turn.turn_id, worker_run_id=turn.worker_run_id,
             attempt_id=turn.attempt_id,
-            tool_context_factory=tool_context, tool_wal=turn.tool_wal,
+            tool_context_factory=tool_context, tool_wal=turn.tool_wal, tool_finished=turn.tool_finished,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
             before_tool_progress=progress_batch if turn.record_turn_progress is not None else None,
             after_tool_progress=progress_after_batch if turn.record_turn_progress is not None else None,

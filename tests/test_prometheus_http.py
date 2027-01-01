@@ -81,8 +81,8 @@ def configure_conversation_metric(app: Harness, upstream: PrometheusFixture) -> 
     )
 
 
-@pytest.mark.parametrize("wal_failure", [False, True], ids=["durable-wal", "wal-unavailable"])
-def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harness, wal_failure: bool) -> None:
+@pytest.mark.parametrize("write_failure", [None, "wal", "progress"], ids=["durable", "wal-unavailable", "progress-unavailable"])
+def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harness, write_failure: str | None) -> None:
     upstream = PrometheusFixture()
     try:
         configure_conversation_metric(app, upstream)
@@ -105,14 +105,15 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         }}]}]
         app.start()
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-            if wal_failure:
+            if write_failure is not None:
+                table = {"wal": "tool_calls", "progress": "tool_progress"}[write_failure]
                 conn.execute("""
-                    CREATE FUNCTION reject_turn_wal() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN RAISE EXCEPTION 'fixture WAL unavailable'; END $$
+                    CREATE FUNCTION reject_tool_metadata() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'fixture metadata unavailable'; END $$
                 """)
-                conn.execute("""
-                    CREATE TRIGGER reject_turn_wal BEFORE INSERT ON tool_calls
-                    FOR EACH ROW EXECUTE FUNCTION reject_turn_wal()
+                conn.execute(f"""
+                    CREATE TRIGGER reject_tool_metadata BEFORE INSERT ON {table}
+                    FOR EACH ROW EXECUTE FUNCTION reject_tool_metadata()
                 """)
         app.worker()
         conversation = app.create()
@@ -148,7 +149,11 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert app.client.get(f"{root}/evidence").json()["evidence"] == [card]
         snapshot = app.client.get(f"{root}/evidence/{evidence_id}")
         assert snapshot.status_code == 200 and snapshot.json()["value"]["data"]["result"] == [sample]
-        assert detail.json()["tool_calls"] == []
+        calls = detail.json()["tool_calls"]
+        assert len(calls) == (0 if write_failure == "progress" else 2)
+        for index, (call, status) in enumerate(zip(calls, ("failed", "completed"))):
+            assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
+                            "call_index": index, "status": status, "result": {}}
         assert "metric-one" not in detail.text + snapshot.text
         assert all(secret not in detail.text + snapshot.text + json.dumps(history) + app.log_text()
                    for secret in (private_label, source_token, "fixture field value"))
@@ -162,9 +167,10 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
                 "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                 "WHERE conversation_id=%s AND turn_id=%s ORDER BY call_index", (conversation, turn["id"]),
             ).fetchall()
-            assert records == ([] if wal_failure else [(0, 1, "prometheus_query")])
-            if wal_failure:
-                assert "tool_intent_persistence_failed" in app.log_text()
+            assert records == ([] if write_failure == "wal" else [(0, 1, "prometheus_query")])
+            if write_failure is not None:
+                event = {"wal": "tool_intent_persistence_failed", "progress": "tool_progress_persistence_failed"}[write_failure]
+                assert event in app.log_text()
         # Repeated public history/detail reads must not run a query or a model.
         assert app.history(conversation) == history
         assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
