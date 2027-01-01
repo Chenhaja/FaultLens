@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { stat, writeFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import { subscribe, SubscriptionError } from '../src/realtime';
 
@@ -74,17 +74,19 @@ test.describe('真实逐工具进度', () => {
       await page.addInitScript(() => {
         const fetchNative = window.fetch.bind(window);
         let stream: AbortController | undefined;
-        let disconnected = false;
+        let reconnected: Promise<void> | undefined;
+        let resume: (() => void) | undefined;
         const disconnectProgressStream = (disconnect: boolean) => {
-          disconnected = disconnect;
-          if (disconnect) stream?.abort();
+          if (!disconnect) { resume?.(); reconnected = undefined; return; }
+          reconnected = new Promise<void>(resolve => { resume = resolve; });
+          stream?.abort();
         };
         window.addEventListener('faultlens-test-progress-connection', event => {
           disconnectProgressStream((event as CustomEvent<boolean>).detail);
         });
-        window.fetch = (input, init) => {
+        window.fetch = async (input, init) => {
           if (!String(input).includes('/events?')) return fetchNative(input, init);
-          if (disconnected) return Promise.reject(new TypeError('Connection closed by test'));
+          if (reconnected) await reconnected;
           stream = new AbortController();
           const signal = init?.signal ? AbortSignal.any([stream.signal, init.signal]) : stream.signal;
           return fetchNative(input, { ...init, signal });
@@ -133,6 +135,9 @@ test.describe('真实逐工具进度', () => {
       await disconnect(true);
       await expect(page.getByText(/正在从最后成功应用位置接续/)).toBeVisible();
       await signal('release');
+      // Keep the transport disconnected until the production Worker/supervisor
+      // has committed the new state, so only cursor replay can catch it up.
+      await expect.poll(async () => stat(`${directory}/settled`).then(() => true, () => false), { timeout: 30_000 }).toBe(true);
       await disconnect(false);
       await expect.poll(() => cursors.length).toBeGreaterThan(streamsBeforeDisconnect);
       expect(cursors[streamsBeforeDisconnect]).toBe(appliedCursor);

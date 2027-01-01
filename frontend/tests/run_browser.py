@@ -241,7 +241,11 @@ PrometheusAdapter._request = exit_after_slow
             wait_for_browser_marker("release", 35)
             release.set()
             assert worker.wait(timeout=25) == (74 if interrupted else 0), app.log_text()
+            (app.tmp / "settled").touch()
             assert browser.wait(timeout=35) == 0, "Real Chrome tool progress scenario failed"
+            if interrupted:
+                assert app.log_text().count('"event": "turn.started"') == 1
+                assert '"event": "turn.finished"' not in app.log_text()
             assert len(app.calls) == (1 if interrupted else 2) and not app.reply_overflow
             assert sorted(upstream.calls) == ["/api/v1/query?query=fast_metric", "/api/v1/query?query=slow_metric"]
             print(json.dumps({"scenario": "interrupted" if interrupted else "completed", "model_stub_calls": len(app.calls),
