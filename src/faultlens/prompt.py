@@ -226,7 +226,7 @@ def _is_persisted_user_message(message: dict[str, Any]) -> bool:
 
 def render_production_request(
     prepared: list[dict[str, Any]], *, investigation: bool = False,
-    data: Sequence[dict[str, Any]] = (), legacy_report: bool = False,
+    data: Sequence[dict[str, Any]] = (), legacy_report: bool = False, append_continuation: bool = True,
 ) -> list[dict[str, Any]]:
     history: list[dict[str, Any]] = []
     items = list(data)
@@ -237,7 +237,7 @@ def render_production_request(
             history.append(message)
     return assemble_prompt(
         investigation=investigation, runtime=history, data=items, legacy_report=legacy_report,
-    ).messages()
+    ).messages(append_continuation=append_continuation)
 
 
 @dataclass(frozen=True)
@@ -246,13 +246,13 @@ class PromptEnvelope:
     runtime: tuple[dict[str, Any], ...]
     data: tuple[dict[str, Any], ...] | None
 
-    def messages(self) -> list[dict[str, Any]]:
+    def messages(self, *, append_continuation: bool = True) -> list[dict[str, Any]]:
         if self.data is None:
             return [*self.stable, *self.runtime]
         messages = [*self.stable, request_context_message(self.data), *self.runtime]
         # The provider requires a continuation after a real assistant reply
         # that omitted the report. The reason stays in the context envelope.
-        if self.runtime and self.runtime[-1]["role"] == "assistant":
+        if append_continuation and self.runtime and self.runtime[-1]["role"] == "assistant":
             messages.append({"role": "user", "content": '{"type":"faultlens_continuation"}'})
         return messages
 

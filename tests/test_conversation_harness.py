@@ -247,6 +247,86 @@ def test_idle_worker_session_rehydrates_after_another_worker_compacts(delivery_d
     assert requests[-1][-1] == {"role": "user", "content": "Fourth question"}
 
 
+def test_retry_keeps_original_input_and_a_valid_request_after_trimming_a_trailing_batch(delivery_db):
+    import os
+
+    from psycopg.types.json import Jsonb
+    from faultlens.context.request import check_request
+    from faultlens.conversations import history, retry
+    from faultlens.persistence.postgres.conversation_repository import deliver_turn
+    from faultlens.queue import create_queue
+    from faultlens.react_loop import AgentRunResult
+    from faultlens.tokens import load_tokenizer
+
+    tokenizer = os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH")
+    if not tokenizer:
+        pytest.skip("set FAULTLENS_TEST_TOKENIZER_PATH")
+    counter = load_tokenizer(tokenizer)
+    settings = SimpleNamespace(
+        dsn=delivery_db.conninfo, auth_password="", model_key="", sensitive_secrets=(), sensitive_fields=(),
+        sensitive_patterns=(), model_name="deepseek-flash", thinking="disabled", max_output_tokens=128,
+        max_context=100_000, max_input_tokens=1800, token_reserve=32, token_counter=counter,
+        tempo_url=None, prometheus_url=None, loki_url=None, allow_egress=True,
+    )
+    original, notice = "Original retry question", "Earlier safe failure notice."
+    conversation, original_id, first = _seed_turn(delivery_db, content=original)
+    deliver_turn(delivery_db, conversation, first, [], AgentRunResult(
+        AgentRunStatus.FAILED, error_code="invalid_model_response", failure_message=notice,
+    ))
+    _, task, _ = create_queue(settings)
+    admitted = retry(delivery_db, task, conversation, first, uuid4())
+    no_reply = admitted["id"]
+    assert admitted["user_message_id"] == original_id
+    deliver_turn(delivery_db, conversation, no_reply, [], AgentRunResult(
+        AgentRunStatus.FAILED, error_code="model_http_error",
+    ))
+    calls = [{"id": "read", "type": "function", "function": {"name": "read_context_message", "arguments": "{}"}}]
+    trajectory = [{"step_seq": 0, "model_turn": 1, "content": "Earlier tool planning. " + "detail " * 1800,
+                   "tool_calls": calls, "results": [{"step_seq": 1, "tool_call_id": "read",
+                                                       "content": '{"status":"unavailable"}'}]}]
+    admitted = retry(delivery_db, task, conversation, no_reply, uuid4())
+    turn, attempt, worker = admitted["id"], uuid4(), uuid4()
+    assert admitted["user_message_id"] == original_id
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE turns SET tool_trajectory=%s WHERE id=%s", (Jsonb(trajectory), no_reply))
+        conn.execute("UPDATE conversations SET session_snapshot=%s WHERE id=%s", (Jsonb({
+            "system_prompt": "Fixture system prompt", "topology": [], "service_mappings": [],
+            "include_history_transcript": True,
+        }), conversation))
+        conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (worker,))
+        job = conn.execute("SELECT job_id FROM turns WHERE id=%s", (turn,)).fetchone()["job_id"]
+    assert claim_queued_turn(delivery_db, str(turn), job, attempt, worker) is not None
+
+    def owned(conn, turn_id, attempt_id):
+        return conn.execute("SELECT id,status FROM turns WHERE id=%s AND attempt_id=%s AND worker_run_id=%s",
+                            (turn_id, attempt_id, worker)).fetchone()
+
+    requests = []
+
+    async def model(config, messages, *, tools):
+        assert tools, "the pinned retry input is not eligible for summarization"
+        check_request(config, messages, tools)
+        requests.append(messages)
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Retried successfully."}}]}
+
+    candidate = assemble_claimed_turn(
+        pool=delivery_db, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
+        conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
+        complete=model, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        display_independent=True, archive_tool_history=True,
+    )
+    result = asyncio.run(run_turn(candidate, sessions=Sessions()))
+    assert result.status is AgentRunStatus.NONE, result.error_code
+    request, = requests
+    assert request[2:] == [
+        {"role": "user", "content": original}, {"role": "assistant", "content": notice},
+        {"role": "user", "content": "Retry the original user input associated with this attempt."},
+    ]
+    assert [item["content"] for item in history(delivery_db, conversation)["messages"]] == [
+        original, notice, "Retried successfully.",
+    ]
+
+
 def _claimed_turn(registry, pool=None, *, claim=None):
     conversation_id, turn_id, attempt_id, worker_run_id = claim or tuple(uuid4() for _ in range(4))
     settings = SimpleNamespace(

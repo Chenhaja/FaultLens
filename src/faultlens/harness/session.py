@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
-from faultlens.context.input_note import render_input_note
+from faultlens.context.input_note import RETRY_CONTINUATION, render_input_note
 from faultlens.context.session_compaction import FINAL_STEP, USER_STEP, SessionCompaction
 from faultlens.context.turn_trajectory import TurnTrajectory, replay_trajectory
 from faultlens.persistence.contracts.conversation_repository import (
@@ -75,11 +75,9 @@ class Session:
             if turn.assistant is not None:
                 append_legacy_before(turn.assistant["seq"])
                 history.append(positioned(turn.assistant, turn, FINAL_STEP))
-        if history and history[-1]["role"] == "assistant":
-            # The provider needs a user-role continuation after a prior attempt's
-            # safe reply. This boundary is model-only and does not duplicate U1.
-            history.append(positioned({"role": "user", "content": "Retry the original user input associated with this attempt.",
-                                       "id": f"retry:{current.turn_seq}"}, current, USER_STEP))
+        if not native and history and history[-1]["role"] == "assistant":
+            # Native requests render this frame after compaction instead.
+            history.append({"role": "user", "content": RETRY_CONTINUATION, "id": f"retry:{current.turn_seq}"})
         return history
 
     def messages(self, current: TurnSegment, *, native: bool = False) -> list[dict[str, Any]]:

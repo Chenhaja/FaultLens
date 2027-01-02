@@ -6,6 +6,7 @@ import json
 from typing import Any, Awaitable, Callable, Protocol
 
 from faultlens.config import Settings
+from faultlens.context.input_note import RETRY_CONTINUATION
 from faultlens.context.manager import prepare_context, protocol_messages
 from faultlens.context.session_compaction import FINAL_STEP, SessionCompaction, SessionSummary
 from faultlens.context.turn_trajectory import scrub_replayed_history
@@ -115,7 +116,8 @@ class ConversationContextPreparerAdapter:
         tools = self.tool_schemas()
 
         def request(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            rendered = render_production_request(messages, data=request_data)
+            rendered = render_production_request(messages, data=request_data,
+                                                 append_continuation=not self.archive_tool_history)
             if snapshot is not None:
                 rendered[0] = {"role": "system", "content": snapshot.system_prompt}
             return rendered
@@ -188,10 +190,18 @@ class ConversationContextPreparerAdapter:
             enriched = [
                 *view[:index], _MAPPING_GUIDANCE, request_context_message([*envelope["items"], item]), *view[index + 1:],
             ]
-            if fits_request(self.settings, enriched, tools):
+            if fits_request(self.settings, with_retry_continuation(enriched) if self.archive_tool_history else enriched, tools):
                 return enriched
             size //= 2
         return view
+
+
+def with_retry_continuation(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # A retry reuses its original user input, so it can end in an earlier
+    # assistant reply once complete tool batches are trimmed or projected out.
+    if messages and messages[-1]["role"] == "assistant" and not messages[-1].get("tool_calls"):
+        return [*messages, {"role": "user", "content": RETRY_CONTINUATION}]
+    return messages
 
 
 def render_session_summary(messages: list[dict[str, Any]], summary: SessionSummary | None) -> list[dict[str, Any]]:

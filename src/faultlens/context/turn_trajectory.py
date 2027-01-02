@@ -347,8 +347,12 @@ def disambiguate_replay(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 candidate, tool = replacements[original]
                 message["tool_call_id"] = candidate
                 if candidate != original and tool == "ask_user":
-                    receipt = json.loads(message["content"])
-                    if isinstance(receipt, dict) and receipt.get("call_id") == original:
+                    try:
+                        receipt = json.loads(message["content"])
+                    except (ValueError, RecursionError):
+                        receipt = None  # The request may carry a plain-text placeholder.
+                    if (isinstance(receipt, dict) and receipt.get("status") == "question"
+                            and receipt.get("call_id") == original):
                         message["content"] = encode_tool_result({**receipt, "call_id": candidate})
         view.append(message)
     return view

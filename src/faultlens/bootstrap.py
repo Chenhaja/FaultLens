@@ -20,7 +20,7 @@ from faultlens.context.observation_proof import matching_proofs, observation_pro
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import (
     ConversationContextPreparerAdapter, check_request, fit_optional_service_mappings, project_conversation_dialogue,
-    render_session_summary,
+    render_session_summary, with_retry_continuation,
 )
 from faultlens.context.session_compaction import SessionCompaction
 from faultlens.context.turn_trajectory import authorized_history, disambiguate_replay, observation_connection
@@ -277,7 +277,7 @@ def assemble_claimed_turn(
         messages = disambiguate_replay(messages)
         if tools == []:
             messages = project_no_tool_request(messages, distinguish_history=True)
-        return fit_optional_service_mappings(settings, messages, tools)
+        return fit_optional_service_mappings(settings, with_retry_continuation(messages), tools)
 
     async def compact_request(compaction: SessionCompaction, messages, tools, summarize):
         return await compaction.prepare_request(

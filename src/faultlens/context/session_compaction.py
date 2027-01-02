@@ -77,6 +77,7 @@ class SessionCompaction:
 
     removed: set[Position] = field(default_factory=set)
     summary: SessionSummary | None = None
+    _summary_attempts: set[bytes] = field(default_factory=set, init=False, repr=False)
 
     @classmethod
     def load(cls, state: dict[str, Any] | None, history: Messages, *, trusted: bool = False) -> SessionCompaction:
@@ -152,7 +153,7 @@ class SessionCompaction:
 
         # If even the protected request cannot fit, no summary call could help.
         _checked(render_summary([message for message in view if not _old(message)], None), tools, check)
-        retired = await _summarize_prefix(view, summary, check, summarize)
+        retired = await _summarize_prefix(view, summary, check, summarize, self._summary_attempts)
         if retired is not None:
             remaining = [message for message in view if not _covered(message, retired)]
             try:
@@ -212,7 +213,7 @@ def _summary_prompt(previous: SessionSummary | None, prefix: Messages) -> Messag
 
 
 async def _summarize_prefix(
-    view: Messages, previous: SessionSummary | None, check: CheckRequest, summarize: Summarize,
+    view: Messages, previous: SessionSummary | None, check: CheckRequest, summarize: Summarize, attempted: set[bytes],
 ) -> SessionSummary | None:
     # Prefix ends are whole Turns; legacy dialogue without a Turn coordinate
     # remains independently eligible for request-only trimming.
@@ -243,8 +244,15 @@ async def _summarize_prefix(
         return None
     turn_seq, end = choices[lo - 1]
     material = prefix[:end]
+    prompt = _summary_prompt(previous, material)
+    # The exact projected input is stable across subsequent ReAct requests
+    # even when new current-Turn tool results change the normal model view.
+    key = sha256(prompt[0]["content"].encode("utf-8")).digest()
+    if key in attempted:
+        return None
+    attempted.add(key)
     try:
-        response = await summarize(_summary_prompt(previous, material))
+        response = await summarize(prompt)
         content = response["choices"][0]["message"]["content"]
     except ModelFailure as exc:
         if exc.code == "context_cancelled":
