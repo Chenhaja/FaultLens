@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
 
 from faultlens.context.request import ConversationContextPreparer, SnapshotPreparer
+from faultlens.context.session_compaction import SessionCompaction
 from faultlens.context.turn_trajectory import TurnTrajectory, bounded_tool_content
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import (
@@ -89,6 +90,9 @@ class ClaimedTurnInput:
     observation_proof: Callable[[ToolCall, str], dict[str, Any] | None] | None = None
     observation_connections: Mapping[str, str] = field(default_factory=dict)
     project_history: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None
+    compact_request: Callable[[SessionCompaction, list[dict[str, Any]], list[dict[str, Any]] | None,
+                               Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any] | None]]],
+                              Awaitable[list[dict[str, Any]]]] | None = None
 
 
 async def _assemble_turn(
@@ -105,7 +109,8 @@ async def _assemble_turn(
             if snapshot is None:
                 raise ModelFailure("context_cancelled")
         session = sessions.begin(loaded, snapshot, cached)
-        history = replace(loaded.context, messages=session.messages(loaded.current), saved_summary=session.summary)
+        history = replace(loaded.context, messages=session.messages(loaded.current, native=turn.compact_request is not None),
+                          saved_summary=session.summary, trust_compaction=session.trust_compaction)
     else:
         history = await turn.context.load()
 
@@ -132,6 +137,9 @@ async def _assemble_turn(
 
     async def model_call(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
         nonlocal sensitive_processed
+        if turn.compact_request is not None and prepared.compaction is not None:
+            messages = await turn.compact_request(prepared.compaction, messages, tools,
+                                                  lambda prompt: complete(prompt, []))
         response = await complete(messages, tools)
         if response is None:
             raise ModelFailure("context_cancelled")
@@ -154,11 +162,12 @@ async def _assemble_turn(
     trajectory: TurnTrajectory | None = [] if turn.count_tool_body is not None else None
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
-        summary = prepared.summary
+        summary = prepared.compaction.record() if prepared.compaction is not None else prepared.summary
         if sessions is not None and session is not None and loaded is not None:
             # Stage before any finalization I/O. Only the formal transaction
             # decides whether cancellation or a lost claim rejects delivery.
-            sessions.stage(turn.conversation_id, session, loaded.current, result, summary, trajectory)
+            sessions.stage(turn.conversation_id, session, loaded.current, result, summary, trajectory,
+                           compaction=prepared.compaction)
         if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
             # Temporary fragments are optional, not part of formal delivery.
             try:
@@ -199,6 +208,7 @@ async def _assemble_turn(
             after_batch=turn.bind_after_batch(legacy_selection) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
             trajectory=trajectory, observation_proof=turn.observation_proof,
+            turn_seq=loaded.current.turn_seq if loaded is not None else None,
             observation_connections=turn.observation_connections,
             encode_result=(partial(bounded_tool_content, count_tokens=turn.count_tool_body)
                            if turn.count_tool_body is not None else encode_tool_result),

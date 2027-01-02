@@ -902,7 +902,7 @@ def test_long_ordinary_conversation_summarizes_with_source_ids_and_keeps_history
     assert len(app.calls) == calls
 
 
-def test_summary_failure_preserves_history_and_fails_when_it_no_longer_fits(app: Harness) -> None:
+def test_summary_failure_trims_old_mainline_without_rewriting_history(app: Harness) -> None:
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="1800", FAULTLENS_MODEL_CONTEXT_TOKENS="2400",
                    FAULTLENS_MAX_CONTEXT_BYTES="100000", FAULTLENS_MAX_RESPONSE_BYTES="20000")
     summary_requests: list[dict[str, Any]] = []
@@ -916,31 +916,101 @@ def test_summary_failure_preserves_history_and_fails_when_it_no_longer_fits(app:
     app.reply = reply
     app.start(worker=True)
     conversation = app.create()
-    accepted_ids = []
-    for index in range(20):
-        before = len(summary_requests)
-        accepted = app.send(conversation, f"Original user statement {index}. " + "context detail " * 100)
+    originals = []
+    for index in range(10):
+        before = len(app.calls)
+        current = f"Original user statement {index}. " + "context detail " * 100
+        accepted = app.send(conversation, current)
         assert accepted.status_code == 202
-        accepted_ids.append(accepted.json()["user_message_id"])
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            history = app.history(conversation)
-            if history["turns"] and history["turns"][-1]["status"] in {"succeeded", "failed"}:
-                break
-            threading.Event().wait(0.05)
-        assert history["turns"][-1]["status"] in {"succeeded", "failed"}, app.log_text()
-        if history["turns"][-1]["status"] == "failed":
-            assert history["turns"][-1]["error_code"] == "context_compaction_failed"
-            assert len(summary_requests) - before <= 2
+        originals.append((accepted.json()["user_message_id"], current))
+        history = app.history(conversation, "succeeded")
+        if summary_requests:
+            assert len(app.calls) == before + 2  # One failed summary, one normal request, no retry.
+            outbound = app.calls[-1]["body"]
+            assert outbound["messages"][-1] == {"role": "user", "content": current}
+            assert not any(m["content"] == originals[0][1] for m in outbound["messages"])
+            assert not runtime_items(outbound, "conversation_summary")
             break
-        if len(summary_requests) > before:
-            outbound = app.calls[-1]["body"]["messages"]
-            assert outbound[2]["content"].startswith("Original user statement 0.")
-            assert not runtime_items(app.calls[-1]["body"], "conversation_summary")
     else:
-        pytest.fail("Conversation should fail explicitly when original context and bounded summaries cannot fit")
-    assert [message["id"] for message in history["messages"] if message["role"] == "user"] == accepted_ids
+        pytest.fail("Long history should reach the summary and trim stages")
+    assert [(message["id"], message["content"]) for message in history["messages"] if message["role"] == "user"] == originals
     assert app.history(conversation) == history
+
+
+@pytest.mark.parametrize("durable_source", [True, False], ids=["lost-ack", "missing-source"])
+def test_cold_session_only_reuses_summary_of_durable_turn_positions(app: Harness, durable_source: bool) -> None:
+    from test_recovery_http import ONCE, supervised
+
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="1800", FAULTLENS_MODEL_CONTEXT_TOKENS="1928",
+                   FAULTLENS_MAX_CONTEXT_BYTES="100000", FAULTLENS_MAX_RESPONSE_BYTES="16000")
+    marker = "Derived note of the delivered discussion."
+    app.env["FAULTLENS_MAX_INPUT_BYTES"] = "8192"
+    first_answer = "First assistant source. " + "ordinary background detail " * 160
+    summary_calls = []
+
+    def reply(request: dict[str, Any]) -> dict[str, Any]:
+        if not request["tools"]:
+            summary_calls.append(request)
+            content = marker
+        else:
+            current = request["messages"][-1]["content"]
+            content = first_answer if current == "First source question" else "Follow-up answer."
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+
+    app.reply = reply
+    app.start()
+    conversation = app.create()
+    # The formal transaction commits, but the adapter loses its return. The
+    # next Turn uses the existing hot Session without a read or a retry.
+    app.worker('''
+from psycopg import OperationalError
+from faultlens import worker
+from faultlens.persistence.postgres import conversation_repository as repository
+original = repository._deliver_turn
+lose_once = True
+
+def lose_ack(*args, **kwargs):
+    global lose_once
+    saved = original(*args, **kwargs)
+    if lose_once:
+        lose_once = False
+        raise OperationalError('test: commit acknowledgement lost')
+    return saved
+
+repository._deliver_turn = lose_ack
+worker.main()
+''')
+    assert app.send(conversation, "First source question").status_code == 202
+    first = app.history(conversation, "succeeded")
+    assert first["messages"][-1]["content"] == first_answer
+    current = "Second source question. " + "context detail " * 320
+    assert app.send(conversation, current).status_code == 202
+    assert app.history(conversation, "succeeded")["messages"][-1]["content"] == "Follow-up answer."
+    assert len(summary_calls) == 1 and len(app.calls) == 3
+    assert "First assistant source." in summary_calls[0]["messages"][0]["content"]
+    assert marker in app.calls[-1]["body"]["messages"][1]["content"]
+    assert app.log_text().count('"event": "turn_delivery_persistence_failed"') == 1
+    worker = app.processes[-1]
+    worker.terminate()
+    worker.wait(timeout=10)
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        # The test observed its own Worker's exit; record that proof.
+        conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp()",
+                     (worker.returncode,))
+        if not durable_source:
+            conn.execute("UPDATE turns SET status='failed',result_type='error',assistant_message_id=NULL,"
+                         "response=NULL,error_code='model_http_error',error_message='Test source was not available' WHERE id=%s",
+                         (first["turns"][0]["id"],))
+            conn.execute("DELETE FROM messages WHERE id=%s", (first["messages"][-1]["id"],))
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="6000", FAULTLENS_MODEL_CONTEXT_TOKENS="6128")
+    assert app.send(conversation, "Cold follow-up question").status_code == 202
+    assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
+    assert app.history(conversation, "succeeded")["messages"][-1]["content"] == "Follow-up answer."
+    assert len(app.calls) == 4 and len(summary_calls) == 1
+    request = app.calls[-1]["body"]
+    assert bool(runtime_items(request, "conversation_summary")) is durable_source
+    assert any(item["content"] == "First source question" for item in request["messages"]) is not durable_source
+    assert request["messages"][-1] == {"role": "user", "content": "Cold follow-up question"}
 
 
 def test_worker_answer_context_and_refresh(app: Harness) -> None:
