@@ -160,6 +160,7 @@ async def _assemble_turn(
         return value
 
     trajectory: TurnTrajectory | None = [] if turn.count_tool_body is not None else None
+    loaded_current = loaded.current if loaded is not None else None
 
     staged_previous: Session | None = None
 
@@ -188,7 +189,9 @@ async def _assemble_turn(
         except TurnSaveError as exc:
             if exc.rejected and sessions is not None and session is not None:
                 if staged_previous is not None:
-                    sessions.restore_rejected(turn.conversation_id, session, staged_previous)
+                    sessions.restore_rejected(turn.conversation_id, session, staged_previous, loaded_current)
+
+
                 else:
                     sessions.reject(turn.conversation_id, session)
             if on_save_error is not None:
@@ -200,7 +203,9 @@ async def _assemble_turn(
             if sessions is not None and session is not None:
                 if saved is None:
                     if staged_previous is not None:
-                        sessions.restore_rejected(turn.conversation_id, session, staged_previous)
+                        sessions.restore_rejected(turn.conversation_id, session, staged_previous, loaded_current)
+
+
                     else:
                         sessions.reject(turn.conversation_id, session)
                 else:

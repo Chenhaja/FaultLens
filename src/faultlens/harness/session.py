@@ -96,9 +96,13 @@ class Sessions:
             self._entries.popitem(last=False)
         return previous
 
-    def restore_rejected(self, conversation_id: str, session: Session, previous: Session) -> None:
+    def restore_rejected(self, conversation_id: str, session: Session, previous: Session,
+                         current: TurnSegment | None = None) -> None:
         if self._entries.get(conversation_id) is session:
-            self._entries[conversation_id] = previous
+            restored = previous
+            if current is not None and current.input_note is not None:
+                restored.segments.append(replace(current, assistant=None, trajectory=[]))
+            self._entries[conversation_id] = restored
             self._entries.move_to_end(conversation_id)
 
     def saved(self, session: Session, saved: SavedTurn) -> None:
