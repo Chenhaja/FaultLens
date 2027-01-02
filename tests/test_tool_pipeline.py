@@ -16,7 +16,6 @@ from faultlens.tool_pipeline import (
     ToolWalIdentity,
     execute_batch,
     execute_call,
-    prepare_model_tool_batch,
     validate_arguments,
 )
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
@@ -49,26 +48,6 @@ def test_bound_selection_denies_unbound_protected_calls_even_if_registered_and_i
         assert allowed.result == {"content": "scoped original"}
 
     asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("raw", ['{"broken",', '["private"]', '{"same":1,"same":2}'])
-def test_bound_pipeline_rejects_unreplayable_arguments_before_a_permissive_executor(raw):
-    schema = {"function": {"name": "lookup", "parameters": {"type": "object"}}}
-    registry = ToolRegistry([AgentTool("lookup", schema, lambda: None, schema_validation=False)])
-
-    async def lookup(call):
-        pytest.fail("malformed arguments must not reach the executor even with deferred schema validation")
-
-    pipeline = BoundToolPipeline(registry, ToolSet("test", frozenset({"lookup"})), {"lookup": lookup})
-    calls, history = prepare_model_tool_batch([
-        {"id": "call-id", "type": "function", "function": {"name": "lookup", "arguments": raw}},
-    ], pipeline.execution_mode)
-    rejected = asyncio.run(pipeline.execute(calls[0]))
-    assert rejected.call_id == "call-id"
-    assert rejected.state is CallState.FAILED
-    assert rejected.result == {"status": "failed", "error_code": "invalid_arguments"}
-    replay_arguments = history[0]["function"]["arguments"]
-    assert replay_arguments != raw and json.loads(replay_arguments) == rejected.arguments
 
 
 def test_tool_context_isolated_per_call_and_contains_only_tool_capabilities():

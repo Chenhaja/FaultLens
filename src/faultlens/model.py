@@ -86,7 +86,6 @@ def _invalid_response(reason: str) -> ModelFailure:
 
 def validate_response(
     result: Any, *, allow_truncated: bool = False, defer_tool_arguments: frozenset[str] = frozenset(),
-    tools_allowed: bool = True,
 ) -> dict[str, Any]:
     """验证完整助手正文或结构化工具请求，保留工具调用附带的说明文本。
 
@@ -106,10 +105,6 @@ def validate_response(
         raise _invalid_response("chunk_envelope")
     choice = choices[0]
     message = choice.get("message")
-    if not tools_allowed and (choice.get("finish_reason") in ("tool_calls", "function_call") or (
-        isinstance(message, dict) and (message.get("tool_calls") or message.get("function_call"))
-    )):
-        raise ModelFailure("tools_returned_when_disabled")
     if choice.get("finish_reason") not in ({"stop", "tool_calls"} | ({"length", "max_tokens"} if allow_truncated else set())):
         raise _invalid_response("finish_reason")
     if not isinstance(message, dict):
