@@ -26,7 +26,7 @@ from starlette.responses import Response
 
 from faultlens.config import Settings
 from faultlens.db import create_pool
-from faultlens.investigation_view import canonical_investigation_detail
+from faultlens.investigation_view import canonical_evidence_detail, canonical_evidence_listing, canonical_investigation_detail
 from faultlens.queue import create_queue
 from faultlens import conversations
 from faultlens import investigations, refresh as topology_refresh
@@ -394,7 +394,9 @@ def create_app() -> FastAPI:
     def investigation_detail(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取调查状态及唯一正式报告。"""
         pool = request.app.state.pool
-        canonical = canonical_investigation_detail(pool, investigation_id)
+        canonical = canonical_investigation_detail(
+            pool, investigation_id, retention_seconds=settings.evidence_retention_seconds, policy=policy,
+        )
         return canonical if canonical is not None else investigations.detail(pool, investigation_id)
 
     @app.post("/api/investigations/{investigation_id}/answer", status_code=202)
@@ -519,12 +521,31 @@ def create_app() -> FastAPI:
     @app.get("/api/investigations/{investigation_id}/evidence")
     def investigation_evidence(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取当前调查的已保存证据索引，不重新查询上游。"""
-        return investigations.evidence_listing(request.app.state.pool, investigation_id)
+        pool = request.app.state.pool
+        listing = investigations.evidence_listing(pool, investigation_id)
+        known = {row["id"] for row in listing["evidence"]}
+        canonical = canonical_evidence_listing(
+            pool, investigation_id, retention_seconds=settings.evidence_retention_seconds, policy=policy,
+        )
+        return {**listing, "evidence": [*listing["evidence"], *(row for row in canonical if row["id"] not in known)]}
 
     @app.get("/api/investigations/{investigation_id}/evidence/{evidence_id}")
     def investigation_evidence_detail(investigation_id: UUID, evidence_id: UUID, request: Request) -> dict[str, object]:
         """读取单份历史证据快照，不重新查询上游。"""
-        return investigations.evidence_detail(request.app.state.pool, investigation_id, evidence_id)
+        pool = request.app.state.pool
+        try:
+            return investigations.evidence_detail(pool, investigation_id, evidence_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+        snapshot, reason = canonical_evidence_detail(
+            pool, investigation_id, evidence_id, retention_seconds=settings.evidence_retention_seconds, policy=policy,
+        )
+        if snapshot is not None:
+            return snapshot
+        if reason is not None:
+            raise HTTPException(410, "证据已清理：" + ("超过配置保留期限" if reason == "expired" else "超过配置保留容量"))
+        raise HTTPException(404, "证据不存在")
 
     @app.get("/api/conversations/{conversation_id}/events")
     async def events(conversation_id: UUID, request: Request, cursor: str | None = None) -> Response:

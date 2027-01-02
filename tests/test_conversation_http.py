@@ -2193,7 +2193,21 @@ def test_waiting_question_can_be_answered_through_conversation_and_resume_origin
     answer_result = next(json.loads(item["content"]) for item in app.calls[-1]["body"]["messages"] if item.get("tool_call_id") == "ask-release")
     assert answer_result["status"] == ("supplement_received" if stale_question else "answered")
     assert answer_result["submitted_question_id"] == original_question_id
-    assert not app.reply_overflow
+
+    # The response to the original POST may have been lost. Even after the
+    # question is cleared, the same submission must return its receipt and
+    # must neither create a new Turn nor wake another Investigation job.
+    calls_after_answer = len(app.calls)
+    replay = app.client.post(f"/api/conversations/{conversation}/messages", json=answer_body)
+    assert replay.status_code == 202, replay.text
+    assert replay.json() == received.json()
+    conflict = app.client.post(f"/api/conversations/{conversation}/messages",
+                               json={**answer_body, "question_id": str(uuid4())})
+    assert conflict.status_code == 409, conflict.text
+    after_replay = app.history(conversation)
+    for field in ("messages", "turns", "supplements"):
+        assert after_replay[field] == history[field]
+    assert len(app.calls) == calls_after_answer and not app.reply_overflow
 
 
 def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness) -> None:
