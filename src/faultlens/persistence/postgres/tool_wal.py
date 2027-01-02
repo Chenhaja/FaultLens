@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from faultlens.tool_pipeline import CallState, ToolWalEvent, ToolWalEventKind
+from faultlens.tool_pipeline import CallState, ToolExecutionIdentity, ToolWalEvent, ToolWalEventKind
 
 
 class ToolWalFenceLost(Exception):
@@ -70,3 +70,17 @@ def record_tool_wal(pool: ConnectionPool[Any], event: ToolWalEvent, *, attempt_i
                 "AND status IN ('pending','running')",
                 (event.state.value, Jsonb(event.result), *key),
             )
+
+
+def record_locked_tool_intent(conn: Any, identity: ToolExecutionIdentity, tool_name: str) -> None:
+    """Isolate statement failure without reacquiring a domain-owned claim lock."""
+    with conn.transaction():  # savepoint; outer claim transaction remains usable
+        timeout = conn.execute("SELECT current_setting('statement_timeout') AS value").fetchone()["value"]
+        conn.execute("SET LOCAL statement_timeout = '1s'")
+        conn.execute(
+            "INSERT INTO tool_calls (conversation_id,turn_id,attempt_id,assistant_step_seq,call_index,tool_name) "
+            "VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            (identity.conversation_id, identity.turn_id, identity.attempt_id, identity.assistant_step_seq,
+             identity.call_index, tool_name),
+        )
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout,))

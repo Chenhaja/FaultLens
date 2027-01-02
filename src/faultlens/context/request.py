@@ -55,13 +55,18 @@ class ConversationContextPreparerAdapter:
     load_historical_topology: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     _topology: list[dict[str, Any]] = field(default_factory=list, init=False)
 
-    async def _read_historical_topology(self) -> tuple[list[dict[str, Any]], int]:
+    async def _read_historical_topology(self, *, required: bool = False) -> tuple[list[dict[str, Any]], int]:
         if self.load_historical_topology is None:
             return [], 0
         try:
             return self.policy.process(await self.load_historical_topology())
+        except ModelFailure as exc:
+            if required or exc.code != "conversation_snapshot_unavailable":
+                raise
         except SensitiveFailure:
-            return [], 0  # Never forward unprocessed optional historical data.
+            if required:
+                raise
+        return [], 0  # Historical non-Session requests still use an optional overlay.
 
     def project_historical_topology(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
@@ -70,7 +75,7 @@ class ConversationContextPreparerAdapter:
 
     async def capture_snapshot(self) -> ConversationSnapshot:
         mappings, _ = await self._read_service_mappings()
-        topology, _ = await self._read_historical_topology()
+        topology, _ = await self._read_historical_topology(required=True)
         return ConversationSnapshot(CORE_SYSTEM_PROMPT, topology, mappings, True)
 
     async def _read_service_mappings(self) -> tuple[list[dict[str, Any]], int]:
@@ -124,7 +129,11 @@ class ConversationContextPreparerAdapter:
             render_request=lambda candidate: project_conversation_dialogue(self.settings, request(candidate), tools),
             anchor_message_id=str(running.source_message_id) if running is not None else None,
         )
-        view = protocol_messages(request(safe_messages))
+        # Retain only our request-local historical marker beside provider fields;
+        # it is needed to remap replay IDs against future current batches.
+        rendered = request(safe_messages)
+        view = [wire | ({"historical_tool": True} if original.get("historical_tool") else {})
+                for wire, original in zip(protocol_messages(rendered), rendered, strict=True)]
         mappings, mapping_count = (await self._read_service_mappings() if snapshot is None
                                    else self.policy.process(snapshot.service_mappings))
         if mappings:
@@ -168,13 +177,13 @@ def project_conversation_dialogue(
         return messages
     return [
         {**message, "reasoning_content": ""}
-        if message["role"] == "assistant" and not message.get("tool_calls") else message
+        if message["role"] == "assistant" and (message.get("historical_tool") or not message.get("tool_calls")) else message
         for message in messages
     ]
 
 
 def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
-    payload = build_request_payload(settings, project_conversation_dialogue(settings, messages, tools), tools)
+    payload = build_request_payload(settings, protocol_messages(project_conversation_dialogue(settings, messages, tools)), tools or [])
     try:
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         return (len(encoded) <= settings.max_context

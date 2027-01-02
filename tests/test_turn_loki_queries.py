@@ -397,8 +397,8 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
             conn.execute("""
                 CREATE FUNCTION fail_loki_wal() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN RAISE EXCEPTION 'fixture WAL unavailable'; END $$;
-                CREATE TRIGGER fail_loki_wal BEFORE INSERT ON investigation_tool_calls
-                FOR EACH ROW WHEN (NEW.turn_id IS NOT NULL) EXECUTE FUNCTION fail_loki_wal();
+                CREATE TRIGGER fail_loki_wal BEFORE INSERT ON tool_calls
+                FOR EACH ROW EXECUTE FUNCTION fail_loki_wal();
             """)
     app.worker()
     app.wait_for_worker_startup(timeout=30)
@@ -431,14 +431,13 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
             (logs["evidence_ids"][0], "logs", "logs", logs["data"], True),
             (stats["evidence_ids"][0], "stats", "stats", stats["data"], False),
         ]
-        receipts = conn.execute("SELECT call_id,status,result FROM investigation_tool_calls "
+        receipts = conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                                 "WHERE turn_id=%s ORDER BY call_index", (turn["id"],)).fetchall()
     assert receipts == ([] if wal_failure else [
-        ("rejected", "failed", rejected), ("discover", "completed", discovery),
-        ("logs", "completed", logs), ("stats", "completed", stats),
+        (0, 1, "loki_discover"), (0, 2, "loki_query_logs"), (0, 3, "loki_query_stats"),
     ])
     if wal_failure:
-        assert "tool WAL event persistence failed (start)" in app.log_text()
+        assert "tool_intent_persistence_failed" in app.log_text()
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT

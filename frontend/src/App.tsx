@@ -5,7 +5,7 @@ interface ConversationSummary { id: string; created_at: string }
 interface Message { id: string; role: 'user' | 'assistant'; content: string; seq: number; references?: { investigation_id: string; status: string; report_id: string; report: InvestigationReport | string | null; report_unavailable_reason: 'expired' | 'capacity' | null; evidence: { id: string; available: boolean; unavailable_reason: 'expired' | 'capacity' | null }[] }[] }
 interface Turn {
   id: string;
-  status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'handed_off';
+  status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'interrupted' | 'handed_off';
   can_retry: boolean;
   submission_id: string | null;
   attempt_number: number;
@@ -806,6 +806,7 @@ export default function App() {
             {turn.status === 'running' && <button type="button" disabled={busy} onClick={() => void act('cancel_turn', turn)}>取消本轮</button>}
             {turn.status === 'cancelling' && <p className="status" role="status">正在取消，等待后台停止…</p>}
             {turn.status === 'cancelled' && <p className="status" role="status">已取消，未交付回答</p>}
+            {turn.status === 'interrupted' && <p className="turn-error" role="status">本轮已中断，未交付回答，不会自动继续。</p>}
             {turn.can_retry && <button type="button" disabled={busy || active || loading} onClick={() => void act('retry', turn)}>重试原消息</button>}
             {turn.user_visible && turn.rationale && <section className="status" aria-label="处理进度"><p>{turn.rationale}</p>{turn.observation && <p>观察：{turn.observation}</p>}{turn.next_step && <p>下一步：{turn.next_step}</p>}</section>}
             {turn.result_type && turn.investigation_id && <button type="button" onClick={() => openInvestigation(turn.investigation_id!)}>{turn.result_type === 'report' ? '查看调查报告' : turn.result_type === 'handoff' ? '查看调查交接' : '查看调查详情'}</button>}
