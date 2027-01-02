@@ -2027,7 +2027,9 @@ def test_cold_session_replays_complete_batches_without_provider_id_collisions(ap
     assert json.loads(first_tool["content"]) == {
         "status": "read", "archive_body_omitted": True, "message_id": first["user_message_id"],
     }
-    assert second_tool["content"] == first_round_results[1]["content"]
+    assert json.loads(second_tool["content"]) == {
+        "status": "unavailable", "archive_body_omitted": True, "message_id": "not-a-uuid",
+    }
     assert json.dumps(app.calls[2]["body"], ensure_ascii=False).count(first_user) == 1
     assert final_reply == {"role": "assistant", "content": report}
     assert current == {"role": "user", "content": newer}

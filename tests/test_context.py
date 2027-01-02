@@ -12,6 +12,27 @@ import pytest
 from faultlens.context import compact_messages, identify_context, prepare_context, protocol_messages
 
 
+@pytest.mark.parametrize("rewrite_content_key", [False, True])
+def test_replayed_assistant_prose_only_comes_from_policy_output(rewrite_content_key: bool) -> None:
+    from faultlens.context.turn_trajectory import scrub_replayed_history
+    from faultlens.safety import SensitivePolicy
+
+    settings = SimpleNamespace(dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(),
+                               sensitive_fields=(), sensitive_patterns=("^content$",) if rewrite_content_key else ())
+    messages = [
+        {"role": "assistant", "content": "Reading the supplied context.", "historical_tool": True,
+         "historical_turn_seq": 1, "id": "trajectory:1:0", "tool_calls": [{
+             "id": "history-1-1", "type": "function", "function": {"name": "read_context_message", "arguments": "{}"},
+         }]},
+        {"role": "tool", "tool_call_id": "history-1-1", "content": '{"status":"unavailable"}', "historical_tool": True},
+    ]
+    view, _ = scrub_replayed_history(messages, SensitivePolicy(settings))
+    assistant, result = view
+    assert assistant["content"] == (None if rewrite_content_key else "Reading the supplied context.")
+    assert assistant["historical_turn_seq"] == 1
+    assert assistant["tool_calls"][0]["id"] == result["tool_call_id"]
+
+
 def test_compacting_old_clarification_does_not_leave_an_orphan_tool_result() -> None:
     call = {"id": "history-1-1", "type": "function", "function": {
         "name": "ask_user", "arguments": '{"question":"[Delivered as the assistant message.]"}',

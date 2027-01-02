@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from hashlib import sha256
 from typing import Any
 
-from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.safety import SensitivePolicy
 from faultlens.tokens import decode_history_tool_arguments, supports_text_only_content
 from faultlens.tool_pipeline import encode_tool_result
 
@@ -53,6 +53,13 @@ def authorized_history(messages: list[dict[str, Any]], *, sources: Mapping[str, 
     return view
 
 
+def _validate_replay_arguments(arguments: str) -> None:
+    if not supports_text_only_content(arguments) or "\x00" in arguments:
+        raise ValueError("unsupported replay arguments")
+    arguments.encode("utf-8")
+    encode_tool_result(decode_history_tool_arguments(arguments))
+
+
 def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePolicy) -> tuple[list[dict[str, Any]], int]:
     """Re-scrub replay locally, with the same depth as normal history messages."""
     # Keep local metadata outside deployment rules. It is never model-visible.
@@ -79,25 +86,42 @@ def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePoli
         try:
             safe_calls, n = policy.process([{"content": message["content"], "tool_calls": message["tool_calls"]}])
             assistant = safe_calls[0]
-            if len(results) != len(assistant["tool_calls"]):
+            calls = assistant["tool_calls"]
+            if not isinstance(calls, list) or not calls or len(results) != len(calls):
                 continue
-            for call, original in zip(assistant["tool_calls"], message["tool_calls"], strict=True):
+            clean_calls = []
+            for call, original in zip(calls, message["tool_calls"], strict=True):
+                function = call["function"]
+                arguments = function["arguments"]
                 if (call["id"] != original["id"] or call["type"] != "function"
-                        or call["function"]["name"] != original["function"]["name"]):
+                        or function["name"] != original["function"]["name"] or not isinstance(arguments, str)):
                     raise ValueError("invalid replay call")
-                decode_history_tool_arguments(call["function"]["arguments"])
-        except (SensitiveFailure, KeyError, TypeError, ValueError):
+                _validate_replay_arguments(arguments)
+                clean_calls.append({"id": call["id"], "type": "function", "function": {
+                    "name": function["name"], "arguments": arguments,
+                }})
+            content = assistant.get("content")
+            if isinstance(content, str):
+                encode_tool_result(content)
+                if not supports_text_only_content(content):
+                    content = None
+            else:
+                content = None
+        except (KeyError, TypeError, ValueError, RecursionError):
             continue
         count += n
-        view.append({**message, **assistant})
+        view.append({"role": "assistant", "content": content, "tool_calls": clean_calls,
+                     "historical_tool": True, "id": message["id"],
+                     "historical_turn_seq": message["historical_turn_seq"]})
         for result in results:
             try:
                 safe_body, n = policy.process([{"content": result["content"]}])
                 count += n
                 body = safe_body[0]["content"]
+                encode_tool_result(json.loads(body))
                 if not supports_text_only_content(body):
                     body = _UNSUPPORTED_RESULT
-            except (SensitiveFailure, KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, RecursionError):
                 body = encode_tool_result({"status": "unknown", "error_code": "tool_result_policy_unavailable"})
             view.append({**result, "content": body})
     return view, count
@@ -173,18 +197,30 @@ def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str
     return encode_tool_result(metadata)
 
 
-def _archived_read_receipt(body: Any) -> dict[str, Any] | None:
-    if not isinstance(body, dict) or body.get("kind") != "original_message":
-        return None  # A control/tool failure is a result in its own right.
-    receipt: dict[str, Any] = {"status": "read", "archive_body_omitted": True}
-    if isinstance(identifier := body.get("message_id"), str):
+def _archived_read_receipt(body: Any) -> dict[str, Any]:
+    """Keep status only, even when policy changed the page discriminator."""
+    receipt: dict[str, Any] = {"status": "unknown", "archive_body_omitted": True}
+    if not isinstance(body, dict):
+        return receipt
+    status = body.get("status")
+    if body.get("kind") == "original_message" or (status == "read" and body.get("archive_body_omitted") is True):
+        receipt["status"] = "read"
+    elif status in ("unavailable", "rejected", "failed", "unknown"):
+        receipt["status"] = status
+    if (isinstance(identifier := body.get("message_id"), str) and len(identifier) <= 64
+            and supports_text_only_content(identifier)):
         receipt["message_id"] = identifier
+    if (code := body.get("error_code")) in ("invalid_message_offset", "invalid_arguments", "tool_execution_failed",
+                                            "tool_result_text_unsupported", "tool_result_policy_unavailable"):
+        receipt["error_code"] = code
+    if (reason := body.get("report_unavailable_reason")) in ("capacity", "expired"):
+        receipt["report_unavailable_reason"] = reason
     return receipt
 
 
 def _archive_result_body(name: str, encoded: str) -> str:
-    if name == "read_context_message" and (receipt := _archived_read_receipt(json.loads(encoded))) is not None:
-        return encode_tool_result(receipt)
+    if name == "read_context_message":
+        return encode_tool_result(_archived_read_receipt(json.loads(encoded)))
     return encoded
 
 
@@ -232,7 +268,6 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
         step = batch.get("step_seq")
         if type(step) is not int or step < next_step:
             continue
-        next_step = step + 1 + len(calls)
         ids: set[str] = set()
         batch_calls, batch_results = [], []
         for offset, (call, result) in enumerate(zip(calls, results, strict=True), start=1):
@@ -250,7 +285,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                     or not isinstance(result_body, str)):
                 break
             try:
-                decode_history_tool_arguments(function["arguments"])
+                _validate_replay_arguments(function["arguments"])
                 body = json.loads(result_body)
                 # JSON can decode to values that the text-only profile or
                 # PostgreSQL text boundary cannot safely represent.
@@ -266,8 +301,8 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
             batch_calls.append({"id": replay_id, "type": "function", "function": {
                 "name": function["name"], "arguments": function["arguments"],
             }})
-            if function["name"] == "read_context_message" and (receipt := _archived_read_receipt(body)) is not None:
-                result_body = encode_tool_result(receipt)
+            if function["name"] == "read_context_message":
+                result_body = encode_tool_result(_archived_read_receipt(body))
             elif (function["name"] == "ask_user" and isinstance(body, dict)
                     and body.get("status") == "question" and body.get("call_id") == call_id):
                 result_body = encode_tool_result({**body, "call_id": replay_id})
@@ -278,6 +313,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                                   "observation_connection": result.get("observation_connection"),
                                   "trajectory_tool": function["name"]})
         else:
+            next_step = step + 1 + len(calls)
             messages.append({"role": "assistant", "content": content, "tool_calls": batch_calls,
                              "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True,
                              "historical_turn_seq": turn_seq})

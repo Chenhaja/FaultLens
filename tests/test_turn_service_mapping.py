@@ -219,12 +219,14 @@ def test_native_upgraded_snapshot_does_not_render_legacy_evidence_ids(app: Harne
         assert conn.execute('SELECT session_snapshot FROM conversations WHERE id=%s', (conversation,)).fetchone() == (snapshot,)
 
 
-def test_claimed_context_read_delivers_current_page_without_archiving_legacy_report_prose(delivery_db):
+@pytest.mark.parametrize('case', ['ordinary', 'masked-kind', 'older-masked-kind'])
+def test_claimed_context_read_delivers_current_page_without_archiving_legacy_report_prose(delivery_db, case):
     from faultlens.conversations import history
     from faultlens.harness import Sessions
     from faultlens.investigations import cleanup_reports
     from faultlens.persistence.postgres.conversation_repository import deliver_turn
     from faultlens.react_loop import AgentRunResult
+    from psycopg.types.json import Jsonb
 
     source = 'A legacy report containing unique original prose.'
     own_report = 'The original message was read; no observation was performed.'
@@ -241,24 +243,35 @@ def test_claimed_context_read_delivers_current_page_without_archiving_legacy_rep
         if len(requests) == 1:
             return _batch(_call('read', {'message_id': source_id, 'offset': 0}, 'read_context_message'))
         if len(requests) == 2:
-            assert _tool_results(messages)['read']['content'] == source
+            page = _tool_results(messages)['read']
+            assert page['content'] == source
+            assert page['kind'] == ('[REDACTED]' if case == 'masked-kind' else 'original_message')
             return {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': own_report}}]}
         return _answer()
 
     settings = dict(conversation=conversation, display_independent=True, archive_tool_history=True,
                     token_counter=load_tokenizer(os.environ['FAULTLENS_TEST_TOKENIZER_PATH']),
+                    sensitive_fields=('kind',) if case == 'masked-kind' else (),
                     model_name='deepseek-flash', max_input_tokens=8192)
 
     async def conversation_run():
         hot = Sessions()
         first = _claim(delivery_db, model, **settings)
         assert (await run_turn(first, sessions=hot)).status is AgentRunStatus.REPORT
+        if case == 'older-masked-kind':
+            with delivery_db.connection() as conn:
+                archive = conn.execute('SELECT tool_trajectory FROM turns WHERE id=%s', (first.turn_id,)).fetchone()['tool_trajectory']
+                archive[0]['results'][0]['content'] = json.dumps({
+                    'kind': '[REDACTED]', 'message_id': source_id, 'content': source,
+                })
+                conn.execute('UPDATE turns SET tool_trajectory=%s WHERE id=%s', (Jsonb(archive), first.turn_id))
         still_available = _claim(delivery_db, model, **settings)
-        assert (await run_turn(still_available, sessions=hot)).status is AgentRunStatus.NONE
+        assert (await run_turn(still_available, sessions=Sessions() if case == 'older-masked-kind' else hot)).status is AgentRunStatus.NONE
         assert any(message['role'] == 'assistant' and message['content'] == source for message in requests[-1])
         assert sum(source in message['content'] for message in requests[-1] if isinstance(message['content'], str)) == 1
         archived = [json.loads(message['content']) for message in requests[-1] if message['role'] == 'tool']
-        assert archived == [{'status': 'read', 'archive_body_omitted': True, 'message_id': source_id}]
+        assert archived == [{'status': 'read' if case == 'ordinary' else 'unknown',
+                             'archive_body_omitted': True, 'message_id': source_id}]
         cleanup_reports(delivery_db, retention_seconds=3600, max_bytes=0)
         cold = _claim(delivery_db, model, **settings)
         assert (await run_turn(cold, sessions=Sessions())).status is AgentRunStatus.NONE
@@ -315,7 +328,8 @@ def test_claimed_text_only_request_keeps_protocol_for_unsupported_log_text(deliv
     assert len(requests) == 3 and len(loki.calls) == 1
 
 
-def test_claimed_archive_rejects_a_malformed_batch_and_locally_omits_deep_body(delivery_db, loki):
+@pytest.mark.parametrize('bad_arguments', ['{} malformed', r'{"query":"\ud800"}'], ids=['malformed', 'non-utf8'])
+def test_claimed_archive_rejects_a_malformed_batch_and_locally_omits_deep_body(delivery_db, loki, bad_arguments):
     from faultlens.model import build_request_payload
     from psycopg.types.json import Jsonb
     from test_turn_loki_queries import LOGS, _report_reply
@@ -337,7 +351,10 @@ def test_claimed_archive_rejects_a_malformed_batch_and_locally_omits_deep_body(d
         assert (await run_turn(first, sessions=Sessions())).status is AgentRunStatus.REPORT
         with delivery_db.connection() as conn:
             archive = conn.execute('SELECT tool_trajectory FROM turns WHERE id=%s', (first.turn_id,)).fetchone()['tool_trajectory']
-            archive[0]['tool_calls'][0]['function']['arguments'] = '{} malformed'
+            archive[0]['tool_calls'][0]['function']['arguments'] = bad_arguments
+            # A rejected record must not suppress valid, lower-position siblings.
+            archive[0]['step_seq'] = 100
+            archive[0]['results'][0]['step_seq'] = 101
             # A valid older archive body can exceed policy depth after the replay-envelope layers.
             deep = 'past payload with extra nesting'
             for _ in range(31):
