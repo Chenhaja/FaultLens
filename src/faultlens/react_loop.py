@@ -64,16 +64,10 @@ class AgentRunResult:
     question_receipt: dict[str, Any] | None = None
     model_response: dict[str, Any] | None = None
     model_turn: int = 0
-    # Trusted fixed prose only when no-tools report compensation was undeliverable.
     failure_message: str | None = None
     preserve_checkpoint: bool = False
-
-    @property
-    def failure_notice(self) -> str | None:
-        """Ordinary assistant history only; never a model response or report."""
-        if self.status is AgentRunStatus.FAILED and not self.preserve_checkpoint:
-            return self.failure_message
-        return None
+    # Trusted fixed prose only when no-tools report compensation was undeliverable.
+    failure_assistant_content: str | None = None
 
     @property
     def delivery_metadata(self) -> dict[str, Any]:
@@ -295,9 +289,10 @@ def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
 async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     """Make the single permitted no-tools compensation request."""
     def failed(code: str, *, undeliverable: bool = True) -> AgentRunResult:
+        notice = _HANDOFF_FAILURE if undeliverable else None
         return AgentRunResult(
             AgentRunStatus.FAILED, error_code=code, model_turn=model_turn,
-            failure_message=_HANDOFF_FAILURE if undeliverable else None,
+            failure_message=notice, failure_assistant_content=notice,
         )
 
     try:
