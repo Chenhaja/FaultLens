@@ -4,7 +4,6 @@ import json
 import threading
 import time
 from typing import Any
-from uuid import uuid4
 
 import psycopg
 from psycopg.rows import dict_row
@@ -12,6 +11,7 @@ import pytest
 
 from faultlens.service_mappings import append_mapping
 from faultlens.topology import append_trace_observation
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app, runtime_items
 from test_tempo_http import TempoFixture
 from test_topology import save_evidence, trace_payload
@@ -53,11 +53,7 @@ def test_worker_request_includes_scoped_historical_topology_separately_from_curr
             assert any(row["status"] == "verified" and row["query_identifier"] == "trace-1"
                        and row["connection_id"] == fixture.url and row["scope"] is None
                        and row["evidence_id"] == evidence_id for row in saved_mappings), saved_mappings
-        accepted = app.client.post("/api/investigations", json={
-            "submission_id": str(uuid4()), "question": "Why is checkout slow? CURRENT_ANSWER_SENTINEL", "reference_ids": [],
-        })
-        assert accepted.status_code == 202, accepted.text
-        investigation_id = accepted.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "Why is checkout slow? CURRENT_ANSWER_SENTINEL")
         app.worker()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -127,11 +123,7 @@ def test_legacy_worker_delivers_the_mapping_receipts_for_current_evidence(app: H
         app.replies = [mapping("candidate"), tool("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
                        verify, mapping("rejected", status="verified"), report]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={
-            "question": "Identify checkout in this trace", "submission_id": str(uuid4()), "reference_ids": [],
-        })
-        assert response.status_code == 202, response.text
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "Identify checkout in this trace")
         detail = app.independent_detail(investigation_id)
         assert detail["status"] == "completed_inconclusive", detail
         assert len(app.calls) == 5 and not app.reply_overflow
@@ -163,6 +155,37 @@ def test_legacy_worker_delivers_the_mapping_receipts_for_current_evidence(app: H
         upstream.close()
 
 
+def test_legacy_worker_records_mapping_executor_failure_without_borrowing_a_connection(app: Harness) -> None:
+    upstream = TempoFixture()
+    try:
+        app.env.update(FAULTLENS_TEMPO_URL=upstream.url, FAULTLENS_MAX_INPUT_TOKENS="16384",
+                       FAULTLENS_MODEL_CONTEXT_TOKENS="16512", FAULTLENS_MAX_CONTEXT_BYTES="32768")
+        app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": "mapping", "type": "function", "function": {
+                    "name": "submit_service_mapping", "arguments": json.dumps({
+                        "source": "loki", "service": "checkout", "query_identifier": "checkout",
+                        "status": "candidate", "uncertainty": "No current logs",
+                    }),
+                },
+            }],
+        }}]}]
+        app.start(worker=True)
+        investigation_id = seed_legacy_independent_job(app, "Identify the checkout log source")
+        detail = app.independent_detail(investigation_id)
+        assert (detail["status"], detail["failure_code"]) == ("failed", "service_mapping_source_unavailable")
+        assert len(app.calls) == 1 and not app.reply_overflow
+        assert upstream.calls == []
+        # Unlike the self-settling controls, executor failure is recorded by admission.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            assert conn.execute(
+                "SELECT state,result FROM investigation_tool_lifecycle "
+                "WHERE investigation_id=%s AND model_round=1 AND call_id='mapping'", (investigation_id,),
+            ).fetchone() == ("failed", {"status": "failed", "error_code": "tool_execution_failed"})
+    finally:
+        upstream.close()
+
+
 @pytest.mark.parametrize("limit", [None, "bytes", "tokens"], ids=["included", "byte-limit", "token-limit"])
 def test_conversation_turn_uses_verified_service_mappings_as_context_only(tmp_path: Any, limit: str | None) -> None:
     app = Harness(tmp_path)
@@ -174,10 +197,13 @@ def test_conversation_turn_uses_verified_service_mappings_as_context_only(tmp_pa
             FAULTLENS_MODEL_CONTEXT_TOKENS="4224",
             FAULTLENS_MAX_CONTEXT_BYTES="16384",
         )
+        # Keep the baseline request (including the current Tempo and control
+        # tool schemas) within both budgets. Only the optional mapping should
+        # cross the selected limit; the other limit still admits the mapping.
         if limit == "bytes":
-            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "4096"
+            app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "8192"
         elif limit == "tokens":
-            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1024"
+            app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "2048"
         uncertainty = "historical <snapshot> PRIVATE-789" if limit is None else "unfit-mapping " * 650
         app.start()
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:

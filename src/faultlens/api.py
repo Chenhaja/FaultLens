@@ -26,11 +26,13 @@ from starlette.responses import Response
 
 from faultlens.config import Settings
 from faultlens.db import create_pool
-from faultlens.investigation_view import canonical_investigation_detail
+from faultlens.investigation_view import canonical_evidence_detail, canonical_evidence_listing, canonical_investigation_detail
 from faultlens.queue import create_queue
 from faultlens import conversations
 from faultlens import investigations, refresh as topology_refresh
 from faultlens import tcp_handshake, tcp_tls, http_health
+from faultlens.persistence.postgres import probe_approvals as approval_store
+from faultlens.tools import probe_approvals
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging, request_id
 
@@ -42,6 +44,10 @@ class TcpTlsApprovalInput(BaseModel):
     host: str = Field(min_length=1, max_length=253)
     port: int = Field(ge=1, le=65535)
     tls: bool
+
+
+class ConversationTcpTlsApprovalInput(TcpTlsApprovalInput):
+    safety_confirmed: bool
 
 
 class HttpHealthAuthorizationInput(BaseModel):
@@ -82,6 +88,7 @@ class MessageInput(BaseModel):
     reference_ids: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=20)
     investigation_id: Annotated[UUID, Field(strict=False)] | None = None
     question_id: str | None = Field(default=None, min_length=1, max_length=64)
+    supplement_turn_id: Annotated[UUID, Field(strict=False)] | None = None
 
 
 class InvestigationInput(BaseModel):
@@ -312,23 +319,70 @@ def create_app() -> FastAPI:
         """
         return conversations.history(request.app.state.pool, conversation_id)
 
+    @app.post("/api/conversations/{conversation_id}/tcp-tls-authorizations", status_code=201)
+    def approve_conversation_tcp_tls(
+        conversation_id: UUID, body: ConversationTcpTlsApprovalInput, request: Request,
+    ) -> dict[str, object]:
+        try:
+            host = probe_approvals.admit_tcp_tls(body.host, body.port, safety_confirmed=body.safety_confirmed)
+        except tcp_tls.TcpTlsFailure as exc:
+            raise HTTPException(422, exc.code) from None
+        approval = approval_store.create_tcp_tls(
+            request.app.state.pool, conversation_id, host=host, port=body.port, tls=body.tls,
+        )
+        if approval is None:
+            raise HTTPException(404, "会话不存在")
+        return approval
+
+    @app.post("/api/conversations/{conversation_id}/http-health-authorizations", status_code=201)
+    def approve_conversation_http_health(
+        conversation_id: UUID, body: HttpHealthAuthorizationInput, request: Request,
+    ) -> dict[str, object]:
+        try:
+            spec = probe_approvals.admit_http_health(
+                purpose=body.purpose, safety_confirmed=body.safety_confirmed, method=body.method,
+                scheme=body.scheme, host=body.host, port=body.port, path=body.path,
+                parameters=body.parameters, credential_ref=body.credential_ref,
+            )
+        except http_health.HttpHealthFailure as exc:
+            raise HTTPException(422, exc.code) from None
+        approval = approval_store.create_http_health(request.app.state.pool, conversation_id, spec)
+        if approval is None:
+            raise HTTPException(404, "会话不存在")
+        return approval
+
+    @app.get("/api/conversations/{conversation_id}/{kind}-authorizations")
+    def list_conversation_authorizations(
+        conversation_id: UUID, kind: approval_store.ApprovalKind, request: Request,
+    ) -> dict[str, object]:
+        approvals = approval_store.list_approvals(request.app.state.pool, conversation_id, kind)
+        if approvals is None:
+            raise HTTPException(404, "会话不存在")
+        return {"authorizations": approvals}
+
+    @app.delete("/api/conversations/{conversation_id}/{kind}-authorizations/{authorization_id}", status_code=204)
+    def revoke_conversation_authorization(
+        conversation_id: UUID, kind: approval_store.ApprovalKind, authorization_id: UUID, request: Request,
+    ) -> Response:
+        if not approval_store.revoke_approval(request.app.state.pool, conversation_id, kind, authorization_id):
+            raise HTTPException(404, "授权不存在")
+        return Response(status_code=204)
+
     @app.post("/api/investigations", status_code=202)
-    def create_independent_investigation(body: InvestigationInput, request: Request) -> dict[str, object]:
-        """创建不插入伪造会话消息的独立调查。"""
-        if not settings.allow_egress:
-            raise HTTPException(403, "部署未许可模型外发")
+    def replay_independent_investigation(body: InvestigationInput, request: Request) -> dict[str, object]:
+        """仅重放已接收的旧独立调查；新调查通过普通会话消息发起。"""
         if not body.question.strip() or "\x00" in body.question:
             raise HTTPException(422, "调查问题为空或包含不可保存字符")
         try:
-            encoded = body.question.encode("utf-8")
-            safe_question, _ = policy.process(body.question)
-        except (UnicodeError, SensitiveFailure):
-            raise HTTPException(422, "调查问题无法按部署规则安全处理") from None
-        if len(encoded) > settings.max_input:
-            raise HTTPException(413, "调查问题超过限额")
-        fingerprint = hashlib.sha256((body.question + "\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")).hexdigest()
-        return investigations.create_independent(request.app.state.pool, investigation_task, body.submission_id,
-            fingerprint, safe_question, body.reference_ids)
+            original = (body.question + "\0" + ",".join(sorted(str(item) for item in body.reference_ids))).encode("utf-8")
+        except UnicodeError:
+            raise HTTPException(422, "调查问题包含不可编码字符") from None
+        fingerprint = hashlib.sha256(original).hexdigest()
+        receipt = investigations.replay_independent_submission(request.app.state.pool, body.submission_id, fingerprint)
+        if receipt is not None:
+            return receipt
+        raise HTTPException(410, "独立调查提交已停用。请使用现有会话或通过 POST /api/conversations 创建会话，"
+            "再通过 POST /api/conversations/{conversation_id}/messages 发送普通消息。")
 
     @app.get("/api/investigations/references")
     def reference_candidates(request: Request) -> dict[str, object]:
@@ -339,7 +393,9 @@ def create_app() -> FastAPI:
     def investigation_detail(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取调查状态及唯一正式报告。"""
         pool = request.app.state.pool
-        canonical = canonical_investigation_detail(pool, investigation_id)
+        canonical = canonical_investigation_detail(
+            pool, investigation_id, retention_seconds=settings.evidence_retention_seconds, policy=policy,
+        )
         return canonical if canonical is not None else investigations.detail(pool, investigation_id)
 
     @app.post("/api/investigations/{investigation_id}/answer", status_code=202)
@@ -464,12 +520,31 @@ def create_app() -> FastAPI:
     @app.get("/api/investigations/{investigation_id}/evidence")
     def investigation_evidence(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取当前调查的已保存证据索引，不重新查询上游。"""
-        return investigations.evidence_listing(request.app.state.pool, investigation_id)
+        pool = request.app.state.pool
+        listing = investigations.evidence_listing(pool, investigation_id)
+        known = {row["id"] for row in listing["evidence"]}
+        canonical = canonical_evidence_listing(
+            pool, investigation_id, retention_seconds=settings.evidence_retention_seconds, policy=policy,
+        )
+        return {**listing, "evidence": [*listing["evidence"], *(row for row in canonical if row["id"] not in known)]}
 
     @app.get("/api/investigations/{investigation_id}/evidence/{evidence_id}")
     def investigation_evidence_detail(investigation_id: UUID, evidence_id: UUID, request: Request) -> dict[str, object]:
         """读取单份历史证据快照，不重新查询上游。"""
-        return investigations.evidence_detail(request.app.state.pool, investigation_id, evidence_id)
+        pool = request.app.state.pool
+        try:
+            return investigations.evidence_detail(pool, investigation_id, evidence_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+        snapshot, reason = canonical_evidence_detail(
+            pool, investigation_id, evidence_id, retention_seconds=settings.evidence_retention_seconds, policy=policy,
+        )
+        if snapshot is not None:
+            return snapshot
+        if reason is not None:
+            raise HTTPException(410, "证据已清理：" + ("超过配置保留期限" if reason == "expired" else "超过配置保留容量"))
+        raise HTTPException(404, "证据不存在")
 
     @app.get("/api/conversations/{conversation_id}/events")
     async def events(conversation_id: UUID, request: Request, cursor: str | None = None) -> Response:
@@ -561,7 +636,21 @@ def create_app() -> FastAPI:
             content, count = policy.process(body.content)
         except SensitiveFailure:
             raise HTTPException(422, "输入无法按部署规则安全处理") from None
-        return conversations.submit(request.app.state.pool, task, conversation_id, content, body.submission_id, hashlib.sha256((body.content + "\\0" + ",".join(sorted(str(item) for item in body.reference_ids)) + ("\\0" + str(body.investigation_id) + "\\0" + str(body.question_id) if body.investigation_id is not None or body.question_id is not None else "")).encode("utf-8")).hexdigest(), count > 0, body.reference_ids, investigation_task, body.investigation_id, body.question_id)
+        if body.supplement_turn_id is not None and (body.investigation_id is not None or body.question_id is not None or body.reference_ids):
+            raise HTTPException(422, "本轮调查补充不能同时关联调查问题或引用报告")
+        fingerprint_input = body.content + "\\0" + ",".join(sorted(str(item) for item in body.reference_ids))
+        if body.investigation_id is not None or body.question_id is not None:
+            fingerprint_input += f"\\0{body.investigation_id}\\0{body.question_id}"
+        if body.supplement_turn_id is not None:
+            # Domain-separate exact Turn submissions; keep unassociated and legacy digests unchanged.
+            # The literal NUL prefix cannot occur in a validated message body.
+            fingerprint_input = f"\x00supplement_turn:{body.supplement_turn_id}\x00{body.content}"
+        return conversations.submit(
+            request.app.state.pool, task, conversation_id, content, body.submission_id,
+            hashlib.sha256(fingerprint_input.encode("utf-8")).hexdigest(), count > 0,
+            body.reference_ids, investigation_task, body.investigation_id, body.question_id,
+            supplement_turn_id=body.supplement_turn_id,
+        )
 
     @app.post("/api/conversations/{conversation_id}/turns/{turn_id}/cancel", status_code=202)
     def cancel_turn(conversation_id: UUID, turn_id: UUID, request: Request) -> dict[str, object]:

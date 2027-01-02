@@ -1,4 +1,115 @@
-import { expect, test } from '@playwright/test';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { expect, test, type Page } from '@playwright/test';
+
+const sharedConversationId = 'shared-composer';
+const sharedConversationPath = `/api/conversations/${sharedConversationId}`;
+
+async function mockSharedEntry(page: Page) {
+  const calls = { creates: 0, unexpected: [] as string[] };
+  const session = { id: sharedConversationId, created_at: '2026-12-15T00:00:00Z' };
+  await page.route('**/api/**', route => {
+    calls.unexpected.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
+    return route.abort();
+  });
+  await page.route('**/api/conversations', route => {
+    if (route.request().method() === 'POST') {
+      calls.creates++;
+      expect(route.request().postDataJSON()).toEqual({});
+      return route.fulfill({ status: 201, json: session });
+    }
+    return route.fulfill({ json: { conversations: calls.creates ? [session] : [] } });
+  });
+  await page.route(/\/api\/(prometheus|loki|tempo)$/, route => route.fulfill({ json: { configured: false, tools: [], limits: null, bounds: null } }));
+  // Leave the conversation's idle event subscription open.
+  await page.route(`**${sharedConversationPath}/events?*`, () => {});
+  return calls;
+}
+
+for (const [entry, loseReceipt] of [['新建会话', false], ['新建独立调查', false], ['新建独立调查', true]] as const) {
+  test(`shared composer: ${entry} ${loseReceipt ? 'explicitly replays a lost receipt' : 'submits an ordinary first message'}`, async ({ page }) => {
+    const calls = await mockSharedEntry(page);
+    const content = '  解释这个告警。\n\t不查询现场。  ';
+    const answer = '这个告警只说明超过了设定阈值。';
+    const referenceId = 'historical-report-investigation';
+    const referenceIds = loseReceipt ? [referenceId] : [];
+    const submissions: Record<string, unknown>[] = [];
+    await page.route('**/api/investigations/references', route => route.fulfill({ json: {
+      investigations: loseReceipt && !submissions.length ? [{ id: referenceId, status: 'completed', report_id: 'history-report', report: '历史报告' }] : [],
+    } }));
+    await page.route(`**${sharedConversationPath}`, route => route.fulfill({ json: {
+      id: sharedConversationId, supplements: [], active_investigation: null,
+      cursor: `v1.conversation.${sharedConversationId}.1.${submissions.length ? 2 : 1}`,
+      messages: submissions.length ? [
+        { id: 'm-user', role: 'user', content: submissions[0].content, seq: 1 },
+        { id: 'm-assistant', role: 'assistant', content: answer, seq: 2 },
+      ] : [],
+      turns: submissions.length ? [{ id: 't-none', status: 'succeeded', investigation_id: null, user_message_id: 'm-user', assistant_message_id: 'm-assistant', attempt_number: 1 }] : [],
+    } }));
+    await page.route(`**${sharedConversationPath}/messages`, route => {
+      expect(route.request().method()).toBe('POST');
+      submissions.push(route.request().postDataJSON());
+      // The server accepted this message, but the client never received its receipt.
+      if (loseReceipt && submissions.length === 1) return route.abort('connectionfailed');
+      return route.fulfill({ status: 202, json: { id: 't-none', status: 'queued', user_message_id: 'm-user' } });
+    });
+
+    await page.goto('/');
+    await page.getByRole('button', { name: entry, exact: true }).click();
+    const url = new RegExp(`\\?conversation=${sharedConversationId}$`);
+    await expect(page).toHaveURL(url);
+    const input = page.getByRole('textbox', { name: '消息', exact: true });
+    const send = page.getByRole('button', { name: '发送', exact: true });
+    await expect(input).toHaveValue('');
+    await input.fill('  \n\t');
+    await expect(send).toBeDisabled();
+    expect(submissions).toEqual([]);
+    const references = page.getByLabel('引用已完成调查报告（可多选，不会重跑或读取底层材料）');
+    if (loseReceipt) await references.selectOption(referenceId);
+    await input.fill(content);
+    await send.click();
+
+    if (loseReceipt) {
+      await expect(page.getByRole('alert')).toContainText('连接失败');
+      await expect(input).toHaveValue(content);
+      const stored = await page.evaluate(() => ({
+        pending: JSON.parse(sessionStorage.getItem('faultlens.pending-submissions') ?? '{}'),
+        local: { ...localStorage },
+      }));
+      expect(stored.pending).toEqual({ [sharedConversationId]: {
+        digest: createHash('sha256').update(`${content}\\0${referenceId}\\0{}`).digest('hex'),
+        submission_id: submissions[0].submission_id,
+        metadata: { reference_ids: referenceIds, association: null },
+      } });
+      expect(stored.local).toEqual({});
+
+      await page.reload();
+      await expect(page.getByText('存在结果不明的提交，浏览器未保存原文。', { exact: false })).toBeVisible();
+      await expect(input).toHaveValue('');
+      await expect(references).toHaveCount(0);
+      await input.fill(content.trim());
+      await send.click();
+      await expect(page.getByRole('alert')).toContainText('当前草稿未发送');
+      expect(submissions).toHaveLength(1);
+      await input.fill(content);
+      await send.click();
+    }
+
+    await expect(input).toHaveValue('');
+    await expect(page.getByTestId('assistant-message')).toHaveText([answer]);
+    await page.reload();
+    await expect(page).toHaveURL(url);
+    await expect(page.getByTestId('assistant-message')).toHaveText([answer]);
+    const userMessages = page.locator('article.user .message-content');
+    await expect(userMessages).toHaveCount(1);
+    expect(await userMessages.textContent()).toBe(content);
+    await expect(page.getByRole('complementary', { name: '调查检查器' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /查看调查/ })).toHaveCount(0);
+    expect(submissions[0]).toEqual({ content, submission_id: expect.stringMatching(/^[0-9a-f-]{36}$/), reference_ids: referenceIds });
+    expect(submissions).toEqual(loseReceipt ? [submissions[0], submissions[0]] : [submissions[0]]);
+    expect(calls).toEqual({ creates: 1, unexpected: [] });
+  });
+}
 
 test('HTTP health approval binds purpose, exact request and worker view, and supports revocation', async ({ page }) => {
   const id = '35a5d902-853c-48c0-83e4-bf6a7ea44081';
@@ -241,13 +352,15 @@ test('切换调查不会继承 TCP/TLS 授权草稿', async ({ page }) => {
   await expect(tcp.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）')).not.toBeChecked();
 });
 
-test('用户可直接创建独立调查并刷新读取报告而不创建会话', async ({ page }) => {
-  await page.goto('/');
-  await page.getByRole('button', { name: '新建独立调查' }).click();
-  const input = page.getByRole('textbox', { name: '调查问题' });
-  await input.fill('服务为什么变慢？');
-  await page.getByRole('button', { name: '发起调查', exact: true }).click();
-  await expect(page).toHaveURL(/investigation=/);
+async function openLegacyInvestigation(page: Page) {
+  // The native browser runner queues a pre-cutover job before opening its history.
+  const id = process.env.FAULTLENS_BROWSER_LEGACY_INVESTIGATION_ID;
+  if (!id) throw new Error('Run this case through frontend/tests/run_browser.py to seed a legacy job');
+  await page.goto(`/?investigation=${encodeURIComponent(id)}`);
+}
+
+test('旧版独立调查详情可刷新读取报告且不生成会话消息', async ({ page }) => {
+  await openLegacyInvestigation(page);
   await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
   const url = page.url();
   await page.reload();
@@ -283,6 +396,127 @@ test('会话历史为每条调查补充显示持久纳入回执及其含义', as
   await expect(page.locator('article.user').nth(2)).toContainText('未纳入，原因：模型未返回完整响应');
 });
 
+test('普通输入框只在本轮可接纳补充时解锁，过期拒绝保留草稿', async ({ page }) => {
+  const id = 'canonical-supplement-race';
+  const turn = { id: '1ad71d4d-5a97-47fa-8617-8152a75a99a1', user_message_id: 'question', attempt_number: 1, attempt_id: 'live-attempt' };
+  const cursor = (version: number) => `v1.conversation.${id}.1.${version}`;
+  let version = 1;
+  const posts: Record<string, unknown>[] = [];
+  await page.route('**/api/**', route => route.fulfill({ status: 404, json: { detail: 'Unexpected test request' } }));
+  await page.route(/\/api\/(prometheus|loki|tempo)$/, route => route.fulfill({ json: { configured: false, tools: [] } }));
+  await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id, created_at: '2026-12-12T00:00:00Z' }] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+  await page.route(`**/api/conversations/${id}`, route => route.fulfill({ json: {
+    id, cursor: cursor(version), messages: [{ id: 'question', role: 'user', content: '排查延迟', seq: 1 }],
+    turns: [{ ...turn, status: version === 3 ? 'handed_off' : 'running' }], supplements: [],
+    can_submit_supplement: version === 2, supplement_turn_id: version === 2 ? turn.id : null,
+  } }));
+  let openWindow!: () => void;
+  let closeWindow!: () => void;
+  const windowOpening = new Promise<void>(resolve => { openWindow = resolve; });
+  const windowClosing = new Promise<void>(resolve => { closeWindow = resolve; });
+  await page.route(`**/api/conversations/${id}/events?*`, async route => {
+    const after = new URL(route.request().url()).searchParams.get('cursor');
+    if (after === cursor(1)) { await windowOpening; version = 2; }
+    else if (after === cursor(2)) { await windowClosing; version = 3; }
+    else return;
+    await route.fulfill({ contentType: 'text/event-stream', body: `event: change\nid: ${cursor(version)}\ndata: ${JSON.stringify({ kind: 'supplement.availability', reload: true, entity_id: turn.id, change_id: `window-${version}`, version })}\n\n` });
+  });
+  // Let the SSE refresh land after the click, but before the asynchronous digest and POST finish.
+  await page.addInitScript(() => {
+    const released = new Promise<void>(resolve => window.addEventListener('release-test-digest', () => resolve(), { once: true }));
+    const digest = SubtleCrypto.prototype.digest;
+    SubtleCrypto.prototype.digest = async function (...args) {
+      await released;
+      return digest.apply(this, args);
+    };
+  });
+  await page.route(`**/api/conversations/${id}/messages`, async route => {
+    posts.push(route.request().postDataJSON());
+    await route.fulfill({ status: 409, json: { detail: '原轮次暂不可接纳此补充；输入未发送，草稿已保留。' } });
+  });
+  await page.goto(`/?conversation=${id}`);
+  const input = page.getByRole('textbox', { name: '消息', exact: true });
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  await input.fill('发布之后延迟升高');
+  await expect(send).toBeDisabled();
+  openWindow();
+  await expect(send).toBeEnabled();
+  await send.click();
+  closeWindow();
+  await expect(page.getByRole('button', { name: '取消本轮', exact: true })).toHaveCount(0);
+  expect(posts).toHaveLength(0);
+  await page.evaluate(() => window.dispatchEvent(new Event('release-test-digest')));
+  await expect(page.getByRole('alert')).toContainText('原轮次暂不可接纳此补充');
+  await expect(input).toHaveValue('发布之后延迟升高');
+  expect(posts).toEqual([{
+    content: '发布之后延迟升高', submission_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    reference_ids: [], supplement_turn_id: turn.id,
+  }]);
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('faultlens.pending-submissions') ?? '{}'))).toEqual({});
+  await page.getByRole('button', { name: '重新读取' }).click();
+  await expect(send).toBeEnabled();
+  await expect(input).toHaveValue('发布之后延迟升高');
+  expect(posts).toHaveLength(1);
+});
+
+test('补充丢失回执后重载页面，显式重传仍关联原轮次', async ({ page }) => {
+  const id = 'canonical-supplement-replay';
+  const originalTurn = '91c11191-3721-4429-9889-8c8ade2c17c2';
+  const laterTurn = 'a9454606-1ea4-41d8-9fa1-a049fcf08bc7';
+  const original = '回滚完成后延迟仍然升高';
+  const posts: Record<string, unknown>[] = [];
+  await page.route('**/api/**', route => route.fulfill({ status: 404, json: { detail: 'Unexpected test request' } }));
+  await page.route(/\/api\/(prometheus|loki|tempo)$/, route => route.fulfill({ json: { configured: false, tools: [] } }));
+  await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id, created_at: '2026-12-12T00:00:00Z' }] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+  await page.route(`**/api/conversations/${id}/events?*`, () => {});
+  await page.route(`**/api/conversations/${id}`, route => route.fulfill({ json: {
+    id, cursor: `v1.conversation.${id}.1.${posts.length ? 2 : 1}`,
+    turns: [{ id: posts.length ? laterTurn : originalTurn, status: 'running', user_message_id: 'question', attempt_number: 1, attempt_id: 'running-attempt' }],
+    messages: [{ id: 'question', role: 'user', content: '排查延迟', seq: 1 },
+      ...(posts.length ? [{ id: 'supplement', role: 'user', content: original, seq: 2 }] : [])],
+    supplements: posts.length ? [{ user_message_id: 'supplement', status: 'included', inclusion_model_round: 2 }] : [],
+    can_submit_supplement: !posts.length, supplement_turn_id: posts.length ? null : originalTurn,
+  } }));
+  await page.route(`**/api/conversations/${id}/messages`, async route => {
+    const request = route.request().postDataJSON();
+    posts.push(request);
+    if (posts.length === 1) await route.abort('connectionfailed');
+    else if (isDeepStrictEqual(request, posts[0])) await route.fulfill({ status: 202, json: {
+      status: 'pending_supplement', user_message_id: 'supplement', investigation_id: 'investigation', turn_id: originalTurn,
+    } });
+    else await route.fulfill({ status: 409, json: { detail: '未找到匹配原提交的回执' } });
+  });
+  await page.goto(`/?conversation=${id}`);
+  const input = page.getByRole('textbox', { name: '消息', exact: true });
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  await input.fill(original);
+  await send.click();
+  await expect(page.getByRole('alert')).toContainText('连接失败');
+  expect(posts[0]).toMatchObject({ content: original, supplement_turn_id: originalTurn, reference_ids: [] });
+  expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain(original);
+
+  await page.reload();
+  await expect(page.getByText('存在结果不明的提交，浏览器未保存原文。', { exact: false })).toBeVisible();
+  await expect(page.locator('article.user').last()).toContainText('已纳入分析输入');
+  await expect(input).toHaveValue('');
+  expect(posts).toHaveLength(1);
+  await input.fill('修改后的补充');
+  await send.click();
+  await expect(page.getByRole('alert')).toContainText('当前草稿未发送');
+  await expect(input).toHaveValue('修改后的补充');
+  expect(posts).toHaveLength(1);
+
+  await input.fill(original);
+  await send.click();
+  await expect(input).toHaveValue('');
+  expect(posts).toEqual([posts[0], posts[0]]);
+  await expect(page.locator('article.user').last()).toContainText('已纳入分析输入');
+  await input.fill('下一条仍需等本轮开放');
+  await expect(send).toBeDisabled();
+});
+
 test('等待问题显示缺口及意义，并从普通输入框关联原问题发送回答', async ({ page }) => {
   const id = 'conversation-waiting';
   let submitted: Record<string, unknown> | undefined;
@@ -303,6 +537,119 @@ test('等待问题显示缺口及意义，并从普通输入框关联原问题�
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect.poll(() => submitted).toMatchObject({ content: '14点', investigation_id: 'original-investigation', question_id: 'original-question' });
 });
+
+for (const reloadPage of [false, true]) {
+test(`已接收回答丢失回执后，${reloadPage ? '重载页面' : '重新读取会话'}仍可按原问题和引用显式重发`, async ({ page }) => {
+  const id = 'conversation-waiting-receipt';
+  const investigationId = 'original-investigation';
+  const questionId = 'original-question';
+  const referenceIds = ['report-investigation-two', 'report-investigation-one'];
+  const original = '发布于 14 点，先对照两份历史报告';
+  const posts: Record<string, unknown>[] = [];
+  const receipt = { status: 'pending_supplement', user_message_id: 'answer-message', investigation_id: investigationId };
+  await page.route('**/api/**', route => route.fulfill({ status: 404, json: { detail: 'Unexpected test request' } }));
+  await page.route(/\/api\/(prometheus|loki|tempo)$/, route => route.fulfill({ json: { configured: false, tools: [] } }));
+  await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id, created_at: '2026-12-12T00:00:00Z' }] } }));
+  await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: posts.length ? [] : referenceIds.map((id, index) => ({ id, status: 'completed', report_id: `report-${index}`, report: `历史报告 ${index}` })) } }));
+  await page.route(`**/api/conversations/${id}`, route => route.fulfill({ json: {
+    id, turns: [], cursor: `v1.conversation.${id}.1.${posts.length ? 2 : 1}`,
+    messages: posts.length ? [{ id: receipt.user_message_id, role: 'user', content: original, seq: 1 }] : [],
+    supplements: posts.length ? [{ user_message_id: receipt.user_message_id, status: 'included' }] : [],
+    active_investigation: posts.length
+      ? { id: investigationId, status: 'completed', waiting_question: null }
+      : { id: investigationId, status: 'waiting_user', waiting_question: { id: questionId, question: '发布发生在几点？', missing_information_significance: '用于限定观测时间范围' } },
+  } }));
+  // Simulate a quiet open subscription; explicit refresh reads the new snapshot.
+  await page.route(`**/api/conversations/${id}/events?*`, () => {});
+  await page.route(`**/api/conversations/${id}/messages`, async route => {
+    const body = route.request().postDataJSON();
+    posts.push(body);
+    // The first POST was durably accepted; only its response is lost.
+    if (posts.length === 1) await route.abort('connectionfailed');
+    else if (isDeepStrictEqual(body, posts[0])) await route.fulfill({ status: 202, json: receipt });
+    else await route.fulfill({ status: 409, json: { detail: '未找到匹配原提交的回执' } });
+  });
+  await page.goto(`/?conversation=${id}`);
+  const question = page.getByLabel('调查等待用户');
+  const input = page.getByRole('textbox', { name: '消息', exact: true });
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  await expect(question).toContainText('发布发生在几点？');
+  await page.getByLabel('引用已完成调查报告（可多选，不会重跑或读取底层材料）').selectOption(referenceIds);
+  await input.fill(original);
+  await send.click();
+  await expect(page.getByRole('alert')).toContainText('连接失败');
+  expect(posts).toEqual([{
+    content: original, submission_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    reference_ids: referenceIds, investigation_id: investigationId, question_id: questionId,
+  }]);
+  await page.getByRole('button', { name: '重新读取' }).click();
+  await expect(question).toHaveCount(0);
+  await expect(page.locator('article.user')).toHaveCount(1);
+  await expect(input).toHaveValue(original);
+  expect(posts).toHaveLength(1);
+  expect(await page.evaluate(() => JSON.stringify(sessionStorage))).not.toContain(original);
+
+  const pendingNotice = page.getByText('存在结果不明的提交，浏览器未保存原文。', { exact: false });
+  if (reloadPage) await page.reload();
+  await expect(pendingNotice).toBeVisible();
+  await expect(page.locator('article.user')).toHaveCount(1);
+  await expect(input).toHaveValue(reloadPage ? '' : original);
+  expect(posts).toHaveLength(1);
+  await input.fill('改成不同的发布时间');
+  await send.click();
+  await expect(page.getByRole('alert')).toContainText('当前草稿未发送');
+  expect(posts).toHaveLength(1);
+
+  await input.fill(original);
+  await send.click();
+  await expect(input).toHaveValue('');
+  await expect(pendingNotice).toHaveCount(0);
+  expect(posts).toEqual([posts[0], posts[0]]);
+  await expect(page.locator('article.user')).toHaveCount(1);
+});
+}
+
+for (const missingOriginalAssociation of [false, true]) {
+  test(`旧版未确认提交${missingOriginalAssociation ? '缺失原问题时保留身份且不发送' : '摘要匹配时复用身份'}`, async ({ page }) => {
+    const id = 'conversation-old-pending';
+    const submissionId = 'c0d0a1a1-2512-4c54-8801-f7bbe27a3c7c';
+    const content = '旧版本尚未确认的消息';
+    const association = missingOriginalAssociation ? { investigation_id: 'old-investigation', question_id: 'old-question' } : {};
+    // Seed the existing browser storage format as written before this change.
+    const digest = createHash('sha256').update(`${content}\\0\\0${JSON.stringify(association)}`).digest('hex');
+    const oldPending = JSON.stringify({ [id]: { digest, submission_id: submissionId } });
+    await page.addInitScript(value => sessionStorage.setItem('faultlens.pending-submissions', value), oldPending);
+    const posts: Record<string, unknown>[] = [];
+    await page.route('**/api/**', route => route.fulfill({ status: 404, json: { detail: 'Unexpected test request' } }));
+    await page.route(/\/api\/(prometheus|loki|tempo)$/, route => route.fulfill({ json: { configured: false, tools: [] } }));
+    await page.route('**/api/investigations/references', route => route.fulfill({ json: { investigations: [] } }));
+    await page.route('**/api/conversations', route => route.fulfill({ json: { conversations: [{ id, created_at: '2026-12-12T00:00:00Z' }] } }));
+    await page.route(`**/api/conversations/${id}`, route => route.fulfill({ json: { id, messages: [], turns: [], supplements: [], cursor: `v1.conversation.${id}.1.1` } }));
+    await page.route(`**/api/conversations/${id}/events?*`, () => {});
+    await page.route(`**/api/conversations/${id}/messages`, route => {
+      posts.push(route.request().postDataJSON());
+      return route.fulfill({ status: 202, json: { status: 'queued' } });
+    });
+    await page.goto(`/?conversation=${id}`);
+    const pendingNotice = page.getByText('存在结果不明的提交，浏览器未保存原文。', { exact: false });
+    await expect(pendingNotice).toBeVisible();
+    expect(posts).toHaveLength(0);
+    const input = page.getByRole('textbox', { name: '消息', exact: true });
+    await input.fill(content);
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    if (missingOriginalAssociation) {
+      await expect(page.getByRole('alert')).toContainText('无法确认原正文、调查问题或引用；当前草稿未发送');
+      await expect(input).toHaveValue(content);
+      await expect(pendingNotice).toBeVisible();
+      expect(posts).toHaveLength(0);
+      expect(await page.evaluate(() => sessionStorage.getItem('faultlens.pending-submissions'))).toBe(oldPending);
+    } else {
+      await expect(input).toHaveValue('');
+      await expect(pendingNotice).toHaveCount(0);
+      expect(posts).toEqual([{ content, submission_id: submissionId, reference_ids: [] }]);
+    }
+  });
+}
 
 test('报告展示恢复判据来源、范围和三态验证结论', async ({ page }) => {
   const id = 'investigation-recovery-judgment';
@@ -388,10 +735,7 @@ test('已清理证据仍显示报告结论和失效原因，但不提供快照�
 });
 
 test('Prometheus证据报告提供可点击历史快照', async ({ page }) => {
-  await page.goto('/');
-  await page.getByRole('button', { name: '新建独立调查' }).click();
-  await page.getByRole('textbox', { name: '调查问题' }).fill('服务为什么变慢？');
-  await page.getByRole('button', { name: '发起调查', exact: true }).click();
+  await openLegacyInvestigation(page);
   await expect(page.getByTestId('investigation-report')).toContainText('快照支持当前判断', { timeout: 30_000 });
   const evidenceLink = page.getByTestId('investigation-report').getByRole('link', { name: /证据快照/ });
   await expect(evidenceLink).toHaveCount(1);
@@ -470,7 +814,7 @@ test('自然语言问题可交接调查并阅读正式报告后返回会话', as
   const followup = '从 14:00 开始出现超时。';
   const report = '用户反馈 14:00 起出现超时，现有信息不足以确定原因。\n建议核对该时段的队列等待时间。';
   await page.goto('/');
-  await page.getByRole('button', { name: '新建会话' }).click();
+  await page.getByRole('button', { name: '新建独立调查', exact: true }).click();
   await expect(page).toHaveURL(/\?conversation=/);
   const conversationUrl = page.url();
   const input = page.getByRole('textbox', { name: '消息' });
@@ -505,6 +849,33 @@ test('自然语言问题可交接调查并阅读正式报告后返回会话', as
   await expect(answers).toHaveText([question, report]);
   await expect(input).toBeEnabled();
 });
+test('独立入口使用共享输入框原样发送普通消息且不关联调查', async ({ page }) => {
+  const content = '  请解释什么是延迟分位数。\n只需概念说明。  ';
+  const answer = '延迟分位数表示给定比例的请求在多长时间内完成。';
+  await page.goto('/');
+  await page.getByRole('button', { name: '新建独立调查', exact: true }).click();
+  await expect(page).toHaveURL(/\?conversation=[\da-f-]+$/);
+  const url = page.url();
+  await page.getByRole('textbox', { name: '消息', exact: true }).fill(content);
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(page.getByTestId('assistant-message')).toHaveText([answer], { timeout: 30_000 });
+  await page.reload();
+  await expect(page).toHaveURL(url);
+  await expect(page.getByTestId('assistant-message')).toHaveText([answer]);
+  await expect(page.getByRole('complementary', { name: '调查检查器' })).toHaveCount(0);
+
+  const id = new URL(url).searchParams.get('conversation');
+  const history = await page.request.get(`/api/conversations/${id}`);
+  await expect(history).toBeOK();
+  const { active_investigation, messages, turns } = await history.json();
+  expect(active_investigation).toBeNull();
+  expect(messages).toEqual([
+    expect.objectContaining({ role: 'user', content, investigation_id: null }),
+    expect.objectContaining({ role: 'assistant', content: answer, investigation_id: null }),
+  ]);
+  expect(turns).toEqual([expect.objectContaining({ status: 'succeeded', investigation_id: null })]);
+});
+
 test('实时双标签空闲视图收到另一标签的正式回答', async ({ page, context }) => {
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();

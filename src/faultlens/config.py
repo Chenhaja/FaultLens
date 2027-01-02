@@ -1,6 +1,7 @@
 """从部署环境读取显式配置，禁止隐式模型兜底。"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import os
 import math
@@ -97,8 +98,11 @@ class Settings:
     tempo_max_traces: int = 100
 
     @classmethod
-    def load(cls) -> Settings:
+    def load(cls, env: Mapping[str, str] | None = None) -> Settings:
         """读取必需配置，缺失或不支持时立即失败。
+
+        Args:
+            env: 显式部署环境；未提供时读取当前进程环境。
 
         Returns:
             验证后的配置对象。
@@ -106,9 +110,11 @@ class Settings:
         Raises:
             ValueError: 必需项缺失或取值不受支持。
         """
+        env = os.environ if env is None else env
+
         def required(name: str) -> str:
             """只报告字段名，不在异常中包含配置值。"""
-            value = os.environ.get("FAULTLENS_" + name, "")
+            value = env.get("FAULTLENS_" + name, "")
             if not value.strip():
                 raise ValueError("缺少配置 FAULTLENS_" + name)
             return value
@@ -155,7 +161,7 @@ class Settings:
                     or (port is not None and not 1 <= port <= 65535)):
                 raise ValueError("不支持 FAULTLENS_PUBLIC_ORIGINS")
         try:
-            timeout = float(os.environ.get("FAULTLENS_MODEL_TIMEOUT_SECONDS", "60"))
+            timeout = float(env.get("FAULTLENS_MODEL_TIMEOUT_SECONDS", "60"))
         except ValueError:
             raise ValueError("不支持 FAULTLENS_MODEL_TIMEOUT_SECONDS") from None
         if not math.isfinite(timeout) or not 0 < timeout <= 600:
@@ -163,7 +169,7 @@ class Settings:
         def limit(name: str, default: int) -> int:
             """局部限额仅接受有限范围的正整数。"""
             try:
-                value = int(os.environ.get("FAULTLENS_" + name, str(default)))
+                value = int(env.get("FAULTLENS_" + name, str(default)))
             except ValueError:
                 raise ValueError("不支持 FAULTLENS_" + name) from None
             if not 1 <= value <= 16_777_216:
@@ -173,7 +179,7 @@ class Settings:
         def retention_limit(name: str, default: int, maximum: int) -> int:
             """保留期限与总容量接受有界正整数。"""
             try:
-                value = int(os.environ.get("FAULTLENS_" + name, str(default)))
+                value = int(env.get("FAULTLENS_" + name, str(default)))
             except ValueError:
                 raise ValueError("不支持 FAULTLENS_" + name) from None
             if not 1 <= value <= maximum:
@@ -193,7 +199,7 @@ class Settings:
         def strings(name: str, default: str) -> tuple[str, ...]:
             """校验敏感规则列表，异常不回显内容。"""
             try:
-                value = json.loads(os.environ.get("FAULTLENS_" + name, default))
+                value = json.loads(env.get("FAULTLENS_" + name, default))
             except ValueError:
                 raise ValueError("不支持 FAULTLENS_" + name) from None
             if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
@@ -235,14 +241,14 @@ class Settings:
         if max_input_tokens + max_output_tokens > model_context_tokens:
             raise ValueError("MAX_INPUT_TOKENS 与 MAX_OUTPUT_TOKENS 之和不能超过 MODEL_CONTEXT_TOKENS")
         token_counter = load_tokenizer(required("TOKENIZER_PATH"))
-        prometheus_url = os.environ.get("FAULTLENS_PROMETHEUS_URL", "").strip() or None
-        insecure_monitoring_http = os.environ.get("FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP", "false")
+        prometheus_url = env.get("FAULTLENS_PROMETHEUS_URL", "").strip() or None
+        insecure_monitoring_http = env.get("FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP", "false")
         if insecure_monitoring_http not in {"true", "false"}:
             raise ValueError("不支持 FAULTLENS_ALLOW_INSECURE_MONITORING_HTTP")
         allow_insecure_monitoring_http = insecure_monitoring_http == "true"
-        prometheus_username = os.environ.get("FAULTLENS_PROMETHEUS_USERNAME", "").strip() or None
-        prometheus_password = os.environ.get("FAULTLENS_PROMETHEUS_PASSWORD", "") or None
-        prometheus_bearer_token = os.environ.get("FAULTLENS_PROMETHEUS_BEARER_TOKEN", "") or None
+        prometheus_username = env.get("FAULTLENS_PROMETHEUS_USERNAME", "").strip() or None
+        prometheus_password = env.get("FAULTLENS_PROMETHEUS_PASSWORD", "") or None
+        prometheus_bearer_token = env.get("FAULTLENS_PROMETHEUS_BEARER_TOKEN", "") or None
         if prometheus_url is not None:
             try:
                 prometheus_parts = urlsplit(prometheus_url)
@@ -266,7 +272,7 @@ class Settings:
         elif any(value is not None for value in (prometheus_username, prometheus_password, prometheus_bearer_token)):
             raise ValueError("Prometheus 认证不能脱离 URL 配置")
         try:
-            prometheus_timeout = float(os.environ.get("FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS", "10"))
+            prometheus_timeout = float(env.get("FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS", "10"))
         except ValueError:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_TIMEOUT_SECONDS") from None
         if not math.isfinite(prometheus_timeout) or not 0 < prometheus_timeout <= 60:
@@ -277,10 +283,10 @@ class Settings:
         prometheus_max_points = limit("PROMETHEUS_MAX_POINTS", 2000)
         if prometheus_max_points < 2:
             raise ValueError("不支持 FAULTLENS_PROMETHEUS_MAX_POINTS")
-        loki_url = os.environ.get("FAULTLENS_LOKI_URL", "").strip() or None
-        loki_username = os.environ.get("FAULTLENS_LOKI_USERNAME", "").strip() or None
-        loki_password = os.environ.get("FAULTLENS_LOKI_PASSWORD", "") or None
-        loki_bearer_token = os.environ.get("FAULTLENS_LOKI_BEARER_TOKEN", "") or None
+        loki_url = env.get("FAULTLENS_LOKI_URL", "").strip() or None
+        loki_username = env.get("FAULTLENS_LOKI_USERNAME", "").strip() or None
+        loki_password = env.get("FAULTLENS_LOKI_PASSWORD", "") or None
+        loki_bearer_token = env.get("FAULTLENS_LOKI_BEARER_TOKEN", "") or None
         if loki_url is not None:
             try:
                 loki_parts = urlsplit(loki_url)
@@ -304,7 +310,7 @@ class Settings:
         elif any(value is not None for value in (loki_username, loki_password, loki_bearer_token)):
             raise ValueError("Loki 认证不能脱离 URL 配置")
         try:
-            loki_timeout = float(os.environ.get("FAULTLENS_LOKI_TIMEOUT_SECONDS", "10"))
+            loki_timeout = float(env.get("FAULTLENS_LOKI_TIMEOUT_SECONDS", "10"))
         except ValueError:
             raise ValueError("不支持 FAULTLENS_LOKI_TIMEOUT_SECONDS") from None
         if not math.isfinite(loki_timeout) or not 0 < loki_timeout <= 60:
@@ -316,10 +322,10 @@ class Settings:
         loki_max_points = limit("LOKI_MAX_POINTS", 2000)
         if loki_max_points < 2:
             raise ValueError("不支持 FAULTLENS_LOKI_MAX_POINTS")
-        tempo_url = os.environ.get("FAULTLENS_TEMPO_URL", "").strip() or None
-        tempo_username = os.environ.get("FAULTLENS_TEMPO_USERNAME", "").strip() or None
-        tempo_password = os.environ.get("FAULTLENS_TEMPO_PASSWORD", "") or None
-        tempo_bearer_token = os.environ.get("FAULTLENS_TEMPO_BEARER_TOKEN", "") or None
+        tempo_url = env.get("FAULTLENS_TEMPO_URL", "").strip() or None
+        tempo_username = env.get("FAULTLENS_TEMPO_USERNAME", "").strip() or None
+        tempo_password = env.get("FAULTLENS_TEMPO_PASSWORD", "") or None
+        tempo_bearer_token = env.get("FAULTLENS_TEMPO_BEARER_TOKEN", "") or None
         if tempo_url is not None:
             try:
                 tempo_parts = urlsplit(tempo_url)
@@ -343,7 +349,7 @@ class Settings:
         elif any(value is not None for value in (tempo_username, tempo_password, tempo_bearer_token)):
             raise ValueError("Tempo 认证不能脱离 URL 配置")
         try:
-            tempo_timeout = float(os.environ.get("FAULTLENS_TEMPO_TIMEOUT_SECONDS", "10"))
+            tempo_timeout = float(env.get("FAULTLENS_TEMPO_TIMEOUT_SECONDS", "10"))
         except ValueError:
             raise ValueError("不支持 FAULTLENS_TEMPO_TIMEOUT_SECONDS") from None
         if not math.isfinite(tempo_timeout) or not 0 < tempo_timeout <= 60:

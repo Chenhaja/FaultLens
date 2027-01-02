@@ -8,6 +8,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, ROOT, app
 from test_prometheus_http import PrometheusFixture
 from test_recovery_http import ONCE
@@ -50,11 +51,7 @@ def configure(app: Harness) -> None:
 
 
 def enqueue(app: Harness) -> str:
-    result = app.client.post("/api/investigations", json={
-        "question": "Investigate the local observation", "submission_id": str(uuid4()),
-    })
-    assert result.status_code == 202, result.text
-    return result.json()["id"]
+    return seed_legacy_independent_job(app, "Investigate the local observation")
 
 
 def drain(app: Harness) -> None:

@@ -15,7 +15,8 @@ from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.evidence_request import (
     EvidenceRef, TemporaryEvidence, project_available_evidence, project_temporary_evidence,
 )
-from faultlens.context.request import ConversationContextPreparerAdapter
+from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
+from faultlens.context.supplement_request import supplement_message
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
@@ -28,28 +29,34 @@ from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
+from faultlens.persistence.postgres.turn_supplements import PostgresTurnSupplements
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
 from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
 from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
-from faultlens.tool_registry import ToolRegistry
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
 from faultlens.tools.conversation import ConversationTools
-from faultlens.tools.loki import LokiToolConfig, query_loki
+from faultlens.tools.loki import LokiToolConfig, loki_stats_argument_rejection, query_loki
 from faultlens.tools.observation import ObservationAccess, ObservationDenied
-from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.prometheus import PrometheusToolConfig, prometheus_argument_rejection, query_prometheus
 from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
-from faultlens.tools.tempo import TempoToolConfig, observe_tempo
+from faultlens.tempo import MAX_SEARCH_TRACES
+from faultlens.tools.tempo import (
+    TempoToolConfig, observe_tempo, tempo_search_argument_rejection, tempo_trace_argument_rejection,
+)
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+
+
+def _advertised_names(tools: list[dict[str, Any]] | None) -> frozenset[str]:
+    return frozenset(tool["function"]["name"] for tool in tools or ())
 
 
 async def complete_conversation(
     settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    defer_arguments = any(tool["function"]["name"] == SUBMIT_SERVICE_MAPPING for tool in tools or ())
-    return await complete(settings, messages, tools=tools,
-                          defer_tool_arguments=frozenset({SUBMIT_SERVICE_MAPPING}) if defer_arguments else frozenset())
+    return await complete(settings, messages, tools=tools, defer_tool_arguments=_advertised_names(tools))
 
 
 def assemble_claimed_turn(
@@ -147,9 +154,11 @@ def assemble_claimed_turn(
     mapping_tools = frozenset({SUBMIT_SERVICE_MAPPING}) if connections else frozenset()
 
     def prepare_response(response: dict[str, Any], tools: list[dict[str, Any]] | None) -> tuple[dict[str, Any], int]:
-        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=mapping_tools if tools else frozenset())
-        if tools:
-            capability.validate_batch(safe_response)
+        advertised = _advertised_names(tools)
+        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=advertised,
+                                                     tools_allowed=tools != [])
+        if advertised:
+            capability.validate_batch(safe_response, advertised)
         return safe_response, count
 
     def live_evidence(refs: set[EvidenceRef]) -> set[EvidenceRef]:
@@ -186,7 +195,8 @@ def assemble_claimed_turn(
             # Fit optional redacted data after leaving SQL admission, just like
             # transport. Only the local claim/availability check fences task creation.
             view = project_temporary_evidence(settings, request, tools, pending)
-            return await complete(settings, preparer.project_historical_topology(view, tools), tools=tools)
+            view = preparer.project_historical_topology(view, tools)
+            return await complete(settings, project_conversation_dialogue(settings, view, tools), tools=tools)
 
         return send()
 
@@ -194,38 +204,111 @@ def assemble_claimed_turn(
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
                               connections=connections)
 
+    def recovered_body_is_safe(body: Any) -> bool:
+        try:
+            return bool(policy.process(body)[0] == body)
+        except SensitiveFailure:
+            return False
+
+    def reject_prometheus_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = prometheus_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
+    def reject_loki_stats_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = loki_stats_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
+    def reject_tempo_search_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = tempo_search_argument_rejection(registry, arguments, max_traces=settings.tempo_max_traces)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
+    def reject_tempo_trace_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = tempo_trace_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
+    loki_stats_admitted = (loki is not None and settings.allow_egress
+                           and CONVERSATION_TOOLSET.contains("loki_query_stats")
+                           and "loki_query_stats" in registry.names())
+    tempo_available = tempo is not None and settings.allow_egress and 1 <= settings.tempo_max_traces <= MAX_SEARCH_TRACES
+    tempo_search_admitted = (tempo_available and CONVERSATION_TOOLSET.contains("tempo_search")
+                             and "tempo_search" in registry.names())
+    tempo_trace_admitted = (tempo_available and CONVERSATION_TOOLSET.contains("tempo_read_trace")
+                            and "tempo_read_trace" in registry.names())
     recovery = PostgresTurnRecovery(
         pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
         prometheus_connection_id=(settings.prometheus_url
                                   if settings.prometheus_url is not None and settings.allow_egress else None),
+        prometheus_argument_rejection=reject_prometheus_arguments if recovering else None,
+        loki_stats_connection_id=settings.loki_url if loki_stats_admitted else None,
+        loki_stats_argument_rejection=reject_loki_stats_arguments if recovering and loki_stats_admitted else None,
+        tempo_search_connection_id=settings.tempo_url if tempo_search_admitted else None,
+        tempo_search_argument_rejection=reject_tempo_search_arguments if recovering and tempo_search_admitted else None,
+        tempo_trace_connection_id=settings.tempo_url if tempo_trace_admitted else None,
+        tempo_trace_argument_rejection=reject_tempo_trace_arguments if recovering and tempo_trace_admitted else None,
     )
 
     async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
         # No legacy/global fallback and no generic dispatch of the saved tool.
         # The current tool pipeline validates the request and applies the
         # configured observation admission, limits and durable evidence save.
-        if call.name != "prometheus_query":
+        if call.name != "prometheus_query" or prometheus is None or observation is None:
             raise RecoveryRefused
+        context = prometheus.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
         return await execute_tool({"id": call.call_id, "name": "prometheus_query", "arguments": call.arguments,
-                                   "identity": call.identity, "context": call.context})
+                                   "identity": call.identity, "context": context})
+
+    async def replay_loki_stats(call: ToolCall) -> tuple[Any, int]:
+        if call.name != "loki_query_stats" or not loki_stats_admitted or loki is None or observation is None:
+            raise RecoveryRefused
+        context = loki.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
+        return await execute_tool({"id": call.call_id, "name": "loki_query_stats", "arguments": call.arguments,
+                                   "identity": call.identity, "context": context})
+
+    async def replay_tempo(call: ToolCall) -> tuple[Any, int]:
+        admitted = ((call.name == "tempo_search" and tempo_search_admitted)
+                    or (call.name == "tempo_read_trace" and tempo_trace_admitted))
+        if not admitted or tempo is None or observation is None:
+            raise RecoveryRefused
+        context = tempo.context(ObservationAccess(observation.admit, observation.save), retry_transport=False)
+        return await execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments,
+                                   "identity": call.identity, "context": context})
+
+    replays = {}
+    if recovering:
+        if recovery.prometheus_connection_id:
+            replays["prometheus_query"] = replay_prometheus
+        if loki_stats_admitted:
+            replays["loki_query_stats"] = replay_loki_stats
+        if tempo_search_admitted:
+            replays["tempo_search"] = replay_tempo
+        if tempo_trace_admitted:
+            replays["tempo_read_trace"] = replay_tempo
 
     def check_recovered_material(snapshot: RecoverySnapshot) -> bool:
         # Refuse proofs whose saved model-visible material is no longer safe
         # under current deployment rules; rewriting could change call identity.
         assert snapshot.frontier is not None
-        try:
-            for body in (snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)]):
-                if policy.process(body)[0] != body:
-                    return False
-        except SensitiveFailure:
-            return False
-        return True
+        return all(recovered_body_is_safe(body) for body in (
+            snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)],
+        ))
 
     def check_recovery_model_admission(snapshot: RecoverySnapshot) -> None:
         conn = gate.admission_connection
         if conn is None:
             raise RecoveryRefused
         recovery.check_model_admission(conn, snapshot)
+
+    record_recovery = not recovering and (
+        "prometheus_query" in observation_tools or loki_stats_admitted or tempo_search_admitted or tempo_trace_admitted
+    )
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
@@ -245,12 +328,17 @@ def assemble_claimed_turn(
         recovery_count=recovery_count,
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
-        non_investigative_tools=mapping_tools,
-        recovery_frontier=recovery if "prometheus_query" in observation_tools and not recovering else None,
+        non_investigative_tools=mapping_tools | {"ask_user"},
+        recovery_frontier=recovery if record_recovery else None,
         recovery_source=recovery if recovering else None,
-        replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
+        replay_read_only=replays or None,
         check_recovered_material=check_recovered_material if recovering else None,
         check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
         stage_temporary_result=temporary.stage,
+        supplements=PostgresTurnSupplements(
+            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
+            lambda: gate.admission_connection,
+        ) if not recovering else None,
+        prepare_supplement_message=partial(supplement_message, policy),
     )

@@ -105,7 +105,11 @@ def refresh_turn_batch(dsn: str, retention: int, batch: TurnTopologyBatch) -> No
         return
 
     with database.connection() as conn:
-        # Keep derived writes best-effort even while holding the short delivery fence.
+        # A blocked derived relation must not hold the conversation's model,
+        # cancellation, or delivery gate. Take only MVCC-compatible write
+        # locks here, then recheck ownership and evidence before appending.
+        conn.execute("SET LOCAL statement_timeout='3s'")
+        conn.execute("LOCK TABLE turn_topology_batches, topology_observations, service_mapping_versions IN ROW EXCLUSIVE MODE")
         conn.execute("SET LOCAL statement_timeout='1s'")
         conn.execute("SET LOCAL lock_timeout='100ms'")
         owned, investigation_id = _owner(conn, batch)

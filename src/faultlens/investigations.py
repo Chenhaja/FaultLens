@@ -24,6 +24,7 @@ from faultlens.tcp_tls import TCP_TLS_TOOL
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
 from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.loki import LokiAdapter, LokiFailure
+from faultlens.persistence.postgres.legacy_investigation_history import archive_context as archive_context
 from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
 from faultlens.persistence.postgres.turn_evidence_retention import retire_turn_evidence
 from faultlens.persistence.postgres.turn_gate import request_turn_cancel
@@ -71,18 +72,6 @@ def read_context_original(pool: ConnectionPool[Any], investigation_id: UUID, mes
     return {"message_id": message_id, "source": message["role"], "content": content[offset:end],
             "offset": offset, "next_offset": end if end < len(content) else None,
             "complete": end >= len(content), "kind": "original_message"}
-
-
-def archive_context(conn: Any, investigation_id: UUID, messages: list[dict[str, Any]]) -> None:
-    """Keep immutable copies before compacted model context replaces them."""
-    for message in messages:
-        if message.get("role") not in {"user", "assistant"}:
-            continue
-        identity = str(message.get("id") or hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest())
-        conn.execute(
-            "INSERT INTO investigation_context_originals(investigation_id,id,message) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-            (investigation_id, identity, Jsonb(message)),
-        )
 
 
 def pending_supplement_messages(pool: ConnectionPool[Any], investigation_id: UUID) -> list[dict[str, Any]]:
@@ -1023,8 +1012,7 @@ def handoff(
 ) -> dict[str, Any]:
     """Reproduce a pre-cutover queued handoff for historical test fixtures only.
 
-    Do not register this writer as a model tool. Independent HTTP/queue
-    admission uses ``create_independent`` instead.
+    Do not register this writer as a model tool or API route.
 
     Args:
         pool: 当前进程 PostgreSQL 连接池。
@@ -1093,6 +1081,23 @@ def handoff(
             return {"investigation_id": investigation_id, "status": "queued"}
 
 
+def replay_independent_submission(
+    pool: ConnectionPool[Any], request_id: UUID, fingerprint: str,
+) -> dict[str, Any] | None:
+    """Look up a pre-cutover independent submission without admitting work."""
+    with pool.connection() as conn:
+        previous = conn.execute(
+            "SELECT id,request_fingerprint,status FROM investigations "
+            "WHERE request_id=%s AND conversation_id IS NULL AND job_id IS NOT NULL",
+            (request_id,),
+        ).fetchone()
+    if previous is None:
+        return None
+    if previous["request_fingerprint"] != fingerprint:
+        raise HTTPException(409, "调查提交身份已用于不同问题")
+    return {"id": previous["id"], "status": previous["status"]}
+
+
 def create_independent(
     pool: ConnectionPool[Any],
     task: Task[Any, Any, Any],
@@ -1101,7 +1106,9 @@ def create_independent(
     question: str,
     reference_ids: list[UUID] | None = None,
 ) -> dict[str, Any]:
-    """原子创建并入队一项不伪造会话消息的独立调查。
+    """Atomically enqueue an isolated RCAEval case or seed a historical test job.
+
+    This legacy writer must not be called by ordinary HTTP submission paths.
 
     Args:
         pool: 当前进程 PostgreSQL 连接池。

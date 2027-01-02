@@ -6,10 +6,10 @@ import json
 import threading
 import time
 from typing import Any
-from uuid import uuid4
 
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness
 
 
@@ -22,6 +22,7 @@ class LokiFixture:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 owner.calls.append(self.path)
+                owner.authorization_headers.append(self.headers.get("Authorization"))
                 if self.path.startswith("/loki/api/v1/query_range"):
                     payload: Any = {"status": "success", "data": {"resultType": "streams", "result": [{"stream": {"app": "api"}, "values": [["1700000000000000000", "timeout"]]}]}, "warnings": []}
                 elif self.path.startswith("/loki/api/v1/index/stats"):
@@ -48,6 +49,7 @@ class LokiFixture:
                 return
 
         self.calls: list[str] = []
+        self.authorization_headers: list[str | None] = []
         self.payload: dict[str, Any] | None = None
         self.reply: Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]] | None] | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -97,9 +99,7 @@ def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any
         assert capabilities.json()["configured"] is True
         assert capabilities.json()["bounds"]["max_entries"] == 1000
         assert "password" not in capabilities.text and "token" not in capabilities.text
-        response = app.client.post("/api/investigations", json={"question": "查看日志", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "查看日志")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()

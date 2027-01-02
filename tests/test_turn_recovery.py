@@ -8,14 +8,20 @@ from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from procrastinate import App
+from procrastinate.jobs import Status
 from psycopg.types.json import Jsonb
 
-from faultlens import supervisor
+from faultlens import bootstrap, supervisor, worker
+from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn
+from faultlens.config import Settings
 from faultlens.conversations import cancel_turn, create_conversation, history, submit
 from faultlens.harness import TurnInput, recover_turn, run_turn
 from faultlens.investigation_view import investigation_view
@@ -31,11 +37,14 @@ from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tokens import load_tokenizer
 from faultlens.tool_registry import ExecutionMode, build_default_registry
-from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
+from faultlens.recovery import RecoveryCall, RecoveryFrontier, ToolReceipt
+from faultlens.tempo import TempoAdapter
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
 )
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
+from test_loki_http import LokiFixture
+from test_prometheus_http import PrometheusFixture
 
 
 def _request(call_id, name="prometheus_query", args=None):
@@ -189,6 +198,8 @@ def _assembled(pool, claim, tokenizer, complete, *, recovering=False, **override
         prometheus_bearer_token="fixture-observation-token", prometheus_timeout=1,
         prometheus_max_response=2048, prometheus_max_points=20, allow_egress=True,
         allow_insecure_monitoring_http=False, tempo_url=None, loki_url=None,
+        loki_username=None, loki_password=None, loki_bearer_token="fixture-loki-token",
+        loki_timeout=1, loki_max_response=2048, loki_max_entries=20, loki_max_points=20,
     )
 
     def owned(conn, turn_id, attempt_id):
@@ -282,6 +293,58 @@ def test_claimed_turn_recovers_retained_prometheus_result_without_wal_end(delive
     assert delivered_history["messages"][-1]["content"] == "Continued"
 
 
+def test_assembled_replacement_refuses_prometheus_result_changed_by_jsonb(delivery_db, monkeypatch, _local_tokenizer):
+    queries, original_results, replacement_requests = [], [], []
+
+    def upstream(request):
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, content=(
+            b'{"status":"success","data":{"resultType":"vector",'
+            b'"result":[{"metric":{},"value":[1e+20,"42"]}]}}'
+        ))
+
+    _metric_transport(monkeypatch, upstream)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(_request("observed", args=_METRIC_ARGS),
+                              _request("unfinished", args={"mode": "instant", "query": "never-send"}))
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial)
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    wal = turn.tool_wal
+
+    async def interrupted_end(event):
+        if event.kind is ToolWalEventKind.END:
+            original_results.append(event.result)
+            raise _Interrupted
+        await wal(event)
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    observed, = original_results
+    assert observed["status"] == "success" and observed["completeness"] == "complete"
+    assert json.dumps(observed["data"]["data"]["result"][0]["value"]) == '[1e+20, "42"]'
+    evidence_id, = observed["evidence_ids"]
+    assert queries == ["up"]
+
+    async def model(_settings, messages, *, tools):
+        replacement_requests.append(messages)
+        return _response()
+
+    replacement = _replace_owner(delivery_db, original)
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, model, recovering=True)))
+    assert (result.status, result.error_code) == (AgentRunStatus.FAILED, "turn_recovery_unproven")
+    assert replacement_requests == [] and queries == ["up"]
+    saved = _row(delivery_db, "SELECT id, value FROM turn_evidence WHERE turn_id=%s", (original[1],))
+    assert saved["id"] == UUID(evidence_id)
+    # Numeric equality would hide the model-visible change from exponent to integer.
+    assert json.dumps(saved["value"]["data"]["result"][0]["value"]) == '[100000000000000000000, "42"]'
+    delivered, = history(delivery_db, original[0])["turns"]
+    assert (delivered["id"], delivered["status"], delivered["assistant_message_id"]) == (original[1], "failed", None)
+
+
 def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_prometheus_call(
     delivery_db, monkeypatch, _local_tokenizer,
 ):
@@ -343,6 +406,589 @@ def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_promet
                                     "recovery_count": 1, "recovery_frontier": None}
 
 
+@pytest.fixture
+def loopback_loki():
+    upstream = LokiFixture()
+    try:
+        yield upstream
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("replacement_case", [
+    "match", "disconnect", "changed-origin", "egress-denied", "mixed-source-changed-origin",
+    "retired", "retired-during-reread", "changed-sensitive-policy",
+])
+def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_loki_stats_call(
+    delivery_db, _local_tokenizer, loopback_loki, replacement_case,
+):
+    upstream = loopback_loki
+    upstream.payload = {"status": "success", "data": {"entries": 1, "echo": "fixture-loki-token"}}
+    calls = [_request(call, "loki_query_stats", {
+        "query": f'{{app="{call}"}}', "start": "2023-11-14T22:13:20Z",
+        "end": "2023-11-14T22:12:20Z" if call == "rejected" else "2023-11-14T22:14:20Z",
+    }) for call in ("saved", "rejected", "refresh", "bounded")]
+    settings = {"loki_url": upstream.url, "prometheus_url": None}
+    if replacement_case == "mixed-source-changed-origin":
+        # Both tools are configured initially; even the pending sibling must
+        # still have its original connection on the replacement Worker.
+        settings["prometheus_url"] = upstream.url
+        calls[-1] = _request("bounded", args=_METRIC_ARGS)
+    original = _claimed_turn(delivery_db, None, model_turn=0)
+
+    async def initial(_settings, messages, *, tools):
+        return _tool_response(*calls)
+
+    turn = _assembled(delivery_db, original, _local_tokenizer, initial, **settings)
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    recorded = []
+
+    async def interrupted_end(event):
+        # Lose every WAL event and stop after the first real evidence commit.
+        if event.kind is ToolWalEventKind.END:
+            assert event.identity.call_id == "saved"
+            recorded.append(event.result)
+            raise _Interrupted
+
+    turn.tool_wal = interrupted_end
+    with pytest.raises(_Interrupted):
+        asyncio.run(run_turn(turn))
+    saved, = recorded
+    assert saved["status"] == "success" and saved["data"]["data"]["echo"] == "[REDACTED]"
+    assert _row(delivery_db, "SELECT id::text,source,target,connection_id FROM turn_evidence WHERE turn_id=%s",
+                (original[1],)) == {"id": saved["evidence_ids"][0], "source": "loki", "target": "stats",
+                                    "connection_id": upstream.url}
+    assert len(upstream.calls) == 1
+    upstream.payload = None  # The up-to-date fixture response is different from the retained one.
+    if replacement_case == "disconnect":
+        upstream.reply = lambda *_: None
+    elif replacement_case == "changed-origin":
+        # Same loopback endpoint, different configured connection identity.
+        settings["loki_url"] += "/"
+    elif replacement_case == "mixed-source-changed-origin":
+        settings["prometheus_url"] += "/"
+    elif replacement_case == "egress-denied":
+        settings["allow_egress"] = False
+    elif replacement_case == "retired":
+        cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+    elif replacement_case == "retired-during-reread":
+        def retire_saved_evidence(_path, payload):
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+            return 200, payload
+
+        upstream.reply = retire_saved_evidence
+    elif replacement_case == "changed-sensitive-policy":
+        settings["sensitive_fields"] = ("entries",)
+    replacement = _replace_owner(delivery_db, original)
+    requests = []
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        assert {tool["function"]["name"] for tool in tools} == {
+            "ask_user", "read_context_message", "submit_service_mapping", "loki_discover", "loki_query_logs",
+            "loki_query_stats", "loki_read_evidence",
+        }
+        return _response()
+
+    result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, model,
+                                             recovering=True, **settings)))
+    if replacement_case not in {"match", "disconnect"}:
+        assert result.error_code == "turn_recovery_unproven"
+        assert len(upstream.calls) == (2 if replacement_case == "retired-during-reread" else 1)
+        assert requests == []
+        failed, = history(delivery_db, original[0])["turns"]
+        assert (failed["id"], failed["status"], failed["assistant_message_id"]) == (original[1], "failed", None)
+        return
+    assert (result.status, result.model_turn) == (AgentRunStatus.REPORT, 2)
+    assert [(url.path, parse_qs(url.query)) for url in map(urlsplit, upstream.calls)] == [
+        ("/loki/api/v1/index/stats", {"query": [f'{{app="{call}"}}'],
+                                     "start": ["1700000000000000000"], "end": ["1700000060000000000"]})
+        for call in ("saved", "refresh")
+    ]
+    messages, = requests
+    batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
+    assert batch == calls
+    results = [(message["tool_call_id"], json.loads(message["content"]))
+               for message in messages if message["role"] == "tool"]
+    assert [call_id for call_id, _ in results] == ["saved", "rejected", "refresh", "bounded"]
+    assert results[0][1] == saved
+    assert results[1][1] == {"status": "failed", "error_code": "invalid_range", "evidence_ids": [], "requeried": False}
+    refreshed = results[2][1]
+    if replacement_case == "disconnect":
+        assert refreshed == {"status": "failed", "error_code": "loki_http_error", "evidence_ids": [],
+                             "requeried": False, "recovery_observation": "new"}
+    else:
+        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+        assert refreshed["data"]["data"] == {"entries": 1, "streams": 1, "bytes": 7}
+        refreshed_id, = refreshed["evidence_ids"]
+        assert refreshed_id not in saved["evidence_ids"]
+        assert _row(delivery_db, "SELECT conversation_id,turn_id,model_turn,call_id FROM turn_evidence WHERE id=%s",
+                    (UUID(refreshed_id),)) == {"conversation_id": original[0], "turn_id": original[1],
+                                                 "model_turn": 1, "call_id": "refresh"}
+    assert results[3][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+    delivered = history(delivery_db, original[0])
+    assert [record["id"] for record in delivered["turns"]] == [original[1]]
+    assert delivered["messages"][-1]["content"] == "Continued"
+    assert _row(delivery_db, "SELECT attempt_id,worker_run_id,recovery_count,recovery_frontier FROM turns WHERE id=%s",
+                (original[1],)) == {"attempt_id": replacement[2], "worker_run_id": replacement[3],
+                                    "recovery_count": 1, "recovery_frontier": None}
+
+
+@pytest.mark.parametrize("outcome", [
+    "new", "disconnect", "retired", "retired-during-reread", "changed-origin", "changed-policy", "default-limit", "mixed-tools",
+])
+def test_worker_recovers_only_the_proven_first_tempo_search_batch(delivery_db, monkeypatch, _local_tokenizer, outcome):
+    origin = "https://tempo.test"
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture-password",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="fixture-model-key",
+        thinking="disabled", allow_egress=True, origins=(), model_timeout=5,
+        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=8320, token_reserve=32, token_counter=_local_tokenizer,
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
+        tempo_url=origin, tempo_timeout=1, tempo_max_response=2048, tempo_max_traces=2,
+        tempo_bearer_token="fixture-tempo-token",
+    )
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
+    start, end = "2023-11-14T22:13:20Z", "2023-11-14T22:14:20Z"
+    calls = []
+    for name in ("saved", "rejected", "refresh", "bounded"):
+        args = {"query": f'{{ resource.service.name = "{name}" }}', "start": start, "end": end, "limit": 1}
+        if name == "saved":
+            args["start"] = "2023-11-14T22:13:20.25Z"
+            if outcome == "default-limit":
+                del args["limit"]
+        elif name == "rejected":
+            args["limit"] = 3  # Valid JSON schema, invalid under the configured Tempo limit.
+        calls.append(_request(name, "tempo_search", args))
+    if outcome == "mixed-tools":
+        calls[-1] = _request("bounded", "tempo_discover", {"operation": "tags"})
+
+    searches, model_requests, interrupted = [], [], []
+
+    def upstream(request):
+        assert request.url.host == "tempo.test" and request.url.path == "/api/search"
+        searches.append(dict(request.url.params))
+        if len(searches) == 1:
+            return httpx.Response(206, json={"traces": [{"traceID": "retained", "note": "fixture-tempo-token"},
+                                                        {"traceID": "discarded"}]})
+        assert len(searches) == 2, "recovery retried transport or dispatched a second sibling"
+        if outcome == "disconnect":
+            raise httpx.ReadError("fixture disconnect", request=request)
+        if outcome == "retired-during-reread":
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        return httpx.Response(200, json={"traces": [{"traceID": "fresh"}]})
+
+    monkeypatch.setattr("faultlens.tools.tempo.TempoAdapter", partial(TempoAdapter, transport=httpx.MockTransport(upstream)))
+
+    async def model(_settings, messages, *, tools):
+        model_requests.append(messages)
+        assert {schema["function"]["name"] for schema in tools} == {
+            "ask_user", "read_context_message", "submit_service_mapping", "tempo_discover", "tempo_search",
+            "tempo_read_trace", "tempo_read_evidence",
+        }
+        if len(model_requests) == 1:
+            return _tool_response(*calls)
+        assert len(model_requests) == 2
+        return _response()
+
+    monkeypatch.setattr(worker, "complete_conversation", model)
+    assemble = worker.assemble_claimed_turn
+
+    def serial_batch(**kwargs):
+        turn = assemble(**kwargs)
+        # The simulated exit must precede all sibling dispatch.
+        turn.tool_execution_mode = lambda _: ExecutionMode.SERIAL
+        return turn
+
+    monkeypatch.setattr(worker, "assemble_claimed_turn", serial_batch)
+    wal = bootstrap.record_tool_wal
+
+    def interrupt_before_end(pool, event, *, attempt_id):
+        # Lose the entire best-effort WAL for the original batch, not its real evidence commit.
+        if event.kind is ToolWalEventKind.END:
+            assert event.identity.call_id == "saved"
+            interrupted.append((UUID(event.identity.worker_run_id), event.result))
+            raise _Interrupted
+
+    monkeypatch.setattr(bootstrap, "record_tool_wal", interrupt_before_end)
+
+    async def one_queue_job(queue, **_):
+        # Run the production queue task/Worker handler in process. Only native
+        # worker scheduling and process exit are fixtures; real reconciliation follows.
+        queue_worker = await queue.job_manager.register_worker()
+        job = await queue.job_manager.fetch_job(["conversations"], queue_worker)
+        assert job is not None and job.id == job_id
+        await queue.tasks[job.task_name](SimpleNamespace(job=job), **job.task_kwargs)
+        await queue.job_manager.finish_job(job, Status.SUCCEEDED, delete_job=False)
+
+    monkeypatch.setattr(App, "run_worker_async", one_queue_job)
+    queue, task, _ = create_queue(settings)
+    conversation = create_conversation(delivery_db)["id"]
+    accepted = submit(delivery_db, task, conversation, "Inspect the service traces", uuid4(), "fixture")
+    turn_id = accepted["id"]
+    job_id = _row(delivery_db, "SELECT job_id FROM turns WHERE id=%s", (turn_id,))["job_id"]
+
+    async def recover():
+        nonlocal settings
+        with pytest.raises(_Interrupted):
+            await worker.run()
+        (exited, saved), = interrupted
+        assert saved["data"]["data"]["traces"][0] == {"traceID": "retained", "note": "[REDACTED]"}
+        assert saved["warnings"] == [
+            "tempo_partial_response", "tempo_search_range_rounded_outward_to_seconds",
+            "tempo_search_limit_reached_completeness_not_guaranteed",
+        ]
+        assert saved["completeness"] == "partial"
+        assert _row(delivery_db, "SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn_id,)) == {
+            "id": saved["evidence_ids"][0],
+        }
+        assert _row(delivery_db, "SELECT 1 FROM investigation_tool_calls WHERE turn_id=%s", (turn_id,)) is None
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=74 WHERE id=%s", (exited,))
+        await supervisor.reconcile(settings, delivery_db, exited)
+        staged, = history(delivery_db, conversation)["turns"]
+        expect_recovery = outcome in {"new", "disconnect"}
+        untracked = outcome in {"default-limit", "mixed-tools"}
+        assert (staged["id"], staged["status"]) == (turn_id, "failed" if untracked else "queued")
+        if outcome == "retired":
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        elif outcome == "changed-origin":
+            settings = replace(settings, tempo_url=origin + "/")
+        elif outcome == "changed-policy":
+            settings = replace(settings, sensitive_patterns=("^retained$",))
+        monkeypatch.setattr(bootstrap, "record_tool_wal", wal)
+        if staged["status"] == "queued":
+            await worker.run()
+        delivered = history(delivery_db, conversation)
+        final, = delivered["turns"]
+        assert final["id"] == turn_id
+        assert searches[0] == {"query": '{ resource.service.name = "saved" }', "start": "1700000000",
+                               "end": "1700000060", "limit": "2" if outcome == "default-limit" else "1"}
+        if not expect_recovery:
+            assert final["status"] == "failed" and final["assistant_message_id"] is None
+            assert final["error_code"] == ("execution_interrupted" if untracked else "turn_recovery_unproven")
+            assert len(model_requests) == 1
+            assert len(searches) == (2 if outcome == "retired-during-reread" else 1)
+            return
+        assert final["status"] == "handed_off" and final["result_type"] == "report"
+        assert delivered["messages"][-1]["content"] == "Continued"
+        assert searches[1:] == [{"query": '{ resource.service.name = "refresh" }', "start": "1700000000",
+                                 "end": "1700000060", "limit": "1"}]
+        _, messages = model_requests
+        batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
+        assert batch == calls
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in messages if message["role"] == "tool"]
+        assert [call_id for call_id, _ in results] == ["saved", "rejected", "refresh", "bounded"]
+        assert results[0][1] == saved
+        assert results[1][1] == {"status": "failed", "error_code": "trace_limit", "evidence_ids": [], "requeried": False}
+        assert results[3][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        new = results[2][1]
+        assert new["recovery_observation"] == "new"
+        if outcome == "disconnect":
+            assert new == {"status": "failed", "error_code": "tempo_http_error", "evidence_ids": [],
+                           "requeried": False, "recovery_observation": "new"}
+        else:
+            assert new["status"] == "success" and new["data"]["data"]["traces"] == [{"traceID": "fresh"}]
+            assert new["evidence_ids"] != saved["evidence_ids"]
+        owner = _row(delivery_db, "SELECT worker_run_id,recovered_run_id,recovery_count,model_turn,recovery_frontier "
+                                  "FROM turns WHERE id=%s AND job_id=%s", (turn_id, job_id))
+        assert owner.pop("worker_run_id") not in (None, exited)
+        assert owner == {"recovered_run_id": exited, "recovery_count": 1, "model_turn": 2, "recovery_frontier": None}
+        with delivery_db.connection() as conn:
+            rows = conn.execute("SELECT call_id,id::text,source,target FROM turn_evidence "
+                                "WHERE turn_id=%s AND model_turn=1 ORDER BY call_id", (turn_id,)).fetchall()
+        expected = [("saved", saved["evidence_ids"][0])]
+        if outcome == "new":
+            expected.insert(0, ("refresh", new["evidence_ids"][0]))
+        assert rows == [{"call_id": call_id, "id": evidence_id, "source": "tempo", "target": "search"}
+                        for call_id, evidence_id in expected]
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(recover())
+
+
+@pytest.mark.parametrize("outcome", [
+    "fresh", "disconnect", "retired", "retired-during-read", "selection-during-read",
+    "changed-origin", "egress-denied", "changed-policy", "masked-trace-shape", "lossy-jsonb",
+    "changed-target-during-read", "mixed-tools", "later-round",
+])
+def test_worker_recovers_first_tempo_trace_batch_without_wal(delivery_db, monkeypatch, _local_tokenizer, outcome):
+    api_origin, tempo_origin = "http://testserver", "https://tempo.test"
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="fixture", auth_password="fixture-password",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="fixture-model-key",
+        thinking="disabled", allow_egress=True, origins=(api_origin,), model_timeout=5,
+        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=8320, token_reserve=32, token_counter=_local_tokenizer,
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000,
+        tempo_url=tempo_origin, tempo_timeout=1, tempo_max_response=2048, tempo_bearer_token="fixture-tempo-token",
+    )
+    if outcome == "masked-trace-shape":
+        settings = replace(settings, sensitive_fields=("batches",))
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
+    calls = [_request(call_id, "tempo_read_trace", {"trace_id": trace_id}) for call_id, trace_id in (
+        ("saved", "Trace_Original"), ("rejected", "invalid/id"),
+        ("refresh", "Trace_New"), ("bounded", "Trace_New"),
+    )]
+    if outcome == "mixed-tools":
+        calls[-1] = _request("bounded", "tempo_discover", {"operation": "tags"})
+    reads, requests, interrupted = [], [], []
+
+    def change_selection(conn):
+        investigation_id = uuid4()
+        conn.execute(
+            "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,"
+            "request_id,status,model_context) SELECT %s,conversation_id,user_message_id,id,id,"
+            "%s,'running','[]'::jsonb FROM turns WHERE id=%s",
+            (investigation_id, uuid4(), turn_id),
+        )
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (investigation_id, conversation_id))
+
+    def upstream(request):
+        assert request.method == "GET" and request.url.host == "tempo.test" and not request.url.query
+        assert request.headers["Authorization"] == "Bearer fixture-tempo-token"
+        reads.append(request.url.path)
+        if len(reads) == 1:
+            batch = {"note": "fixture-tempo-token"}
+            if outcome == "lossy-jsonb":
+                # jsonb converts this exponent into a decimal integer; loading
+                # it and re-encoding would silently change model-visible JSON.
+                batch["numeric_attribute"] = 1e20
+            return httpx.Response(206, json={"batches": [batch]})
+        assert len(reads) == 2, "recovery retried or dispatched another logical call"
+        if outcome == "disconnect":
+            raise httpx.ReadError("fixture disconnect", request=request)
+        if outcome == "retired-during-read":
+            cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        elif outcome in {"selection-during-read", "changed-target-during-read"}:
+            with delivery_db.connection() as conn:
+                if outcome == "selection-during-read":
+                    change_selection(conn)
+                else:
+                    conn.execute("UPDATE turn_evidence SET target='trace:Other' WHERE turn_id=%s", (turn_id,))
+        return httpx.Response(200, json={"batches": []})
+
+    monkeypatch.setattr("faultlens.tools.tempo.TempoAdapter", partial(TempoAdapter, transport=httpx.MockTransport(upstream)))
+
+    async def model(_settings, messages, *, tools):
+        requests.append(messages)
+        assert "tempo_read_trace" in {schema["function"]["name"] for schema in tools}
+        if outcome == "later-round" and len(requests) == 1:
+            # A deterministic rejection advances the model with no Tempo I/O.
+            return _tool_response(_request("first-round", "tempo_read_trace", {"trace_id": "invalid/id"}))
+        if len(requests) == (2 if outcome == "later-round" else 1):
+            return _tool_response(*calls)
+        assert outcome in {"fresh", "disconnect"} and len(requests) == 2, "unproven recovery reached the model"
+        return _response()
+
+    monkeypatch.setattr(worker, "complete_conversation", model)
+    assemble = worker.assemble_claimed_turn
+
+    def serial_batch(**kwargs):
+        turn = assemble(**kwargs)
+        turn.tool_execution_mode = lambda _: ExecutionMode.SERIAL
+        return turn
+
+    monkeypatch.setattr(worker, "assemble_claimed_turn", serial_batch)
+
+    def interrupt_before_end(_pool, event, *, attempt_id):
+        # Drop all WAL from the exited Worker; its evidence transaction is real.
+        if event.kind is ToolWalEventKind.END and event.identity.call_id != "first-round":
+            assert event.identity.call_id == "saved"
+            interrupted.append((UUID(event.identity.worker_run_id), event.result))
+            raise _Interrupted
+
+    async def one_queue_job(queue, **_):
+        queue_worker = await queue.job_manager.register_worker()
+        job = await queue.job_manager.fetch_job(["conversations"], queue_worker)
+        assert job is not None and job.id == job_id
+        await queue.tasks[job.task_name](SimpleNamespace(job=job), **job.task_kwargs)
+        await queue.job_manager.finish_job(job, Status.SUCCEEDED, delete_job=False)
+
+    monkeypatch.setattr(App, "run_worker_async", one_queue_job)
+
+    with TestClient(create_app(), base_url=api_origin, headers={"Origin": api_origin}) as client:
+        assert client.get("/api/conversations").status_code == 401
+        client.auth = (settings.auth_user, settings.auth_password)
+        created = client.post("/api/conversations")
+        assert created.status_code == 201
+        conversation_id = created.json()["id"]
+        url = f"/api/conversations/{conversation_id}"
+        accepted = client.post(f"{url}/messages", json={"content": "Inspect the service traces", "submission_id": str(uuid4())})
+        assert accepted.status_code == 202
+        turn_id = accepted.json()["id"]
+        job_id = _row(delivery_db, "SELECT job_id FROM turns WHERE id=%s", (turn_id,))["job_id"]
+
+        untracked = outcome in {"mixed-tools", "later-round", "lossy-jsonb"}
+
+        async def recover():
+            nonlocal settings
+            with monkeypatch.context() as outage:
+                outage.setattr(bootstrap, "record_tool_wal", interrupt_before_end)
+                with pytest.raises(_Interrupted):
+                    await worker.run()
+            (exited, saved), = interrupted
+            assert reads == ["/api/traces/Trace_Original"]
+            assert _row(delivery_db, "SELECT 1 FROM investigation_tool_calls WHERE turn_id=%s", (turn_id,)) is None
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=74 WHERE id=%s", (exited,))
+            await supervisor.reconcile(settings, delivery_db, exited)
+            staged, = client.get(url).json()["turns"]
+            assert (staged["id"], staged["status"]) == (turn_id, "failed" if untracked else "queued")
+            if outcome == "retired":
+                cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+            elif outcome == "changed-origin":
+                settings = replace(settings, tempo_url=tempo_origin + "/")
+            elif outcome == "egress-denied":
+                settings = replace(settings, allow_egress=False)
+            elif outcome == "changed-policy":
+                settings = replace(settings, sensitive_fields=("batches",))
+            if not untracked:
+                await worker.run()
+            return saved
+
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            saved = runner.run(recover())
+
+        response = client.get(url)
+        assert response.status_code == 200
+        delivered = response.json()
+        final, = delivered["turns"]
+        assert final["id"] == turn_id
+        second_read = outcome in {"fresh", "disconnect", "retired-during-read", "selection-during-read", "changed-target-during-read"}
+        assert reads == ["/api/traces/Trace_Original"] + (["/api/traces/Trace_New"] if second_read else [])
+        if outcome not in {"fresh", "disconnect"}:
+            assert final["status"] == "failed" and final["assistant_message_id"] is None
+            assert final["error_code"] == ("execution_interrupted" if untracked else "turn_recovery_unproven")
+            assert len(requests) == (2 if outcome == "later-round" else 1)
+            return
+        assert (final["status"], final["result_type"]) == ("handed_off", "report")
+        assert delivered["messages"][-1]["content"] == "Continued"
+        _, messages = requests
+        batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
+        assert batch == calls
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in messages if message["role"] == "tool"]
+        assert [call_id for call_id, _ in results] == ["saved", "rejected", "refresh", "bounded"]
+        assert results[0][1] == saved
+        assert saved["data"]["data"] == {"batches": [{"note": "[REDACTED]"}]}
+        assert saved["completeness"] == "partial" and saved["warnings"] == ["tempo_partial_response"]
+        assert results[1][1] == {"status": "failed", "error_code": "invalid_trace_id", "evidence_ids": [], "requeried": False}
+        fresh = results[2][1]
+        if outcome == "disconnect":
+            assert fresh == {"status": "failed", "error_code": "tempo_http_error", "evidence_ids": [],
+                             "requeried": False, "recovery_observation": "new"}
+        else:
+            assert fresh["status"] == "success" and fresh["recovery_observation"] == "new"
+            assert fresh["data"]["data"] == {"batches": []} and fresh["completeness"] == "empty"
+            assert fresh["evidence_ids"] != saved["evidence_ids"]
+        assert results[3][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        # The authoritative observation still belongs to the original logical
+        # key, and a fresh observation uses its sibling's key in that same batch.
+        with delivery_db.connection() as conn:
+            rows = conn.execute(
+                "SELECT call_id,id::text,model_turn FROM turn_evidence WHERE conversation_id=%s AND turn_id=%s ORDER BY call_id",
+                (conversation_id, turn_id),
+            ).fetchall()
+        expected = [{"call_id": "saved", "id": saved["evidence_ids"][0], "model_turn": 1}]
+        if outcome == "fresh":
+            expected.insert(0, {"call_id": "refresh", "id": fresh["evidence_ids"][0], "model_turn": 1})
+        assert rows == expected
+
+
+@contextmanager
+def _loopback_prometheus():
+    upstream = PrometheusFixture()
+    try:
+        yield upstream
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("rejected_args, replacement_settings", [
+    ({"query": "never-send", "mode": "instant", "unexpected": True}, {}),
+    ({"query": "never-send", "mode": "instant", "at": "not-a-time"}, {}),
+    ({"query": "never-send", "mode": "instant", "unexpected": True},
+     {"sensitive_patterns": ("^invalid_observation_arguments$",)}),
+], ids=["schema", "domain-parse", "rejection-not-safe-under-current-policy"])
+def test_assembled_replacement_does_not_spend_reread_on_a_rejected_prometheus_call(
+    delivery_db, _local_tokenizer, rejected_args, replacement_settings,
+):
+    with _loopback_prometheus() as upstream:
+        calls = (
+            _request("rejected", args=rejected_args),
+            _request("refresh", args={"query": "up", "mode": "instant"}),
+            _request("bounded", args={"query": "process_start_time_seconds", "mode": "instant"}),
+        )
+        rejection = {"status": "failed", "error_code": "invalid_observation_arguments",
+                     "evidence_ids": [], "requeried": False}
+        original = _claimed_turn(delivery_db, None, model_turn=0)
+
+        async def initial(_settings, messages, *, tools):
+            return _tool_response(*calls)
+
+        turn = _assembled(delivery_db, original, _local_tokenizer, initial, prometheus_url=upstream.url)
+        turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+        wal = turn.tool_wal
+
+        async def interrupted_end(event):
+            if event.kind is ToolWalEventKind.END:
+                assert event.identity.call_id == "rejected" and event.result == rejection
+                raise _Interrupted
+            await wal(event)
+
+        turn.tool_wal = interrupted_end
+        with pytest.raises(_Interrupted):
+            asyncio.run(run_turn(turn))
+        assert upstream.calls == []
+
+        replacement = _replace_owner(delivery_db, original)
+        requests = []
+
+        async def model(_settings, messages, *, tools):
+            requests.append(messages)
+            assert tools and {tool["function"]["name"] for tool in tools}.isdisjoint({"tcp_tls_check", "http_health_check"})
+            return _response()
+
+        result = asyncio.run(run_turn(_assembled(
+            delivery_db, replacement, _local_tokenizer, model, recovering=True, prometheus_url=upstream.url,
+            **replacement_settings,
+        )))
+        if replacement_settings:
+            assert result.error_code == "turn_recovery_unproven"
+            assert upstream.calls == requests == []
+            return
+        assert (result.status, result.model_turn) == (AgentRunStatus.REPORT, 2)
+        assert upstream.calls == ["/api/v1/query?query=up"]
+
+        messages, = requests
+        batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
+        assert batch == list(calls)
+        results = [(message["tool_call_id"], json.loads(message["content"]))
+                   for message in messages if message["role"] == "tool"]
+        assert [call_id for call_id, _ in results] == ["rejected", "refresh", "bounded"]
+        assert results[0][1] == rejection
+        refreshed = results[1][1]
+        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
+        evidence_id, = refreshed["evidence_ids"]
+        assert _row(delivery_db, "SELECT conversation_id,turn_id,model_turn,call_id FROM turn_evidence WHERE id=%s",
+                    (UUID(evidence_id),)) == {"conversation_id": original[0], "turn_id": original[1],
+                                               "model_turn": 1, "call_id": "refresh"}
+        assert results[2][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
+        delivered = history(delivery_db, original[0])
+        saved_turn, = delivered["turns"]
+        assert (saved_turn["id"], saved_turn["status"]) == (original[1], "handed_off")
+        assert delivered["messages"][-1]["content"] == "Continued"
+
+
 @pytest.mark.parametrize("replacement_settings", [
     {"allow_egress": False}, {"prometheus_url": "https://different.test"},
     {"prometheus_url": None}, {"sensitive_patterns": ("process_start_time_seconds",)},
@@ -380,7 +1026,7 @@ def test_assembled_replacement_refuses_unusable_proof_without_model_or_source(
     assert after["status"] == "failed" and after["assistant_message_id"] is None
 
 
-@pytest.mark.parametrize("countdown", ["selection", "retirement"])
+@pytest.mark.parametrize("countdown", ["selection", "retirement", "target"])
 def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
     delivery_db, monkeypatch, _local_tokenizer, countdown,
 ):
@@ -415,6 +1061,13 @@ def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
             yield
         if countdown == "retirement":
             cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0)
+        elif countdown == "target":
+            with delivery_db.connection() as conn:
+                changed = conn.execute(
+                    "UPDATE turn_evidence SET target='changed-after-proof' WHERE turn_id=%s AND target='query'",
+                    (original[1],),
+                )
+                assert changed.rowcount == 1
         else:
             with delivery_db.connection() as conn:
                 conn.execute(
@@ -426,7 +1079,7 @@ def test_assembled_replacement_rechecks_proof_at_actual_model_admission(
     monkeypatch.setattr(PostgresTurnRecovery, "begin_continuation", changed_between_admissions)
 
     async def forbidden_model(*args, **kwargs):
-        pytest.fail("a stale selection or retired recovered body reached model admission")
+        pytest.fail("stale recovery proof reached the model")
 
     result = asyncio.run(run_turn(_assembled(delivery_db, replacement, _local_tokenizer, forbidden_model, recovering=True)))
     assert result.error_code == "turn_recovery_unproven" and queries == ["up"]
@@ -728,18 +1381,25 @@ def test_turn_settlement_discards_partial_frontier_not_the_committed_observation
     assert _row(delivery_db, "SELECT count(*) AS n FROM turn_evidence WHERE turn_id=%s", (turn_id,))["n"] == 1
 
 
-def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(delivery_db):
-    reuse, same_args, probe = _request("reuse"), _request("fresh"), _request("probe", "tcp_tls_check", {})
+@pytest.mark.parametrize("probe_name", ["tcp_tls_check", "http_health_check"])
+@pytest.mark.parametrize("wal_state", ["absent", "pending", "running"])
+def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(
+    delivery_db, probe_name, wal_state,
+):
+    reuse, same_args, probe = _request("reuse"), _request("fresh"), _request("probe", probe_name, {})
     messages = [{"role": "user", "content": "Inspect the service"}, _assistant(reuse, same_args, probe)]
     original = _claimed_turn(delivery_db, messages)
-    _start(delivery_db, original, 1, reuse, same_args, probe)
-    # End without Running is still a committed result; Running without End is not.
+    recorded = (reuse, same_args) if wal_state == "absent" else (reuse, same_args, probe)
+    _start(delivery_db, original, 1, *recorded)
+    # A missing WAL row does not establish that the unfinished call never ran.
     _event(delivery_db, original, 1, reuse, ToolWalEventKind.END, {"status": "success", "sample": 41})
-    _event(delivery_db, original, 1, probe, ToolWalEventKind.RUNNING)
+    if wal_state == "running":
+        _event(delivery_db, original, 1, probe, ToolWalEventKind.RUNNING)
     replacement = _replace_owner(delivery_db, original)
     reread_ids = []
 
     async def replay(call):
+        assert call.tool_name == "prometheus_query", "recovery must not replay a probe"
         reread_ids.append(call.call_id)
         return {"status": "success", "sample": 42}
 
@@ -749,12 +1409,15 @@ def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncerta
         saved, fresh, uncertain = [json.loads(message["content"]) for message in messages[2:]]
         assert saved == {"status": "success", "sample": 41}
         assert fresh == {"status": "success", "sample": 42, "recovery_observation": "new"}
-        assert uncertain == {"status": "unknown", "message": UNKNOWN_PROBE_MESSAGE}
+        assert uncertain == {
+            "status": "unknown",
+            "message": "探测结果未知。无法确认此前的探测是否已执行，因此为避免重复副作用，本次未重新发出探测。",
+        }
         return _response()
 
     result, input_ = _recover(
         delivery_db, replacement, model, fixture_proof=(1, messages),
-        replay_read_only={"prometheus_query": replay, "tcp_tls_check": replay},
+        replay_read_only={"prometheus_query": replay, probe_name: replay},
     )
     assert reread_ids == ["fresh"]
     assert input_.run.execution_generation == (str(original[1]), 1)

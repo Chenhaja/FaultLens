@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
@@ -581,6 +582,26 @@ def test_claimed_tempo_rejects_invalid_metadata_or_trace_arguments_without_io(de
     assert _row(delivery_db, "SELECT id FROM turn_evidence WHERE turn_id=%s", (turn.turn_id,)) is None
 
 
+def _assert_public_timeline(detail: dict[str, Any], outcomes: list[tuple[str, str]]) -> None:
+    assert len(detail["tool_calls"]) == len(outcomes)
+    for index, (call, (name, status)) in enumerate(zip(detail["tool_calls"], outcomes, strict=True)):
+        assert call == {"id": str(UUID(call["id"])), "tool_name": name, "model_turn": 1,
+                        "call_index": index, "status": status, "result": {}}
+
+
+def _assert_public_evidence(app: Harness, root: str, detail: dict[str, Any], expected: dict[str, tuple[str, Any]]) -> None:
+    cards = detail["evidence"]
+    assert len(cards) == len(expected)
+    assert {card["id"]: card["target"] for card in cards} == {id_: target for id_, (target, _) in expected.items()}
+    assert app.client.get(f"{root}/evidence").json()["evidence"] == cards
+    for card in cards:
+        assert card["source"] == "tempo" and card["available"] and card["query"] is None and "value" not in card
+        snapshot = app.client.get(f"{root}/evidence/{card['id']}")
+        assert snapshot.status_code == 200
+        assert snapshot.json()["value"]["data"] == expected[card["id"]][1]
+        assert "source" not in snapshot.json()["value"] and "connection_id" not in snapshot.json()
+
+
 @pytest.mark.parametrize("wal_failure", [False, True], ids=["durable-wal", "wal-unavailable"])
 def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(app: Harness, tempo, wal_failure):
     app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
@@ -621,8 +642,7 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert observed["status"] == "success" and observed["data"]["data"]["traces"][0]["private_field"] == "[REDACTED]"
     evidence_id, = observed["evidence_ids"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        # Canonical public history does not expose raw evidence or WAL; verify
-        # storage ownership and content separately on the isolated fixture DB.
+        # Ownership and WAL retain their storage contract separately from the public DTO.
         assert conn.execute("SELECT id::text,value,sensitive_processed FROM turn_evidence "
                             "WHERE turn_id=%s AND call_id='search'", (turn_id,)).fetchall() == [
             (evidence_id, observed["data"], True),
@@ -632,12 +652,170 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
         assert receipts == ([] if wal_failure else [("invalid", "failed", failed), ("search", "completed", observed)])
         if wal_failure:
             assert "tool WAL event persistence failed (start)" in app.log_text()
-    detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
+    detail_url = f"/api/investigations/{turn['investigation_id']}"
+    detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
-    assert detail.json()["evidence"] == [] and detail.json()["tool_calls"] == []
+    _assert_public_timeline(detail.json(), [] if wal_failure else [("tempo_search", "failed"), ("tempo_search", "completed")])
+    _assert_public_evidence(app, detail_url, detail.json(), {evidence_id: ("search", observed["data"]["data"])})
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
     assert tempo.calls == [SEARCH_REQUEST] and len(app.calls) == 2
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["delayed", "delayed-then-failed"])
+def test_worker_publishes_committed_batch_while_topology_write_is_delayed(
+    delivery_db, tempo, topology_tokenizer, monkeypatch, caplog, write_fails,
+):
+    import httpx
+    from fastapi.testclient import TestClient
+    from procrastinate import App
+
+    from faultlens import api, worker
+    from faultlens.config import Settings
+    from test_conversation_http import stream_reply
+
+    origin = "http://testserver"
+    settings = Settings(
+        dsn=delivery_db.conninfo, auth_user="test-user", auth_password="test-password",
+        model_url="http://127.0.0.1:1/v1/chat/completions", model_name="deepseek-flash", model_key="stub-only",
+        thinking="disabled", allow_egress=True, origins=(origin,), model_timeout=5,
+        max_input=2048, max_context=32768, max_response=8192, max_input_tokens=8192,
+        max_output_tokens=128, model_context_tokens=8320, token_reserve=32, token_counter=topology_tokenizer,
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=3600, evidence_retention_max_bytes=1_000_000,
+        report_retention_seconds=3600, report_retention_max_bytes=1_000_000, tempo_url=tempo.url, tempo_timeout=2,
+    )
+    monkeypatch.setattr(Settings, "load", lambda: settings)
+    # Both entrypoints configure process-wide logging; retain pytest's handler here.
+    monkeypatch.setattr(api, "configure_logging", lambda: None)
+    monkeypatch.setattr(worker, "configure_logging", lambda: None)
+    monkeypatch.delenv("FAULTLENS_WORKER_RUN_ID", raising=False)
+    run_worker = App.run_worker_async
+    first_job_done, release_follow_up = asyncio.Event(), asyncio.Event()
+
+    async def run_until_released(queue, **kwargs):
+        options = kwargs | {"wait": False, "install_signal_handlers": False, "listen_notify": False}
+        await run_worker(queue, **options)
+        first_job_done.set()
+        await release_follow_up.wait()
+        # Same live Worker and dispatcher, but a fresh job submission.
+        await run_worker(queue, **options)
+
+    monkeypatch.setattr(App, "run_worker_async", run_until_released)
+    tempo.trace_payload = _trace_with_two_services()
+    private = "SYNTHETIC-TOPOLOGY-WRITE-DETAIL"
+    follow_up = "Read the existing topology without collecting new observations."
+    requests = []
+    waiting_writer = None
+
+    with psycopg.connect(settings.dsn, autocommit=True) as gate:
+        if write_fails:
+            gate.execute(f"""
+                CREATE FUNCTION fixture_reject_topology() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION '{private}'; END $$;
+                CREATE TRIGGER fixture_reject_topology BEFORE INSERT ON topology_observations
+                FOR EACH ROW EXECUTE FUNCTION fixture_reject_topology();
+            """)
+
+        def blocked_writer():
+            return gate.execute(
+                "SELECT pid FROM pg_locks WHERE relation='turn_topology_batches'::regclass AND NOT granted "
+                "AND %s=ANY(pg_blocking_pids(pid))", (gate.info.backend_pid,),
+            ).fetchone()
+
+        async def model_stub(request):
+            nonlocal waiting_writer
+            assert str(request.url) == settings.model_url, "Unexpected outbound request"
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                reply = _tempo_reply(("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
+                                     ("sibling", "tempo_discover", {"operation": "tags"}))
+            elif len(requests) == 2:
+                deadline = monotonic() + 3
+                while (waiting_writer := blocked_writer()) is None and monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                reply = _report_reply()
+            else:
+                assert len(requests) == 3, "Unexpected model request"
+                reply = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": follow_up}}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  stream=httpx.ByteStream(stream_reply(reply)))
+
+        async_client = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+            transport=httpx.MockTransport(model_stub), **kwargs,
+        ))
+
+        with TestClient(api.create_app(), base_url=origin, headers={"Origin": origin}) as client, \
+                asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            client.auth = (settings.auth_user, settings.auth_password)
+            created = client.post("/api/conversations")
+            assert created.status_code == 201, created.text
+            url = f"/api/conversations/{created.json()['id']}"
+            queued = client.post(f"{url}/messages", json={
+                "content": "Inspect the checkout trace and available tags", "submission_id": str(uuid4()),
+            })
+            assert queued.status_code == 202, queued.text
+
+            # Stall only writes to the derived batch relation, not evidence or History reads.
+            with gate.transaction():
+                gate.execute("LOCK TABLE turn_topology_batches IN SHARE MODE")
+                live_worker = runner.get_loop().create_task(worker.run())
+                runner.run(asyncio.wait_for(first_job_done.wait(), timeout=15))
+                assert waiting_writer is not None and blocked_writer() == waiting_writer, (
+                    "The next model and report must complete while the refresh still waits"
+                )
+                history = client.get(url)
+                assert history.status_code == 200, history.text
+                turn, = history.json()["turns"]
+                assert (turn["id"], turn["result_type"]) == (queued.json()["id"], "report")
+                root = f"/api/investigations/{turn['investigation_id']}"
+                detail = client.get(root)
+                assert detail.status_code == 200 and detail.json()["report"] == REPORT
+                _assert_public_timeline(detail.json(), [("tempo_read_trace", "completed"), ("tempo_discover", "completed")])
+                assert len(requests) == 2
+                results = _observations((requests[1]["messages"], None))
+                assert [(call, result["status"]) for call, result in results] == [("trace", "success"), ("sibling", "success")]
+                for (_, observed), target in zip(results, ("trace", "tags"), strict=True):
+                    evidence_id, = observed["evidence_ids"]
+                    snapshot = client.get(f"{root}/evidence/{evidence_id}")
+                    assert snapshot.status_code == 200 and snapshot.json()["target"] == target
+                    assert snapshot.json()["value"]["data"] == observed["data"]["data"]
+            # Give the unblocked background transaction time to finish before the later Turn.
+            deadline = monotonic() + 5
+            while gate.execute("SELECT 1 FROM pg_stat_activity WHERE pid=%s", waiting_writer).fetchone():
+                assert monotonic() < deadline, "Background refresh did not finish after release"
+                sleep(0.01)
+            if write_fails:
+                deadline = monotonic() + 2
+                while not any(getattr(record, "event", None) == "background_topology_refresh_failed"
+                              for record in caplog.records) and monotonic() < deadline:
+                    sleep(0.01)
+            failures = [record for record in caplog.records
+                        if getattr(record, "event", None) == "background_topology_refresh_failed"]
+            if write_fails:
+                failure, = failures
+                assert (failure.turn_id, failure.model_round, failure.error_code) == (turn["id"], 1, "refresh_failed")
+                assert private not in caplog.text
+            else:
+                assert not failures
+            assert client.get(root).json() == detail.json()
+            assert client.get("/api/topology/refreshes", params={"investigation_id": turn["investigation_id"]}).json() == {"refreshes": []}
+            assert client.post(f"{url}/messages", json={
+                "content": follow_up, "submission_id": str(uuid4()),
+            }).status_code == 202
+            release_follow_up.set()
+            runner.run(asyncio.wait_for(live_worker, timeout=15))
+            assert len(requests) == 3
+            topology = runtime_items(requests[2], "historical_topology")
+            if write_fails:
+                assert not topology
+            else:
+                item, = topology
+                relationship, = item["data"]
+                assert item["source"] == "derived_turn_topology" and relationship["scope"] == "unknown"
+                assert relationship["edges"] == [{"caller": "checkout", "callee": "payments"}]
+            assert sorted(tempo.calls) == [("/api/search/tags", {}), ("/api/traces/trace-1", {})]
 
 
 def test_native_worker_topology_write_failure_does_not_interrupt_committed_observation(app: Harness, tempo):
@@ -687,11 +865,15 @@ def test_native_worker_topology_write_failure_does_not_interrupt_committed_obser
         assert conn.execute("SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == [(evidence_id,)]
         assert conn.execute("SELECT count(*) FROM turn_topology_batches").fetchone() == (0,)
         assert conn.execute("SELECT count(*) FROM topology_refresh_evidence").fetchone() == (0,)
-    detail = app.client.get(f"/api/investigations/{turn['investigation_id']}").json()
-    assert detail["report"] == REPORT and detail["evidence"] == [] and detail["tool_calls"] == []
+    detail_url = f"/api/investigations/{turn['investigation_id']}"
+    detail = app.client.get(detail_url).json()
+    assert detail["report"] == REPORT
+    _assert_public_timeline(detail, [("tempo_read_trace", "failed"), ("tempo_read_trace", "completed")])
+    _assert_public_evidence(app, detail_url, detail, {evidence_id: ("trace", sample[1]["data"]["data"])})
+    assert tempo.calls == [("/api/traces/trace-1", {})] and len(app.calls) == 2
 
 
-def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_history(app: Harness, tempo):
+def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_execution(app: Harness, tempo):
     app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
                    FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768",
                    FAULTLENS_MAX_RESPONSE_BYTES="32768")
@@ -734,7 +916,13 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_histo
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
-    assert detail.json()["evidence"] == [] and detail.json()["tool_calls"] == []
+    _assert_public_timeline(detail.json(), [
+        ("tempo_read_trace", "failed"), ("tempo_discover", "completed"), ("tempo_read_trace", "completed"),
+    ])
+    _assert_public_evidence(app, detail_url, detail.json(), {
+        discovery["evidence_ids"][0]: ("tag_values", discovery["data"]["data"]),
+        trace["evidence_ids"][0]: ("trace", trace["data"]["data"]),
+    })
     assert app.history(conversation) == history
     assert app.client.get(detail_url).json() == detail.json()
     assert len(app.calls) == 2 and not app.reply_overflow

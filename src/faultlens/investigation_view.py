@@ -4,10 +4,14 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from psycopg import Connection
 from psycopg_pool import ConnectionPool
 
+from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
 from faultlens.investigation_title import investigation_display_name as _display_name
 from faultlens.persistence.postgres.reference_reports import CANONICAL_ORIGIN_JOIN
+from faultlens.safety import MASK, SensitiveFailure, SensitivePolicy
+from faultlens.tool_registry import INVESTIGATION_TOOLSET
 
 
 def _report_availability(turns: list[dict[str, Any]]) -> tuple[Any, UUID | None, str | None]:
@@ -27,7 +31,9 @@ def _retired_origin_title(turns: list[dict[str, Any]], origin_id: UUID) -> bool:
     return any(turn["id"] == origin_id and turn["report_unavailable_reason"] is not None for turn in turns)
 
 
-def canonical_turn_results(conn: Any, conversation_id: UUID, *, investigation_id: UUID | None = None) -> list[dict[str, Any]]:
+def canonical_turn_results(
+    conn: Connection[dict[str, Any]], conversation_id: UUID, *, investigation_id: UUID | None = None,
+) -> list[dict[str, Any]]:
     """Project only formal delivery fields from linked, conversation-owned Turns."""
     return conn.execute(f"""
         SELECT t.id,it.investigation_id,it.result_type,t.user_message_id,t.assistant_message_id,
@@ -48,7 +54,150 @@ def canonical_turn_results(conn: Any, conversation_id: UUID, *, investigation_id
     """, (conversation_id, investigation_id, investigation_id)).fetchall()
 
 
-def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any] | None:
+# Only source/operation pairs with an existing authenticated observation
+# snapshot contract. Dynamic target suffixes are not part of the public DTO.
+_EVIDENCE_OPERATION = """
+    CASE
+        WHEN e.source='prometheus' AND e.target IN ('query','label_names','series') THEN e.target
+        WHEN e.source='loki' AND e.target IN ('logs','stats','labels') THEN e.target
+        WHEN e.source IN ('prometheus','loki') AND split_part(e.target,':',1)='label_values'
+             AND strpos(e.target,':')>0 THEN 'label_values'
+        WHEN e.source='tempo' AND e.target IN ('search','tags') THEN e.target
+        WHEN e.source='tempo' AND split_part(e.target,':',1) IN ('trace','tag_values')
+             AND strpos(e.target,':')>0 THEN split_part(e.target,':',1)
+    END
+"""
+
+
+def _canonical_evidence_rows(
+    conn: Connection[dict[str, Any]], investigation_id: UUID, retention_seconds: int,
+    evidence_id: UUID | None = None,
+) -> list[dict[str, Any]]:
+    # The inner query identifies exactly the linked evidence. The outer
+    # projection cannot return its body after retirement, even though storage
+    # retains it for internal recovery. Never select raw query or call fields.
+    body = (
+        ", CASE WHEN reason IS NULL THEN data END AS data"
+        ", CASE WHEN reason IS NULL THEN infos END AS infos"
+    ) if evidence_id is not None else ""
+    stored_body = ",e.value->'data' AS data,e.value->'infos' AS infos" if evidence_id is not None else ""
+    return conn.execute(f"""
+        SELECT id,
+               CASE WHEN reason IS NULL THEN source END AS source,
+               CASE WHEN reason IS NULL THEN operation END AS target,
+               CASE WHEN reason IS NULL THEN observed_at END AS observed_at,
+               CASE WHEN reason IS NULL THEN observed_start END AS observed_start,
+               CASE WHEN reason IS NULL THEN observed_end END AS observed_end,
+               CASE WHEN reason IS NULL THEN step_seconds END AS step_seconds,
+               CASE WHEN reason IS NULL THEN query_duration_ms END AS query_duration_ms,
+               COALESCE(retired_at,executed_at) AS executed_at,
+               NULL::text AS query,NULL::text AS unit,
+               CASE WHEN reason IS NULL THEN completeness END AS completeness,
+               CASE WHEN reason IS NULL THEN warnings ELSE '[]'::jsonb END AS warnings,
+               CASE WHEN reason IS NULL THEN sensitive_processed ELSE false END AS sensitive_processed,
+               reason IS NULL AS available,reason AS unavailable_reason {body}
+        FROM (
+            SELECT e.id,e.source,{_EVIDENCE_OPERATION} AS operation,
+                   e.observed_at,e.observed_start,e.observed_end,e.step_seconds,e.query_duration_ms,
+                   e.executed_at,e.completeness,e.warnings,e.sensitive_processed,r.retired_at,
+                   COALESCE(r.reason,CASE WHEN e.executed_at < statement_timestamp()-make_interval(secs => %s)
+                                          THEN 'expired' END) AS reason {stored_body}
+            FROM investigations i
+            {CANONICAL_ORIGIN_JOIN}
+            JOIN investigation_turns it ON it.investigation_id=i.id AND it.conversation_id=i.conversation_id
+            JOIN turn_evidence e ON e.turn_id=it.turn_id AND e.conversation_id=it.conversation_id
+            LEFT JOIN turn_evidence_retired r ON r.id=e.id
+            WHERE i.id=%s AND (%s::uuid IS NULL OR e.id=%s)
+              AND e.value->>'status'='success'
+              AND jsonb_typeof(e.value->'data') IN ('array','object')
+        ) snapshots
+        WHERE operation IS NOT NULL
+        ORDER BY executed_at,id
+    """, (retention_seconds, investigation_id, evidence_id, evidence_id)).fetchall()
+
+
+def _public_evidence_field(policy: SensitivePolicy, name: str, value: Any) -> tuple[Any, int]:
+    # Honor rules for known field names as well as nested payload fields and
+    # strings, without treating the DTO's schema itself as untrusted text.
+    if name in policy.fields:
+        return MASK, 1
+    return policy.process(value)
+
+
+def _evidence_texts(policy: SensitivePolicy, name: str, values: Any) -> tuple[list[str], int]:
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        return [], 0
+    safe, count = _public_evidence_field(policy, name, values)
+    return safe if isinstance(safe, list) else [MASK], count
+
+
+def _canonical_evidence_index(
+    conn: Connection[dict[str, Any]], investigation_id: UUID,
+    retention_seconds: int, policy: SensitivePolicy | None,
+) -> list[dict[str, Any]]:
+    rows = _canonical_evidence_rows(conn, investigation_id, retention_seconds)
+    for row in rows:
+        if row["available"] and policy is not None:
+            try:
+                row["warnings"], count = _evidence_texts(policy, "warnings", row["warnings"])
+            except SensitiveFailure:
+                # The snapshot endpoint fails closed if its current policy
+                # cannot safely process all of the requested body.
+                row["warnings"], count = [], 0
+            row["sensitive_processed"] |= count > 0
+        else:
+            row["warnings"] = []
+    return rows
+
+
+def canonical_evidence_listing(
+    pool: ConnectionPool[Connection[dict[str, Any]]], investigation_id: UUID, *,
+    retention_seconds: int, policy: SensitivePolicy,
+) -> list[dict[str, Any]]:
+    """Project summaries only for a canonical Investigation's linked Turns."""
+    with pool.connection() as conn:
+        return _canonical_evidence_index(conn, investigation_id, retention_seconds, policy)
+
+
+def canonical_evidence_detail(
+    pool: ConnectionPool[Connection[dict[str, Any]]], investigation_id: UUID, evidence_id: UUID, *,
+    retention_seconds: int, policy: SensitivePolicy,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return a public snapshot or a scoped retirement reason; fail closed otherwise."""
+    with pool.connection() as conn:
+        rows = _canonical_evidence_rows(conn, investigation_id, retention_seconds, evidence_id)
+    if not rows:
+        return None, None
+    row, = rows
+    if not row.pop("available"):
+        return None, row["unavailable_reason"]
+    del row["unavailable_reason"]
+    data = row.pop("data")
+    infos = row.pop("infos")
+    try:
+        # The evidence writer persists bounded, processed adapter data, not
+        # an entire WAL outcome. SQL omits other envelope fields such as
+        # Tempo's configured source URL; apply current display rules too.
+        warnings, warning_count = _evidence_texts(policy, "warnings", row["warnings"])
+        value: dict[str, Any] | str
+        if "value" in policy.fields:
+            value, count = MASK, 1
+        else:
+            data, data_count = _public_evidence_field(policy, "data", data)
+            infos, info_count = _evidence_texts(policy, "infos", infos)
+            value, count = {"status": "success", "data": data, "warnings": warnings, "infos": infos,
+                            "duration_ms": row["query_duration_ms"]}, data_count + info_count
+    except SensitiveFailure:
+        return None, None
+    row.update(investigation_id=investigation_id, warnings=warnings, value=value,
+               sensitive_processed=row["sensitive_processed"] or count + warning_count > 0)
+    return row, None
+
+
+def canonical_investigation_detail(
+    pool: ConnectionPool[Connection[dict[str, Any]]], investigation_id: UUID, *,
+    retention_seconds: int = DEFAULT_EVIDENCE_RETENTION_SECONDS, policy: SensitivePolicy | None = None,
+) -> dict[str, Any] | None:
     """Read the canonical public detail without model, checkpoint, or raw artifact payloads."""
     with pool.connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -62,7 +211,20 @@ def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: 
         """, (investigation_id,)).fetchone()
         if investigation is None:
             return None
-        turns = canonical_turn_results(conn, investigation["conversation_id"], investigation_id=investigation_id)
+        conversation_id = investigation["conversation_id"]
+        turns = canonical_turn_results(conn, conversation_id, investigation_id=investigation_id)
+        # WAL can contain model-provided names. Project only known public
+        # tool identifiers and supply an empty result object for existing UI
+        # consumers; never read the stored result or other raw call fields.
+        tool_calls = conn.execute("""
+            SELECT c.id,c.tool_name,c.model_turn,c.call_index,c.status,'{}'::jsonb AS result
+            FROM investigation_turns it
+            JOIN turns t ON t.id=it.turn_id AND t.conversation_id=it.conversation_id
+            JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=t.conversation_id
+            JOIN investigation_tool_calls c ON c.turn_id=t.id AND c.conversation_id=t.conversation_id
+            WHERE it.investigation_id=%s AND it.conversation_id=%s AND c.tool_name=ANY(%s)
+            ORDER BY m.seq,t.attempt_number,t.id,c.model_turn,c.call_index,c.id
+        """, (investigation_id, conversation_id, sorted(INVESTIGATION_TOOLSET.tool_names))).fetchall()
         references = conn.execute("""
             SELECT DISTINCT ON (r.investigation_id) r.investigation_id AS referenced_investigation_id,
                    r.message_id AS source_message_id
@@ -72,7 +234,8 @@ def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: 
             JOIN message_investigation_references r ON r.message_id=m.id AND r.conversation_id=m.conversation_id
             WHERE it.investigation_id=%s AND it.conversation_id=%s AND r.investigation_id<>it.investigation_id
             ORDER BY r.investigation_id,m.seq,m.id
-        """, (investigation_id, investigation["conversation_id"])).fetchall()
+        """, (investigation_id, conversation_id)).fetchall()
+        evidence = _canonical_evidence_index(conn, investigation_id, retention_seconds, policy)
     report, report_id, reason = _report_availability(turns)
     display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
     first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
@@ -84,9 +247,7 @@ def canonical_investigation_detail(pool: ConnectionPool[Any], investigation_id: 
         "display_name": display_name or _display_name(first_body, investigation["source_content"]),
         "report": report, "report_available": report is not None, "report_id": report_id,
         "report_unavailable_reason": reason, "turns": results, "related_investigations": references,
-        # Public tool/evidence projections require separate authorization and
-        # retention contracts. Do not copy raw artifacts from the aggregate.
-        "tool_calls": [], "evidence": [],
+        "tool_calls": tool_calls, "evidence": evidence,
     }
 
 
