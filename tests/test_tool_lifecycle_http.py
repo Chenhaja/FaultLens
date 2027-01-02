@@ -66,7 +66,7 @@ def test_latest_schema_starts_http_and_drains_worker_without_model(app: Harness)
     app.start()
     assert app.client.get("/api/conversations").status_code == 200
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(33,)]
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(35,)]
     drain(app)
     assert app.calls == []
 

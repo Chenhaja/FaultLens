@@ -84,7 +84,7 @@ def _invalid_response(reason: str) -> ModelFailure:
     return ModelFailure("invalid_model_response", diagnostics={"parse_reason": reason})
 
 
-def validate_response(result: Any) -> dict[str, Any]:
+def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str, Any]:
     """验证完整助手正文或结构化工具请求，保留工具调用附带的说明文本。
 
     Args:
@@ -103,7 +103,7 @@ def validate_response(result: Any) -> dict[str, Any]:
         raise _invalid_response("chunk_envelope")
     choice = choices[0]
     message = choice.get("message")
-    if choice.get("finish_reason") not in {"stop", "tool_calls"}:
+    if choice.get("finish_reason") not in ({"stop", "tool_calls"} | ({"length", "max_tokens"} if allow_truncated else set())):
         raise _invalid_response("finish_reason")
     if not isinstance(message, dict):
         raise _invalid_response("message_structure")
@@ -158,7 +158,7 @@ def validate_response(result: Any) -> dict[str, Any]:
     return result
 
 
-async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None, tool_choice: str | dict[str, Any] | None = None, evaluator_budget_final: bool = False, response_capture_path: Path | None = None) -> dict[str, Any]:
+async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None, tool_choice: str | dict[str, Any] | None = None, evaluator_budget_final: bool = False, response_capture_path: Path | None = None, allow_truncated: bool = False) -> dict[str, Any]:
     """向唯一配置的外部模型请求完整正式回答。
 
     Args:
@@ -183,7 +183,7 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     try:
         result = await _request(settings, messages, tools if tools is not None else [], tool_choice=tool_choice,
                                 response_limit=EVALUATOR_FINAL_RESPONSE_BYTES if evaluator_budget_final else None,
-                                response_capture_path=response_capture_path)
+                                response_capture_path=response_capture_path, allow_truncated=allow_truncated)
     except ModelFailure as exc:
         logger.warning("模型调用失败，不自动重试", exc_info=True, extra={
             "event": "model_failed", "error_code": exc.code,
@@ -197,7 +197,7 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     return result
 
 
-def _assemble_stream(raw: bytes) -> dict[str, Any]:
+def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, Any]:
     """还原有界 SSE 完整响应，拒绝截断及不支持的增量协议。"""
     result: dict[str, Any] = {}
     message: dict[str, Any] = {}
@@ -294,12 +294,12 @@ def _assemble_stream(raw: bytes) -> dict[str, Any]:
         elif tool_calls:
             raise _invalid_response("tool_structure")
         result["choices"] = [{"finish_reason": finish, "message": message}]
-        return validate_response(result)
+        return validate_response(result, allow_truncated=allow_truncated)
     except (ValueError, UnicodeError, TypeError, KeyError, RecursionError):
         raise _invalid_response(reason) from None
 
 
-async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None, response_limit: int | None = None, response_capture_path: Path | None = None) -> dict[str, Any]:
+async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None, response_limit: int | None = None, response_capture_path: Path | None = None, allow_truncated: bool = False) -> dict[str, Any]:
     """执行一次受本地 token、字节限额和总 deadline 保护的外部 HTTP 调用。"""
     if not settings.allow_egress:
         raise ModelFailure("egress_denied")
@@ -374,7 +374,7 @@ async def _request(settings: Settings, messages: list[dict[str, Any]], tools: li
                             "response_chunks_observed": chunks,
                         })
                     try:
-                        return _assemble_stream(bytes(buffer))
+                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated)
                     except ModelFailure as exc:
                         if response_capture_path is not None:
                             captured = bytes(buffer[:RESPONSE_CAPTURE_MAX_BYTES])
