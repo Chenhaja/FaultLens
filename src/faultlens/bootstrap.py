@@ -19,8 +19,10 @@ from faultlens.context.manager import protocol_messages
 from faultlens.context.observation_proof import matching_proofs, observation_proof, visible_proofs
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import (
-    ConversationContextPreparerAdapter, fit_optional_service_mappings, project_conversation_dialogue,
+    ConversationContextPreparerAdapter, check_request, fit_optional_service_mappings, project_conversation_dialogue,
+    render_session_summary, with_retry_continuation,
 )
+from faultlens.context.session_compaction import SessionCompaction
 from faultlens.context.turn_trajectory import authorized_history, disambiguate_replay, observation_connection
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
@@ -271,17 +273,30 @@ def assemble_claimed_turn(
         except ObservationDenied:
             raise ModelFailure("observation_not_allowed") from None
 
+    def archive_view(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        messages = disambiguate_replay(messages)
+        if tools == []:
+            messages = project_no_tool_request(messages, distinguish_history=True)
+        return fit_optional_service_mappings(settings, with_retry_continuation(messages), tools)
+
+    async def compact_request(compaction: SessionCompaction, messages, tools, summarize):
+        return await compaction.prepare_request(
+            messages, tools, render_summary=render_session_summary,
+            check=lambda candidate, schemas: check_request(settings, archive_view(candidate, schemas), schemas),
+            summarize=lambda prompt: preparer.summarize_session(prompt, summarize),
+            tool_tokens=settings.token_counter.count_tool_body,
+        )
+
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
         if temporary is None:
-            request = disambiguate_replay(project_history(messages))
+            # Summarization has no conversation envelope, tools, or authority
+            # to add model-visible proof. It uses the same fenced transport.
+            if tools == [] and len(messages) == 1:
+                return complete(settings, messages, tools=[])
 
             async def send_archive_request() -> dict[str, Any]:
                 nonlocal last_visible
-                view = project_no_tool_request(request, distinguish_history=True) if tools == [] else request
-                view = fit_optional_service_mappings(settings, view, tools)
-                view = preparer.project_historical_topology(view, tools)
-                # Last request-shaping boundary: #85 must apply any batch
-                # eviction or body replacement before this call.
+                view = preparer.project_historical_topology(archive_view(messages, tools), tools)
                 visible = visible_proofs(view) if tools else ()
                 response = await complete(settings, protocol_messages(project_conversation_dialogue(settings, view, tools)),
                                           tools=tools)
@@ -352,4 +367,5 @@ def assemble_claimed_turn(
         observation_proof=mapping_proof if archive_tool_history else None,
         observation_connections=observation_tags if archive_tool_history else {},
         project_history=project_history if archive_tool_history else None,
+        compact_request=compact_request if archive_tool_history else None,
     )

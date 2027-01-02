@@ -33,6 +33,34 @@ def test_replayed_assistant_prose_only_comes_from_policy_output(rewrite_content_
     assert assistant["tool_calls"][0]["id"] == result["tool_call_id"]
 
 
+@pytest.mark.parametrize("body,receipt", [
+    pytest.param("[此工具调用的输出已被移除，以便适应上下文窗口。如果仍然需要该输出，请重新调用此工具。]", False, id="placeholder"),
+    pytest.param('{ "status": "unavailable", "call_id": "history-1-1" }', False, id="nonreceipt-json"),
+    pytest.param('{"status":"question","question_id":"scope","call_id":"history-1-1"}', True, id="question-receipt"),
+])
+def test_rekeying_historical_clarification_preserves_pairing_and_nonreceipt_body(body, receipt) -> None:
+    from faultlens.context.turn_trajectory import disambiguate_replay
+
+    def batch(name, content, historical):
+        call = {"id": "history-1-1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+        return [
+            {"role": "assistant", "content": None, "tool_calls": [call], "historical_tool": historical},
+            {"role": "tool", "tool_call_id": call["id"], "content": content, "historical_tool": historical},
+        ]
+
+    messages = [*batch("ask_user", body, True), *batch("lookup", '{"status":"success"}', False)]
+    original = deepcopy(messages)
+    old_call, old_result, current_call, current_result = protocol_messages(disambiguate_replay(messages))
+    old_id = old_call["tool_calls"][0]["id"]
+    assert old_id == old_result["tool_call_id"] != current_result["tool_call_id"]
+    assert current_call["tool_calls"][0]["id"] == current_result["tool_call_id"] == "history-1-1"
+    if receipt:
+        assert json.loads(old_result["content"]) == {"status": "question", "question_id": "scope", "call_id": old_id}
+    else:
+        assert old_result["content"] == body
+    assert messages == original
+
+
 def test_compacting_old_clarification_does_not_leave_an_orphan_tool_result() -> None:
     call = {"id": "history-1-1", "type": "function", "function": {
         "name": "ask_user", "arguments": '{"question":"[Delivered as the assistant message.]"}',
@@ -309,6 +337,66 @@ def test_saved_summary_retires_only_its_source_prefix() -> None:
     assert reused == saved
     assert calls == []
     assert [item["id"] for item in messages] == ["m1", "m2", "m3", "m4", "m5"]
+
+
+@pytest.mark.parametrize("summary_result", ["failed", "too-large", "cancelled"])
+def test_native_compaction_does_not_repeat_the_same_summary_input_within_one_turn(summary_result) -> None:
+    from faultlens.context.session_compaction import SessionCompaction
+    from faultlens.model import ModelFailure
+
+    tools = [{"type": "function"}]
+    history = [
+        {"role": "user", "content": "Old input " * 14, "context_position": (1, -2), "context_old": True},
+        {"role": "assistant", "content": "Old answer " * 14, "context_position": (1, -1), "context_old": True},
+        {"role": "user", "content": "Current input " * 8, "context_position": (2, -2), "context_current": True},
+    ]
+    completed_batch = [
+        {"role": "assistant", "content": "Checking", "tool_calls": [{"id": "new"}]},
+        {"role": "tool", "tool_call_id": "new", "content": '{"status":"success"}'},
+    ]
+    prompts = []
+
+    def check(messages, advertised_tools):
+        if advertised_tools and sum(len(item["content"]) for item in messages) > 400:
+            raise ModelFailure("input_token_limit")
+
+    def render(messages, summary):
+        return [{"role": "system", "content": summary.content}, *messages] if summary else messages
+
+    async def summarize(prompt):
+        prompts.append(prompt)
+        if summary_result == "failed":
+            raise ModelFailure("model_http_error")
+        if summary_result == "cancelled":
+            raise ModelFailure("context_cancelled")
+        return {"choices": [{"message": {"content": "Unusable summary " * 40}}]}
+
+    async def request(compaction, messages):
+        return await compaction.prepare_request(messages, tools, check=check, render_summary=render,
+                                                summarize=summarize, tool_tokens=len)
+
+    async def run():
+        turn = SessionCompaction()
+        if summary_result == "cancelled":
+            with pytest.raises(ModelFailure, match="^context_cancelled$"):
+                await request(turn, history)
+            assert len(prompts) == 1
+            return
+        first = await request(turn, history)
+        assert history[-1] in first
+        second = await request(turn, [*history, *completed_batch])
+        assert second[-2:] == completed_batch
+        assert len(prompts) == 1
+
+        corrected = [{**history[0], "content": "Corrected old input " * 10}, *history[1:]]
+        await request(turn, corrected)
+        assert len(prompts) == 2 and prompts[0] != prompts[1]
+        assert "Corrected old input" in prompts[1][0]["content"]
+
+        await request(SessionCompaction(), history)
+        assert len(prompts) == 3 and prompts[0] == prompts[2]
+
+    asyncio.run(run())
 
 
 def test_model_protocol_projection_excludes_local_message_ids() -> None:

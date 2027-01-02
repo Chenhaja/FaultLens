@@ -1,12 +1,14 @@
 """Model-visible request preparation for the existing conversation path."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from typing import Any, Awaitable, Callable, Protocol
 
 from faultlens.config import Settings
+from faultlens.context.input_note import RETRY_CONTINUATION
 from faultlens.context.manager import prepare_context, protocol_messages
+from faultlens.context.session_compaction import FINAL_STEP, SessionCompaction, SessionSummary
 from faultlens.context.turn_trajectory import scrub_replayed_history
 from faultlens.model import ModelFailure, build_request_payload, validate_response
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory, ConversationSnapshot
@@ -35,6 +37,7 @@ class PreparedConversation:
     summary: dict[str, Any] | None
     sensitive_processed: bool
     has_historical_topology: bool = False
+    compaction: SessionCompaction | None = None
 
 
 class ConversationContextPreparer(Protocol):
@@ -113,7 +116,8 @@ class ConversationContextPreparerAdapter:
         tools = self.tool_schemas()
 
         def request(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            rendered = render_production_request(messages, data=request_data)
+            rendered = render_production_request(messages, data=request_data,
+                                                 append_continuation=not self.archive_tool_history)
             if snapshot is not None:
                 rendered[0] = {"role": "system", "content": snapshot.system_prompt}
             return rendered
@@ -126,13 +130,23 @@ class ConversationContextPreparerAdapter:
             except SensitiveFailure as exc:
                 raise ModelFailure("sensitive_processing_failed") from exc
 
-        safe_messages, summary = await prepare_context(
-            messages, settings=self.settings, generate=summarize_context,
-            saved_summary=history.saved_summary, tools=tools,
-            render_request=lambda candidate: project_conversation_dialogue(self.settings, request(candidate), tools),
-            anchor_message_id=str(running.source_message_id) if running is not None and not self.archive_tool_history else None,
-            preserve_historical_tool_results=self.archive_tool_history,
-        )
+        compaction = None
+        if self.archive_tool_history:
+            safe_messages, summary = messages, None
+            saved = history.saved_summary
+            compaction = SessionCompaction.load(saved, messages, trusted=history.trust_compaction)
+            if compaction.summary is not None:
+                # Reapply policy to derived prose, not private coordinates or digest.
+                safe_content, count = self.policy.process(compaction.summary.content)
+                compaction.summary = replace(compaction.summary, content=safe_content)
+                input_count += count
+        else:
+            safe_messages, summary = await prepare_context(
+                messages, settings=self.settings, generate=summarize_context,
+                saved_summary=history.saved_summary, tools=tools,
+                render_request=lambda candidate: project_conversation_dialogue(self.settings, request(candidate), tools),
+                anchor_message_id=str(running.source_message_id) if running is not None else None,
+            )
         # Keep local trajectory coordinates and proof on the working copy.
         # The transport projects protocol fields only, after all request shaping.
         view = request(safe_messages)
@@ -152,7 +166,17 @@ class ConversationContextPreparerAdapter:
         self._topology, topology_count = (await self._read_historical_topology() if snapshot is None
                                          else self.policy.process(snapshot.topology))
         return PreparedConversation(view, tools, summary, input_count + topology_count > 0,
-                                    has_historical_topology=bool(self._topology))
+                                    has_historical_topology=bool(self._topology), compaction=compaction)
+
+    async def summarize_session(self, prompt: list[dict[str, Any]], summarize: Summarize) -> dict[str, Any]:
+        response = await summarize(prompt)
+        if response is None:
+            raise ModelFailure("context_cancelled")
+        try:
+            safe, _ = self.policy.process(response)
+            return validate_response(safe, tools_allowed=False)
+        except SensitiveFailure as exc:
+            raise ModelFailure("sensitive_processing_failed") from exc
 
     def _with_service_mappings(
         self, view: list[dict[str, Any]], mappings: list[dict[str, Any]], tools: list[dict[str, Any]],
@@ -166,10 +190,29 @@ class ConversationContextPreparerAdapter:
             enriched = [
                 *view[:index], _MAPPING_GUIDANCE, request_context_message([*envelope["items"], item]), *view[index + 1:],
             ]
-            if fits_request(self.settings, enriched, tools):
+            if fits_request(self.settings, with_retry_continuation(enriched) if self.archive_tool_history else enriched, tools):
                 return enriched
             size //= 2
         return view
+
+
+def with_retry_continuation(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # A retry reuses its original user input, so it can end in an earlier
+    # assistant reply once complete tool batches are trimmed or projected out.
+    if messages and messages[-1]["role"] == "assistant" and not messages[-1].get("tool_calls"):
+        return [*messages, {"role": "user", "content": RETRY_CONTINUATION}]
+    return messages
+
+
+def render_session_summary(messages: list[dict[str, Any]], summary: SessionSummary | None) -> list[dict[str, Any]]:
+    if summary is None:
+        return messages
+    index = next(i for i, message in enumerate(messages) if message["role"] != "system")
+    envelope = json.loads(messages[index]["content"])
+    items = [*envelope["items"], runtime_item("conversation_summary", "context_compaction", {
+        "content": summary.content, "through": [summary.through_turn, FINAL_STEP],
+    })]
+    return [*messages[:index], request_context_message(items), *messages[index + 1:]]
 
 
 def project_conversation_dialogue(
@@ -190,16 +233,26 @@ def project_conversation_dialogue(
     ]
 
 
-def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
+def check_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> None:
     payload = build_request_payload(settings, protocol_messages(project_conversation_dialogue(settings, messages, tools)), tools or [])
     try:
+        estimate = settings.token_counter.estimate(payload)
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        return (len(encoded) <= settings.max_context
-                and settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens)
-    except (ValueError, RecursionError):
-        # Optional projections must not replace the model adapter's request
-        # validation or turn a protocol failure into an uncaught exception.
+    except (ValueError, RecursionError) as exc:
+        raise ModelFailure("invalid_model_request") from exc
+    if len(encoded) > settings.max_context:
+        raise ModelFailure("context_limit")
+    if estimate + settings.token_reserve > settings.max_input_tokens:
+        raise ModelFailure("input_token_limit")
+
+
+def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
+    try:
+        check_request(settings, messages, tools)
+    except ModelFailure:
+        # Optional projections must not mask the baseline request's failure.
         return False
+    return True
 
 
 def _project_historical_topology(

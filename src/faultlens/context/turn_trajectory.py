@@ -71,9 +71,10 @@ def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePoli
         message = messages[index]
         index += 1
         if not message.get("historical_tool"):
-            safe, n = policy.process([message])
+            local = {key: message[key] for key in ("context_position", "context_current", "context_old") if key in message}
+            safe, n = policy.process([{key: value for key, value in message.items() if key not in local}])
             count += n
-            view.extend(safe)
+            view.extend({**item, **local} for item in safe)
             continue
         if not message.get("tool_calls"):
             continue  # An orphan result must not be emitted.
@@ -110,9 +111,7 @@ def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePoli
         except (KeyError, TypeError, ValueError, RecursionError):
             continue
         count += n
-        view.append({"role": "assistant", "content": content, "tool_calls": clean_calls,
-                     "historical_tool": True, "id": message["id"],
-                     "historical_turn_seq": message["historical_turn_seq"]})
+        view.append({**message, "content": content, "tool_calls": clean_calls})
         for result in results:
             try:
                 safe_body, n = policy.process([{"content": result["content"]}])
@@ -312,6 +311,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                 result_body = encode_tool_result({**body, "call_id": replay_id})
             batch_results.append({"role": "tool", "tool_call_id": replay_id, "content": result_body,
                                   "id": f"trajectory:{turn_seq}:{result_step}", "historical_tool": True,
+                                  "context_position": (turn_seq, result_step),
                                   "trajectory_position": (turn_id, result_step), "trajectory_round": batch.get("model_turn"),
                                   "observation_proof": result.get("observation_proof"),
                                   "observation_connection": result.get("observation_connection"),
@@ -320,7 +320,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
             next_step = step + 1 + len(calls)
             messages.append({"role": "assistant", "content": content, "tool_calls": batch_calls,
                              "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True,
-                             "historical_turn_seq": turn_seq})
+                             "historical_turn_seq": turn_seq, "context_position": (turn_seq, step)})
             messages.extend(batch_results)
     return messages
 
@@ -347,8 +347,12 @@ def disambiguate_replay(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 candidate, tool = replacements[original]
                 message["tool_call_id"] = candidate
                 if candidate != original and tool == "ask_user":
-                    receipt = json.loads(message["content"])
-                    if isinstance(receipt, dict) and receipt.get("call_id") == original:
+                    try:
+                        receipt = json.loads(message["content"])
+                    except (ValueError, RecursionError):
+                        receipt = None  # The request may carry a plain-text placeholder.
+                    if (isinstance(receipt, dict) and receipt.get("status") == "question"
+                            and receipt.get("call_id") == original):
                         message["content"] = encode_tool_result({**receipt, "call_id": candidate})
         view.append(message)
     return view

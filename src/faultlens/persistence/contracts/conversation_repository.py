@@ -24,6 +24,7 @@ class ConversationHistory:
     saved_summary: dict[str, Any] | None
     referenced_reports: list[dict[str, Any]]
     running_investigation: RunningInvestigationContext | None = None
+    trust_compaction: bool = False
 
 
 @dataclass(frozen=True, slots=True)

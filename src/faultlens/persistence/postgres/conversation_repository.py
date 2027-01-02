@@ -63,7 +63,14 @@ class PostgresConversationRepository:
             )
             turn_boundary = after.turn_seq if incremental and after else 0
             message_boundary = after.message_seq if incremental and after else 0
-            segments = _load_segments(conn, self.conversation_id, turn_boundary, cursor.turn_seq)
+            segments = _load_segments(conn, self.conversation_id, turn_boundary, cursor.turn_seq, native=self.formal_results)
+            if self.formal_results and incremental and any(segment.assistant is not None for segment in segments):
+                # Another Worker delivered while this cache was idle. The hot
+                # prefix may have been released under different compaction;
+                # rebuild both the sources and decisions from this snapshot.
+                incremental = False
+                message_boundary = 0
+                segments = _load_segments(conn, self.conversation_id, 0, cursor.turn_seq, native=True)
             legacy = _load_legacy_messages(conn, self.conversation_id, message_boundary)
             # Display selection is sampled with the admitted Turn, not written into
             # its model history. The compatibility reader still restores old context.
@@ -111,6 +118,7 @@ class PostgresConversationRepository:
         return replace(loaded.context, messages=Session.project(
             loaded.segments, loaded.legacy_messages, loaded.current,
             include_history_transcript=bool(loaded.snapshot and loaded.snapshot.include_history_transcript),
+            native=self.formal_results,
         ))
 
     def _load_turn_context(
@@ -185,14 +193,19 @@ def _message(row: Any) -> dict[str, Any]:
     return {"id": str(row["id"]), "role": row["role"], "content": row["content"]}
 
 
-def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) -> list[TurnSegment]:
+def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int, *, native: bool) -> list[TurnSegment]:
     if before == after + 1:
         return []
-    rows = conn.execute("""
+    # Stale Investigation delivery explicitly rejected the provisional result.
+    # Ordinary admitted failures (including 503) retain the original input.
+    eligible = "(t.status IN ('succeeded','handed_off') OR (t.status='failed' " \
+               "AND t.error_code IS DISTINCT FROM 'execution_interrupted'" + (
+                   " AND t.error_code IS DISTINCT FROM 'investigation_context_stale'" if native else ""
+               ) + "))"
+    rows = conn.execute(f"""
         SELECT t.turn_seq,um.id AS user_id,um.seq AS user_seq,um.content AS user_content,t.id AS turn_id,
                t.input_note,CASE WHEN retired.report_id IS NULL THEN t.tool_trajectory END AS tool_trajectory,
-               (t.status IN ('succeeded','handed_off') OR
-                (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted')) AS include_user,
+               {eligible} AS include_user,
                CASE WHEN retired.report_id IS NULL THEN am.id END AS assistant_id,
                am.content AS assistant_content,am.seq AS assistant_seq
         FROM turns t
@@ -201,9 +214,7 @@ def _load_segments(conn: Any, conversation_id: UUID, after: int, before: int) ->
         LEFT JOIN canonical_report_retirements retired ON retired.conversation_id=t.conversation_id
             AND retired.report_id=t.assistant_message_id
         WHERE t.conversation_id=%s AND t.turn_seq>%s AND t.turn_seq<%s
-          AND (t.status IN ('succeeded','handed_off') OR
-               (t.status='failed' AND t.error_code IS DISTINCT FROM 'execution_interrupted') OR
-               t.input_note IS NOT NULL)
+          AND ({eligible} OR t.input_note IS NOT NULL)
         ORDER BY t.turn_seq
     """, (conversation_id, after, before)).fetchall()
     return [TurnSegment(
@@ -407,14 +418,15 @@ def _deliver_turn(
                     )
                     return None
 
-            if summary is not None and result.status is not AgentRunStatus.FAILED:
+            assistant_body = result.failure_notice or content
+            if summary is not None and (result.status is not AgentRunStatus.FAILED
+                                        or (formal_results and result.failure_notice)):
                 conn.execute(
                     "UPDATE conversations SET context_summary=%s WHERE id=%s",
                     (Jsonb(summary), conversation_id),
                 )
 
             assistant_id: UUID | None = None
-            assistant_body = result.failure_notice or content
             if assistant_body:
                 assistant_id = uuid4()
                 conn.execute(
