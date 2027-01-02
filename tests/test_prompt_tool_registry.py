@@ -125,7 +125,7 @@ def test_report_repair_uses_stable_layers_and_preserves_assistant_reply():
     assert json.loads(messages[2]["content"])["items"] == [missing_report_event()]
     assert messages[3] == assistant
     assert json.loads(messages[4]["content"]) == {"type": "faultlens_continuation"}
-    assert [tool["function"]["name"] for tool in narrow_toolset_for_report(tools)] == ["submit_report"]
+    assert narrow_toolset_for_report(tools) == []
     assert [tool["function"]["name"] for tool in tools] == ["query", "submit_report"]
 
 
@@ -304,7 +304,7 @@ def test_owning_domains_publish_schemas_and_real_execution_entries():
     expected = {
         investigations: {
             "create_investigation": (investigations.CREATE_INVESTIGATION_TOOL, investigations.handoff),
-            "ask_user": (investigations.ASK_USER_TOOL, investigations.wait_for_user),
+            "ask_user": (investigations.ASK_USER_TOOL, investigations.ask_user_receipt),
             "submit_report": (investigations.SUBMIT_REPORT_TOOL, investigations.complete),
             "read_context_message": (READ_CONTEXT_TOOL, investigations.read_context_original),
             **{item["function"]["name"]: (item, investigations.execute_prometheus_tool)

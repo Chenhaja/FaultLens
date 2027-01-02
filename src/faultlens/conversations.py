@@ -82,7 +82,7 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         latest_turn = turns[-1]["id"] if turns else None
         for turn in turns:
             turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
-        active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE conversation_id=%s AND status IN ('queued','running','waiting_user','recovering','cancelling')", (conversation_id,)).fetchone()
+        active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE id=(SELECT active_investigation_id FROM conversations WHERE id=%s)", (conversation_id,)).fetchone()
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "active_investigation": active_investigation, "cursor": cursor(scope)}
 
 
@@ -223,7 +223,9 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                 if receipt["fingerprint"] != fingerprint:
                     raise HTTPException(409, "提交身份已用于不同内容或操作")
                 return {"status": "pending_supplement", "user_message_id": receipt["user_message_id"], "investigation_id": receipt["investigation_id"]}
-            investigation = conn.execute("SELECT id,status,waiting_question,model_context FROM investigations WHERE conversation_id=%s AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE", (conversation_id,)).fetchone()
+            active_id = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,)).fetchone()
+            selected = conn.execute("SELECT id,status,waiting_question,model_context FROM investigations WHERE id=%s FOR UPDATE", (active_id["active_investigation_id"],)).fetchone() if active_id and active_id["active_investigation_id"] else None
+            investigation = selected if selected is not None and selected["status"] == "running" else None
             if investigation_id is not None and (investigation is None or investigation["id"] != investigation_id):
                 raise HTTPException(409, "原调查已不可接纳此回答；输入未发送，请保留草稿")
             if question_id is not None and investigation_id is None:
