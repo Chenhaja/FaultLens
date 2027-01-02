@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -39,6 +39,7 @@ class PostgresTurnGate:
     attempt_id: UUID
     worker_run_id: UUID
     owned: Callable[[Any, str, UUID], dict[str, Any] | None]
+    admission_connection: Any = field(default=None, init=False, repr=False)
 
     @contextmanager
     def admit_model(self) -> Iterator[bool]:
@@ -59,7 +60,11 @@ class PostgresTurnGate:
                 return
             if turn["status"] != "running":
                 raise RuntimeError("处理不再允许模型调用")
-            yield True
+            self.admission_connection = conn
+            try:
+                yield True
+            finally:
+                self.admission_connection = None
 
     @contextmanager
     def watch(self) -> Iterator[str]:

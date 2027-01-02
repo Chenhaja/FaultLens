@@ -20,13 +20,14 @@ class ObservationSnapshot:
     source: str
     target: str
     connection_id: str
-    query: str
+    query: str | None
     start: datetime | None
     end: datetime | None
     result: dict[str, Any]
     sensitive_processed: bool
     observed_at: datetime | None = None
     step_seconds: float | None = None
+    recovery_arguments: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,6 +6,7 @@ from enum import Enum
 import json
 from contextlib import AbstractContextManager
 from typing import Any, Awaitable, Callable, Mapping, Protocol
+from uuid import UUID
 
 
 UNKNOWN_PROBE_MESSAGE = "探测结果未知。无法确认此前的探测是否已执行，因此为避免重复副作用，本次未重新发出探测。"
@@ -49,6 +50,9 @@ class RecoveryFrontier:
     model_turn: int
     messages: list[dict[str, Any]]
     turn_start: int
+    proof_id: UUID | None = None
+    selected_investigation_id: UUID | None = None
+    sensitive_processed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +87,27 @@ class RecoverySnapshot:
     frontier: RecoveryFrontier | None = None
 
 
+class RecoveryFrontierWriter(Protocol):
+    """Optional authority for normal execution, independent of Tool WAL.
+
+    Recording failure can leave a batch unrecoverable. Before any new model
+    request, invalidation of an existing proof must commit or work must stop.
+    """
+
+    async def record(self, model_turn: int, messages: list[dict[str, Any]],
+                     selected_investigation_id: UUID | None, sensitive_processed: bool) -> bool: ...
+
+    async def invalidate(self) -> None: ...
+
+
 class RecoverySource(Protocol):
     async def load(self) -> RecoverySnapshot: ...
 
     def admit(self, claim: RecoveryClaim) -> AbstractContextManager[None]: ...
+
+    def begin_continuation(self, snapshot: RecoverySnapshot) -> AbstractContextManager[None]: ...
+
+    def admit_model(self, snapshot: RecoverySnapshot) -> AbstractContextManager[None]: ...
 
 
 # This is an integration's authorized one-shot recovery operation, not the
@@ -148,7 +169,7 @@ def _frontier_calls(frontier: RecoveryFrontier) -> tuple[int, list[RecoveryCall]
     saved: dict[str, Any] = {}
     for message in messages[index + 1:]:
         call_id, content = message.get("tool_call_id"), message.get("content")
-        if not isinstance(call_id, str) or call_id not in ids or call_id in saved or not isinstance(content, str):
+        if (len(saved) >= len(calls) or call_id != calls[len(saved)].call_id or not isinstance(content, str)):
             raise RecoveryRefused
         saved[call_id] = json.loads(content)
         encode_result(saved[call_id])
@@ -169,7 +190,8 @@ def _frontier_receipts(
         if call.model_turn > frontier.model_turn or call.call_id in matched or call.call_id not in expected:
             raise RecoveryRefused
         index, requested = expected[call.call_id]
-        if ((wal and index != receipt.call_index) or requested.tool_name != call.tool_name
+        if (((wal or receipt.call_index is not None) and index != receipt.call_index)
+                or requested.tool_name != call.tool_name
                 or _arguments(requested.arguments) != _arguments(call.arguments)):
             raise RecoveryRefused
         if receipt.state not in {"pending", "running", "completed", "failed", "unknown"}:
@@ -195,6 +217,13 @@ def plan_recovery(
         if call.tool_name in {"ask_user", "create_investigation"}:
             raise RecoveryRefused
         probe = call.tool_name in _ACTIVE_PROBES
+        if frontier.proof_id is not None:
+            wal_receipt = wal.get(call.call_id)
+            if (wal_receipt is not None and wal_receipt.state == "completed"
+                    and isinstance(wal_receipt.result, dict) and wal_receipt.result.get("status") == "success"
+                    and call.call_id not in domain):
+                # A dangling WAL result must not supply a retained observation.
+                raise RecoveryRefused
         terminal = [receipt for table in (domain, wal)
                     if (receipt := table.get(call.call_id)) is not None
                     and receipt.state in {"completed", "failed", "unknown"}

@@ -144,7 +144,7 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert history["messages"][-1]["content"] == report
         assert len(app.calls) == 2 and not app.reply_overflow
         assert {item["function"]["name"] for item in app.calls[0]["body"]["tools"]} == {
-            "ask_user", "read_context_message", "prometheus_query",
+            "ask_user", "read_context_message", "prometheus_query", "prometheus_read_evidence",
         }
         failed_call, metric_call = [m for m in app.calls[1]["body"]["messages"] if m["role"] == "tool"]
         assert [failed_call["tool_call_id"], metric_call["tool_call_id"]] == ["invalid-metric", "metric-one"]

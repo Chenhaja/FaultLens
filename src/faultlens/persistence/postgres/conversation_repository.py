@@ -51,9 +51,12 @@ class PostgresConversationRepository:
                     SELECT 1 FROM canonical_report_retirements retired WHERE retired.conversation_id=c.id
                     AND ((c.context_summary->'source_message_ids') ? retired.report_id::text
                          OR c.context_summary->>'retired_through_message_id'=retired.report_id::text)
-                ) THEN NULL ELSE c.context_summary END AS context_summary
+                ) THEN NULL ELSE c.context_summary END AS context_summary,
+                EXISTS (SELECT 1 FROM turns t WHERE t.conversation_id=c.id AND t.id=%s
+                        AND t.attempt_id=%s AND t.worker_run_id=%s AND t.status='running'
+                        AND t.recovery_frontier IS NULL) AS recovery_frontier_absent
                 FROM conversations c WHERE c.id=%s
-            """, (self.conversation_id,)).fetchone()
+            """, (self.turn_id, self.attempt_id, self.worker_run_id, self.conversation_id)).fetchone()
             if summary is None:
                 raise RuntimeError("处理所属会话缺失")
             referenced = conn.execute(f"""
@@ -79,6 +82,7 @@ class PostgresConversationRepository:
                 "completeness": row["completeness"],
                 "observed_at": row["observed_at"].isoformat() if row["observed_at"] else None,
             } for row in evidence]) if running is not None else None,
+            recovery_frontier_absent=summary["recovery_frontier_absent"],
         )
 
     async def deliver(

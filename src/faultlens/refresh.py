@@ -6,13 +6,16 @@ it neither repeats observations nor invents an environment from a question.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import re
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 from uuid import UUID, uuid4
 
+from psycopg import connect
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from faultlens.loki import LokiAdapter, LokiFailure
@@ -26,6 +29,37 @@ Source = Literal["tempo", "prometheus", "loki"]
 SOURCES = ("tempo", "prometheus", "loki")
 MAX_ITEMS = 25
 MAX_ACQUIRED = 32
+_LEGACY_REFRESH_STATES = {"running", "waiting_user", "completed_conclusive", "completed_inconclusive"}
+
+
+@dataclass(frozen=True)
+class LegacyObservationBatch:
+    """Identity of an observation batch, not an authority to acquire new material."""
+
+    investigation_id: UUID
+    job_id: int
+    worker_run_id: UUID
+    model_round: int
+    acquisitions: tuple[tuple[Source, str], ...]
+
+    @property
+    def operation_key(self) -> str:
+        # Keep the original idempotency identity, including model order.
+        return json.dumps([[self.model_round, call_id] for _, call_id in self.acquisitions])
+
+    def require_owner(self, conn: Any, *, lock: bool = False) -> None:
+        # The owned batch checkpoint advances model_round. Legacy completion
+        # commits the report and terminal status atomically without clearing its
+        # job/worker identity; cancel and recovery serialize on the same row.
+        suffix = " FOR UPDATE OF i FOR SHARE OF w" if lock else ""
+        state = conn.execute(
+            "SELECT i.status FROM investigations i JOIN worker_runs w ON w.id=i.worker_run_id "
+            "WHERE i.id=%s AND i.job_id=%s AND i.worker_run_id=%s AND i.model_round>%s "
+            "AND w.exited_at IS NULL AND w.reconciled_at IS NULL" + suffix,
+            (self.investigation_id, self.job_id, self.worker_run_id, self.model_round),
+        ).fetchone()
+        if state is None or state["status"] not in _LEGACY_REFRESH_STATES:
+            raise ValueError("saved batch no longer has an eligible legacy owner")
 
 
 @dataclass(frozen=True)
@@ -45,14 +79,14 @@ def _text(value: Any, name: str, maximum: int) -> None:
 
 
 def _validate(request: RefreshRequest, acquired: list[dict[str, Any]] | None) -> None:
-    if request.trigger not in {"manual", "scheduled", "investigation"}:
+    if request.trigger not in ({"manual", "scheduled"} if acquired is None else {"investigation"}):
         raise ValueError("invalid refresh trigger")
     if not request.sources or len(request.sources) > 3 or len(set(request.sources)) != len(request.sources) or any(source not in SOURCES for source in request.sources):
         raise ValueError("one to three distinct supported sources required")
     if isinstance(request.limit, bool) or not isinstance(request.limit, int) or not 1 <= request.limit <= MAX_ITEMS:
         raise ValueError("refresh item limit exceeded")
     if acquired is not None:
-        if request.trigger != "investigation" or not 1 <= len(acquired) <= MAX_ACQUIRED:
+        if not 1 <= len(acquired) <= MAX_ACQUIRED:
             raise ValueError("bounded investigation acquisitions required")
         if any(not isinstance(item, dict) or set(item) != {"source", "call_id", "model_round"}
                or item["source"] not in request.sources or not isinstance(item["call_id"], str)
@@ -161,12 +195,15 @@ def _collect(settings: Any, policy: SensitivePolicy, request: RefreshRequest, so
 
 
 def _acquired(pool: Any, settings: Any, policy: SensitivePolicy, request: RefreshRequest,
-              acquisitions: list[dict[str, Any]], investigation_id: UUID) -> list[dict[str, Any]]:
+              acquisitions: list[dict[str, Any]], investigation_id: UUID,
+              *, batch: LegacyObservationBatch | None = None) -> list[dict[str, Any]]:
     outcomes = {source: dict(source=source, connection_id=getattr(settings, source + "_url"), items=[], errors=[] if getattr(settings, source + "_url") else ["source_not_configured"], status=None if getattr(settings, source + "_url") else "unavailable") for source in request.sources}
     for outcome in outcomes.values():
         if outcome["status"] is None:
             outcome["errors"].append("no_acquisition")
     with pool.connection() as conn:
+        if batch is not None:
+            batch.require_owner(conn)
         for acquisition in acquisitions:
             source = acquisition["source"]
             if source not in outcomes:
@@ -180,10 +217,15 @@ def _acquired(pool: Any, settings: Any, policy: SensitivePolicy, request: Refres
             # Read the authoritative saved call, not Agent-supplied payloads or edges.
             call = conn.execute("SELECT id,tool_name,status,result,arguments FROM investigation_tool_calls WHERE investigation_id=%s AND model_round=%s AND call_id=%s",
                                 (investigation_id, acquisition["model_round"], acquisition["call_id"])).fetchone()
-            if call is None or not isinstance(call["tool_name"], str) or not call["tool_name"].startswith(source + "_"):
+            if (call is None or not isinstance(call["tool_name"], str)
+                    or not call["tool_name"].startswith(source + "_")
+                    or call["tool_name"].endswith("_read_evidence")):
                 raise ValueError("refresh requires owned source tool evidence")
-            if call["status"] != "succeeded" or call["result"].get("status") != "success":
-                outcome["errors"].append(call["result"].get("error_code", "observation_failed"))
+            result = call["result"]
+            if result.get("returned_after_cancel") or result.get("used_for_analysis") is False or result.get("status") == "cancelled":
+                raise ValueError("refresh cannot use an observation excluded by cancellation")
+            if call["status"] != "succeeded" or result.get("status") != "success":
+                outcome["errors"].append(result.get("error_code", "observation_failed"))
                 continue
             rows = conn.execute(
                 "SELECT * FROM investigation_evidence WHERE investigation_id=%s AND tool_call_id=%s AND source=%s ORDER BY id LIMIT %s",
@@ -192,6 +234,9 @@ def _acquired(pool: Any, settings: Any, policy: SensitivePolicy, request: Refres
             if not rows:
                 outcome["errors"].append("saved_evidence_unavailable")
             for row in rows:
+                if row["connection_id"] is None or row["connection_id"] != outcome["connection_id"]:
+                    outcome["errors"].append("connection_no_longer_authorized")
+                    continue
                 kind = "trace" if call["tool_name"] == "tempo_read_trace" else "series" if call["tool_name"] == "prometheus_discover" and row["target"] == "series" else "logs" if call["tool_name"] == "loki_query_logs" else "other"
                 start, end = row["observed_start"], row["observed_end"]
                 if (start is None or end is None) and source == "tempo" and kind == "trace":
@@ -209,12 +254,12 @@ def _acquired(pool: Any, settings: Any, policy: SensitivePolicy, request: Refres
                         or end <= start or (end - start).total_seconds() > 86400):
                     outcome["errors"].append("observation_window_unavailable_or_unbounded")
                     continue
-                if row["connection_id"] is None or row["connection_id"] != outcome["connection_id"]:
-                    outcome["errors"].append("connection_no_longer_authorized")
+                try:
+                    item = _snapshot(policy, row["value"], kind=kind, query=row["query"], target=row["target"],
+                                     start=start, end=end, investigation_evidence_id=row["id"])
+                except (SensitiveFailure, ValueError, TypeError, KeyError) as exc:
+                    outcome["errors"].append(_error(exc))
                     continue
-                item = _snapshot(policy, row["value"], kind=kind, query=row["query"], target=row["target"],
-                                 start=start, end=end, investigation_evidence_id=row["id"])
-                item["id"] = uuid4()
                 item["completeness"] = row["completeness"]
                 item["warnings"] = list(dict.fromkeys([*item["warnings"], *row["warnings"]]))
                 outcome["items"].append(item)
@@ -285,8 +330,44 @@ def _parse(item: dict[str, Any], source: str, request: RefreshRequest) -> None:
                               and (request.target is None or service == request.target))[:request.limit]
 
 
+def _keep_available_evidence(conn: Any, batch: LegacyObservationBatch, outcomes: list[dict[str, Any]]) -> None:
+    # Retention may have removed snapshots during parsing. Lock only their IDs
+    # through append; do not create a new retained copy from retired evidence.
+    ids = [item["investigation_evidence_id"] for outcome in outcomes for item in outcome["items"]]
+    if not ids:
+        return
+    available = {row["id"] for row in conn.execute(
+        "SELECT id FROM investigation_evidence WHERE investigation_id=%s AND id=ANY(%s) FOR KEY SHARE",
+        (batch.investigation_id, ids),
+    ).fetchall()}
+    for outcome in outcomes:
+        items = outcome["items"]
+        outcome["items"] = [item for item in items if item["investigation_evidence_id"] in available]
+        if len(items) != len(outcome["items"]):
+            outcome["errors"].append("saved_evidence_unavailable")
+
+
+def _summarize(outcomes: list[dict[str, Any]], run_id: UUID) -> dict[str, Any]:
+    for outcome in outcomes:
+        parsed = outcome["items"]
+        incomplete = any(item["completeness"] not in {"complete", "empty"} or item["warnings"] for item in parsed)
+        errors = list(dict.fromkeys(outcome["errors"]))
+        if incomplete and "incomplete_observation" not in errors:
+            errors.append("incomplete_observation")
+        outcome["error"] = ";".join(errors)[:1000] if errors else None
+        outcome["status"] = outcome.get("status") or (("partial" if parsed else "failed") if errors else "succeeded")
+    states = [outcome["status"] for outcome in outcomes]
+    status = "succeeded" if all(state == "succeeded" for state in states) else "partial" if any(outcome["items"] or outcome["status"] == "succeeded" for outcome in outcomes) else "failed"
+    return {"id": str(run_id), "status": status, "sources": {outcome["source"]: {
+        "status": outcome["status"], "error": outcome["error"],
+        "evidence_ids": [str(item["id"]) for item in outcome["items"]],
+        "observations": sum("edges" in item for item in outcome["items"]),
+        "mappings": sum(len(item["services"]) for item in outcome["items"]),
+    } for outcome in outcomes}}
+
+
 def _append(pool: Any, request: RefreshRequest, outcomes: list[dict[str, Any]], *,
-            investigation_id: UUID | None, operation_key: str | None) -> dict[str, Any]:
+            batch: LegacyObservationBatch | None = None) -> dict[str, Any]:
     run_id = uuid4()
     for outcome in outcomes:
         parsed = []
@@ -297,32 +378,23 @@ def _append(pool: Any, request: RefreshRequest, outcomes: list[dict[str, Any]], 
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
                 outcome["errors"].append(_error(exc))
         outcome["items"] = parsed
-        incomplete = any(item["completeness"] not in {"complete", "empty"} or item["warnings"] for item in parsed)
-        errors = list(dict.fromkeys(outcome["errors"]))
-        if incomplete and "incomplete_observation" not in errors:
-            errors.append("incomplete_observation")
-        outcome["error"] = ";".join(errors)[:1000] if errors else None
-        outcome["status"] = outcome.get("status") or (("partial" if parsed else "failed") if errors else "succeeded")
-    states = [outcome["status"] for outcome in outcomes]
-    status = "succeeded" if all(state == "succeeded" for state in states) else "partial" if any(outcome["items"] or outcome["status"] == "succeeded" for outcome in outcomes) else "failed"
-    result = {"id": str(run_id), "status": status, "sources": {outcome["source"]: {
-        "status": outcome["status"], "error": outcome["error"],
-        "evidence_ids": [str(item["id"]) for item in outcome["items"]],
-        "observations": sum("edges" in item for item in outcome["items"]),
-        "mappings": sum(len(item["services"]) for item in outcome["items"]),
-    } for outcome in outcomes}}
+    investigation_id = batch.investigation_id if batch is not None else None
+    operation_key = batch.operation_key if batch is not None else None
     with pool.connection() as conn:
         with conn.transaction():
-            if investigation_id is not None:
+            if batch is not None:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(investigation_id) + ":" + str(operation_key),))
+                # Do not hold the report/cancel gate while waiting on another
+                # refresh. Once locked, limit waits on derived table writes.
+                conn.execute("SET LOCAL lock_timeout = '100ms'")
+                batch.require_owner(conn, lock=True)
                 prior = conn.execute("SELECT result FROM service_mapping_refreshes WHERE investigation_id=%s AND operation_key=%s", (investigation_id, operation_key)).fetchone()
                 if prior is not None:
                     return dict(prior["result"])
-                state = conn.execute("SELECT status FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,)).fetchone()
-                if state is None or state["status"] != "running":
-                    raise ValueError("refresh investigation is not running")
+                _keep_available_evidence(conn, batch, outcomes)
+            result = _summarize(outcomes, run_id)
             conn.execute("INSERT INTO service_mapping_refreshes(id,connection_id,scope,trigger,target,observed_start,observed_end,status,result,investigation_id,operation_key) VALUES (%s,'configured_sources',%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                         (run_id, request.scope, request.trigger, request.target, request.start, request.end, status, Jsonb(result), investigation_id, operation_key))
+                         (run_id, request.scope, request.trigger, request.target, request.start, request.end, result["status"], Jsonb(result), investigation_id, operation_key))
             for outcome in outcomes:
                 source, connection = outcome["source"], outcome["connection_id"]
                 conn.execute("INSERT INTO service_mapping_refresh_sources(refresh_id,source,connection_id,status,error) VALUES (%s,%s,%s,%s,%s)",
@@ -341,19 +413,37 @@ def _append(pool: Any, request: RefreshRequest, outcomes: list[dict[str, Any]], 
     return result
 
 
-def refresh(pool: Any, settings: Any, request: RefreshRequest, *,
-            acquired: list[dict[str, Any]] | None = None,
-            investigation_id: UUID | None = None, operation_key: str | None = None) -> dict[str, Any]:
-    """The sole refresh operation; no model calls, diagnosis, or neighbor queries."""
-    _validate(request, acquired)
+def refresh(pool: Any, settings: Any, request: RefreshRequest) -> dict[str, Any]:
+    """Collect for an explicit manual/scheduled refresh, never for a legacy batch."""
+    _validate(request, None)
     policy = SensitivePolicy(settings)
-    if acquired is None:
-        outcomes = [_collect(settings, policy, request, source) for source in request.sources]
-    else:
-        if investigation_id is None or not operation_key:
-            raise ValueError("owned investigation operation required")
-        outcomes = _acquired(pool, settings, policy, request, acquired, investigation_id)
-    return _append(pool, request, outcomes, investigation_id=investigation_id, operation_key=operation_key)
+    return _append(pool, request, [_collect(settings, policy, request, source) for source in request.sources])
+
+
+class _RefreshDatabase:
+    """Use one short-lived connection, outside the foreground Worker pool."""
+
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        with connect(self.dsn, connect_timeout=3, row_factory=dict_row) as conn:
+            conn.execute("SET LOCAL statement_timeout = '10s'")
+            yield conn
+
+
+def refresh_legacy_batch(settings: Any, batch: LegacyObservationBatch) -> dict[str, Any]:
+    """Derive topology from committed, connection-scoped snapshots; no upstream I/O."""
+    request = RefreshRequest("investigation", None, None,
+                             tuple(dict.fromkeys(source for source, _ in batch.acquisitions)), None, None)
+    acquired = [{"source": source, "call_id": call_id, "model_round": batch.model_round}
+                for source, call_id in batch.acquisitions]
+    _validate(request, acquired)
+    pool = _RefreshDatabase(settings.dsn)
+    outcomes = _acquired(pool, settings, SensitivePolicy(settings), request, acquired,
+                         batch.investigation_id, batch=batch)
+    return _append(pool, request, outcomes, batch=batch)
 
 
 def _authorization(settings: Any) -> tuple[Any, ...]:
