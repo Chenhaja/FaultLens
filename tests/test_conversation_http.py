@@ -2607,7 +2607,8 @@ def test_investigation_is_a_display_group_not_model_context(app: Harness) -> Non
     request = app.calls[-1]["body"]
     assert not runtime_items(request, "running_investigation")
     assert investigation not in json.dumps(request)
-    assert [(m["role"], m["content"]) for m in request["messages"][-5:]] == [
+    dialogue = [m for m in request["messages"] if m["role"] != "tool" and not m.get("tool_calls")]
+    assert [(m["role"], m["content"]) for m in dialogue[-5:]] == [
         ("user", "Ordinary question before an investigation"), ("assistant", "Earlier answer"),
         ("user", "Investigate the slow service"), ("assistant", "Which region?"),
         ("user", "A related definition, please"),
@@ -2763,8 +2764,15 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     assert runtime_items(first_request, "running_investigation") == []
     assert runtime_items(continuation, "running_investigation") == []
     assert runtime_items(continuation, "referenced_reports") == []
-    assert continuation["messages"][-3:] == [{"role": role, "content": content} for role, content in safe_history]
-    assert all(message["role"] != "tool" and not message.get("tool_calls") for message in continuation["messages"])
+    previous, calls, tool, question_message, latest = continuation["messages"][-5:]
+    assert [previous, question_message, latest] == [{"role": role, "content": content} for role, content in safe_history]
+    control, = calls["tool_calls"]
+    assert control["function"]["name"] == "ask_user"
+    assert json.loads(control["function"]["arguments"])["question"] == "[Delivered as the assistant message.]"
+    assert tool["tool_call_id"] == control["id"]
+    assert json.loads(tool["content"]) == {"status": "question", "question_id": receipt["question_id"],
+                                           "call_id": control["id"]}
+    assert json.dumps(continuation, ensure_ascii=False).count(question) == 1
     assert {tool["function"]["name"] for tool in continuation["tools"]} == {"ask_user", "read_context_message"}
     tool_result = report_round["messages"][-1]
     assert tool_result["role"] == "tool" and tool_result["tool_call_id"] == read["id"]
@@ -2803,10 +2811,11 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     for kind in ("running_investigation", "referenced_reports", "turn_tool_history"):
         assert runtime_items(fresh_request, kind) == []
     fresh_history = [*safe_history, ("assistant", report), ("user", ordinary)]
-    assert fresh_request["messages"][-len(fresh_history):] == [
+    fresh_dialogue = [m for m in fresh_request["messages"] if m["role"] != "tool" and not m.get("tool_calls")]
+    assert fresh_dialogue[-len(fresh_history):] == [
         {"role": role, "content": content} for role, content in fresh_history
     ]
-    assert all(message["role"] != "tool" and "tool_calls" not in message for message in fresh_request["messages"])
+    assert any(m.get("tool_call_id") == tool["tool_call_id"] for m in fresh_request["messages"])
 
     # The queue has no HTTP read model: inspect the actual submitted jobs, including any stray ones.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -2876,6 +2885,13 @@ def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history
     assert report_request["max_tokens"] == compensation["max_tokens"] == 128
     assert report_request["messages"][-1]["tool_call_id"] == read["id"]
     assert runtime_items(compensation, "turn_tool_history")[0]["data"][-1]["tool_call_id"] == read["id"]
+    historical, = runtime_items(compensation, "historical_turn_tool_history")
+    assert historical["source"] == "earlier_turns"
+    prior, = historical["data"]
+    assert prior["turn_seq"] == 1
+    old_assistant, old_result = prior["messages"]
+    assert old_assistant["tool_calls"][0]["function"]["name"] == "ask_user"
+    assert old_assistant["tool_calls"][0]["id"] == old_result["tool_call_id"]
     prompt = "下一步可以怎么处理？"
     app.replies = [{"choices": [{"finish_reason": "stop", "message": {
         "role": "assistant", "content": "核对超时发生前后的队列指标。",
@@ -2891,14 +2907,17 @@ def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history
     assert continued["turns"][-2] == {**turn, "can_retry": False}
     assert len(app.calls) == 5 and not app.reply_overflow
     next_request = app.calls[-1]["body"]
-    assert next_request["messages"][-3:] == [
+    next_dialogue = [m for m in next_request["messages"] if m["role"] != "tool" and not m.get("tool_calls")]
+    assert next_dialogue[-3:] == [
         {"role": "user", "content": followup},
         {"role": "assistant", "content": notice["content"]},
         {"role": "user", "content": "Retry the original user input associated with this attempt." if retry else prompt},
     ]
     if retry:
         assert sum(m.get("content") == followup for m in next_request["messages"]) == 1
-    assert all(message["role"] != "tool" and "tool_calls" not in message for message in next_request["messages"])
+    earlier_pair = [m for m in next_request["messages"] if m.get("tool_calls")]
+    assert earlier_pair[0]["tool_calls"][0]["function"]["name"] == "ask_user"
+    assert len(earlier_pair) == 2  # The failed Turn delivered its safe notice and prior complete batch.
     for payload in (detail.text, *(json.dumps(body, ensure_ascii=False) for body in (failed, compensation, next_request))):
         assert report_fragment not in payload and handoff_fragment not in payload
 

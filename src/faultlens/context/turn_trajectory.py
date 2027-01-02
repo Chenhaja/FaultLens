@@ -83,10 +83,10 @@ def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str
         if isinstance(value, list):
             count = maximal_prefix(len(value), lambda end: fits(value[:end]))
             if count < len(value) and size > 0:
-                prefix = value[:count]
-                keep(value[count], lambda part: replace_value([*prefix, part]), size - 1)
+                list_prefix = value[:count]
+                keep(value[count], lambda part: replace_value([*list_prefix, part]), size - 1)
                 if count_tokens(encode_tool_result(metadata)) > MAX_RESULT_BODY_TOKENS:
-                    replace_value(prefix)
+                    replace_value(list_prefix)
             return
         if (isinstance(value, str) and size > 0
                 and not value.lstrip().startswith(("{", "["))):
@@ -113,8 +113,8 @@ def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str
     return encode_tool_result(metadata)
 
 
-def archive_batch(trajectory: TurnTrajectory, step_seq: int, assistant: dict[str, Any],
-                  results: list[dict[str, Any]]) -> None:
+def archive_batch(trajectory: TurnTrajectory, step_seq: int, model_turn: int,
+                  assistant: dict[str, Any], results: list[dict[str, Any]]) -> None:
     """Copy only the assistant call and result protocol, not reasoning or dialogue."""
     calls = assistant["tool_calls"]
     content = assistant.get("content")
@@ -126,12 +126,13 @@ def archive_batch(trajectory: TurnTrajectory, step_seq: int, assistant: dict[str
             function = calls[0]["function"]
             arguments = json.loads(function["arguments"])
             arguments["question"] = "[Delivered as the assistant message.]"
+            arguments["missing_information_significance"] = "[Clarification completed this Turn.]"
             calls = [{**calls[0], "function": {**function, "arguments": encode_tool_result(arguments)}}]
             results = [{**results[0], "content": encode_tool_result({
                 key: receipt[key] for key in ("status", "question_id", "call_id") if key in receipt
             })}]
             content = None
-    trajectory.append({"step_seq": step_seq, "content": content, "tool_calls": calls, "results": [
+    trajectory.append({"step_seq": step_seq, "model_turn": model_turn, "content": content, "tool_calls": calls, "results": [
         {"step_seq": step_seq + offset, "tool_call_id": result["tool_call_id"], "content": result["content"],
         **{key: result[key] for key in ("observation_proof", "observation_connection") if key in result}}
         for offset, result in enumerate(results, start=1)
@@ -179,9 +180,10 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                 result_body = encode_tool_result({**body, "call_id": replay_id})
             batch_results.append({"role": "tool", "tool_call_id": replay_id, "content": result_body,
                                   "id": f"trajectory:{turn_seq}:{result_step}", "historical_tool": True,
-                                  "trajectory_position": (turn_id, result_step),
+                                  "trajectory_position": (turn_id, result_step), "trajectory_round": batch.get("model_turn"),
                                   "observation_proof": result.get("observation_proof"),
-                                  "observation_connection": result.get("observation_connection")})
+                                  "observation_connection": result.get("observation_connection"),
+                                  "trajectory_tool": function["name"]})
         else:
             messages.append({"role": "assistant", "content": batch.get("content"), "tool_calls": batch_calls,
                              "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True,

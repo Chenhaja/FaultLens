@@ -6,6 +6,7 @@ import json
 from typing import Any
 from uuid import UUID
 
+from faultlens.context.turn_trajectory import TurnTrajectory, observation_connection, replay_trajectory
 from faultlens.tools.observation import ObservationSnapshot
 
 
@@ -39,6 +40,7 @@ def visible_proofs(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]
                 or member != (proof.get("turn_id"), proof.get("step_seq")) or proof.get("body") != _digest(body)
                 or type(proof.get("step_seq")) is not int or proof["step_seq"] < 1
                 or type(proof.get("model_turn")) is not int or proof["model_turn"] < 1
+                or message.get("trajectory_round") != proof.get("model_turn")
                 or not isinstance(proof.get("turn_id"), str) or not isinstance(proof.get("matches"), list)
                 or not 1 <= len(proof["matches"]) <= 3
                 or any(not isinstance(item, str) or len(item) != 64 for item in proof["matches"])):
@@ -48,10 +50,22 @@ def visible_proofs(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]
             outcome = json.loads(body)
         except (ValueError, RecursionError):
             continue
-        if (isinstance(outcome, dict) and outcome.get("status") == "success"
+        if (isinstance(outcome, dict) and outcome.get("status") == "success" and outcome.get("requeried") is True
                 and outcome.get("completeness") == "complete" and not outcome.get("truncated")):
             proofs.append(proof)
     return tuple(proofs)
+
+
+def archive_proves(trajectory: TurnTrajectory, *, turn_id: UUID, source: str, connection: str,
+                   identifier: str, step_seq: int, before_round: int) -> bool:
+    """An exact, complete member still attests the version's stored identifier."""
+    tag = observation_connection(source, connection)
+    results = [message for message in replay_trajectory(0, trajectory, turn_id=str(turn_id))
+               if message.get("observation_connection") == tag
+               and isinstance(message.get("trajectory_tool"), str)
+               and message["trajectory_tool"].startswith(source + "_")]
+    return any(proof_turn == turn_id and step == step_seq and round_number < before_round
+               for proof_turn, round_number, step in matching_proofs(visible_proofs(results), source, connection, identifier))
 
 
 def matching_proofs(proofs: tuple[dict[str, Any], ...], source: str, connection: str,

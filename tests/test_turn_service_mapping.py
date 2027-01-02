@@ -136,6 +136,89 @@ def test_native_verified_mapping_uses_only_complete_visible_observations(app: Ha
     assert len(loki.calls) == 1 and len(app.calls) == (3 if case == 'same-turn' else 4) and not app.reply_overflow
 
 
+@pytest.mark.parametrize('outcome', ['formal', 'rollback', 'malformed', 'mismatched'])
+def test_native_mapping_snapshot_requires_its_formally_delivered_exact_archive(app: Harness, loki, outcome):
+    import psycopg
+    from test_turn_loki_queries import _report_reply
+
+    app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_MAX_INPUT_TOKENS='8192',
+                   FAULTLENS_MODEL_CONTEXT_TOKENS='8320', FAULTLENS_MAX_CONTEXT_BYTES='32768')
+    loki.payload = {'status': 'success', 'data': ['api', 'checkout']}
+    app.start()
+    conversation = app.create()
+    with psycopg.connect(app.env['FAULTLENS_DATABASE_DSN']) as conn:
+        if outcome == 'rollback':
+            conn.execute('''
+                CREATE FUNCTION reject_snapshot_source_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'fixture defers then rejects the report'; END $$;
+                CREATE CONSTRAINT TRIGGER reject_snapshot_source_delivery AFTER UPDATE ON turns
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                    WHEN (NEW.tool_trajectory IS NOT NULL AND NEW.result_type='report')
+                    EXECUTE FUNCTION reject_snapshot_source_delivery();
+            ''')
+    proof_args = {'operation': 'label_values', 'label': 'app'}
+    submitted = {**MAPPING, 'status': 'verified'}
+    app.replies = [_batch(_call('discover', proof_args, 'loki_discover')),
+                   _batch(_call('verify', submitted)), _report_reply()]
+    accepted = app.send(conversation, 'Collect and verify the service label mapping')
+    assert accepted.status_code == 202
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    assert _tool_results(app.calls[-1]['body']['messages'])['verify']['mapping_status'] == 'verified'
+    history = app.history(conversation)
+    if outcome == 'rollback':
+        assert history['turns'][-1]['status'] == 'interrupted'
+    else:
+        assert history['turns'][-1]['result_type'] == 'report'
+    if outcome in {'malformed', 'mismatched'}:
+        with psycopg.connect(app.env['FAULTLENS_DATABASE_DSN']) as conn:
+            if outcome == 'malformed':
+                conn.execute("UPDATE turns SET tool_trajectory=tool_trajectory #- '{0,results,0,observation_proof,matches}' "
+                             "WHERE id=%s", (accepted.json()['id'],))
+            else:
+                conn.execute("UPDATE turns SET tool_trajectory=jsonb_set(tool_trajectory,'{0,results,0,content}',"
+                             "to_jsonb('{\"status\":\"success\",\"completeness\":\"complete\"}'::text)) WHERE id=%s",
+                             (accepted.json()['id'],))
+    fresh = app.create()
+    assert app.send(fresh, 'Answer from the new conversation baseline').status_code == 202
+    app.replies = [_answer()]
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    items = runtime_items(app.calls[-1]['body'], 'verified_service_mappings')
+    if outcome == 'formal':
+        mapping, = items[0]['data']
+        assert (mapping['service'], mapping['query_identifier'], mapping['status']) == ('checkout', 'app', 'verified')
+        assert 'evidence_id' not in mapping
+    else:
+        assert items == []
+    assert app.history(fresh, 'succeeded')['messages'][-1]['content'] == 'Mapping reviewed.'
+    assert len(loki.calls) == 1 and len(app.calls) == 4 and not app.reply_overflow
+
+
+def test_native_upgraded_snapshot_does_not_render_legacy_evidence_ids(app: Harness, loki):
+    import psycopg
+
+    app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_MAX_INPUT_TOKENS='8192',
+                   FAULTLENS_MODEL_CONTEXT_TOKENS='8320', FAULTLENS_MAX_CONTEXT_BYTES='32768')
+    app.start()
+    conversation = app.create()
+    legacy_id = str(uuid4())
+    snapshot = {'system_prompt': 'Frozen system instructions from an earlier deployment.', 'topology': [],
+                'include_history_transcript': True, 'service_mappings': [{**MAPPING, 'status': 'verified',
+                'connection_id': loki.url, 'scope': None, 'evidence_id': legacy_id}]}
+    with psycopg.connect(app.env['FAULTLENS_DATABASE_DSN']) as conn:
+        conn.execute('UPDATE conversations SET session_snapshot=%s WHERE id=%s',
+                     (psycopg.types.json.Jsonb(snapshot), conversation))
+    assert app.send(conversation, 'Use the frozen baseline').status_code == 202
+    app.replies = [_answer()]
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    assert app.history(conversation, 'succeeded')['messages'][-1]['content'] == 'Mapping reviewed.'
+    request = app.calls[-1]['body']
+    item, = runtime_items(request, 'verified_service_mappings')
+    assert item['data'] == [{key: value for key, value in snapshot['service_mappings'][0].items() if key != 'evidence_id'}]
+    assert legacy_id not in json.dumps(request) and len(app.calls) == 1 and not loki.calls
+    with psycopg.connect(app.env['FAULTLENS_DATABASE_DSN']) as conn:
+        assert conn.execute('SELECT session_snapshot FROM conversations WHERE id=%s', (conversation,)).fetchone() == (snapshot,)
+
+
 def test_mapping_only_turn_saves_a_candidate_without_creating_investigation(delivery_db):
     receipts = []
 

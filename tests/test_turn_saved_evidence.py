@@ -176,7 +176,8 @@ def test_native_observation_only_replays_bounded_history_and_report_survives_cle
                    FAULTLENS_MAX_CONTEXT_BYTES='131072', FAULTLENS_MAX_RESPONSE_BYTES='32768')
     saved_payload = 'synthetic-native-log-observation ' + ' alpha beta gamma delta' * 3_000
     loki.payload = {'status': 'success', 'data': {'resultType': 'streams', 'result': [
-        {'stream': {'app': 'api'}, 'values': [['1700000000000000000', saved_payload]]},
+        {'stream': {'app': 'api', 'private_field': 'fixture-private-value'},
+         'values': [['1700000000000000000', saved_payload]]},
     ]}}
     counter = load_tokenizer(app.env['FAULTLENS_TOKENIZER_PATH'])
     assert len(counter.tokenizer.encode(saved_payload, add_special_tokens=False).ids) > 8_000
@@ -198,7 +199,10 @@ def test_native_observation_only_replays_bounded_history_and_report_survives_cle
     assert content['status'] == 'success' and content['truncated'] is True
     assert content['truncation_reason'] == 'tool_result_token_limit'
     assert 'evidence_id' not in observation['content']
-    assert 'synthetic-native-log-observation' in content['body_preview'] and saved_payload not in observation['content']
+    preview = content['body_preview']['data']['data']['result'][0]
+    assert preview['stream']['private_field'] == '[REDACTED]'
+    assert preview['values'][0][1].startswith('synthetic-native-log-observation')
+    assert saved_payload not in observation['content'] and 'fixture-private-value' not in observation['content']
     assert len(counter.tokenizer.encode(observation['content'], add_special_tokens=False).ids) <= 8_000
 
     # Drive the existing maintenance boundary at zero legacy capacity rather
@@ -218,7 +222,7 @@ def test_native_observation_only_replays_bounded_history_and_report_survives_cle
     assert app.send(conversation, 'Explain what was known at the time').status_code == 202
     assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
     replay = [item['content'] for item in app.calls[-1]['body']['messages'] if item['role'] == 'tool']
-    assert replay == ([observation['content']] if transcript else [])
+    assert [json.loads(body) for body in replay] == ([content] if transcript else [])
     assert app.history(conversation, 'succeeded')['messages'][-1]['content'] == '模型审计回答'
     target = app.create()
     assert app.send(target, 'Explain the expressly attached report', reference_ids=[investigation]).status_code == 202
@@ -228,3 +232,54 @@ def test_native_observation_only_replays_bounded_history_and_report_survives_cle
     assert not any(item['role'] == 'tool' for item in app.calls[-1]['body']['messages'])
     assert 'synthetic-native-log-observation' not in json.dumps(app.calls[-1]['body'])
     assert len(loki.calls) == 1 and len(app.calls) == 4 and not app.reply_overflow
+
+
+@pytest.mark.parametrize('connection', ['same', 'removed', 'changed', 'egress-off'])
+def test_native_history_omits_whole_unavailable_observation_batch(app: Harness, loki, connection):
+    from test_loki_http import LokiFixture
+    from test_recovery_http import ONCE, supervised
+    from test_turn_loki_queries import LOGS, _report_reply
+
+    app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_MAX_INPUT_TOKENS='8192',
+                   FAULTLENS_MODEL_CONTEXT_TOKENS='8320', FAULTLENS_MAX_CONTEXT_BYTES='32768')
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation, 'Read observations and a separate local statement')
+    source_id = accepted.json()['user_message_id']
+    arguments = {**LOGS, 'query': '{app="historical-only-query"}'}
+    local = {'message_id': source_id, 'offset': 0}
+    app.replies = [_tool_reply(('observe', 'loki_query_logs', arguments), ('sibling', 'read_context_message', local)),
+                   _tool_reply(('unrelated', 'read_context_message', local)), _report_reply()]
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    app.history(conversation, 'handed_off')
+    replacement = LokiFixture() if connection == 'changed' else None
+    try:
+        if connection == 'removed':
+            del app.env['FAULTLENS_LOKI_URL']
+        elif replacement is not None:
+            app.env['FAULTLENS_LOKI_URL'] = replacement.url
+        elif connection == 'egress-off':
+            app.env['FAULTLENS_MODEL_ALLOW_EGRESS'] = 'false'
+        assert app.send(conversation, 'Use only currently authorized history').status_code == 202
+        app.replies = [app.reply]
+        assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+        if connection == 'egress-off':
+            assert len(app.calls) == 3
+            assert app.history(conversation, 'failed')['turns'][-1]['error_code'] == 'egress_denied'
+        else:
+            request = app.calls[-1]['body']
+            batches = [item['tool_calls'] for item in request['messages'] if item.get('tool_calls')]
+            assert [[call['function']['name'] for call in batch] for batch in batches] == (
+                [['loki_query_logs', 'read_context_message'], ['read_context_message']]
+                if connection == 'same' else [['read_context_message']]
+            )
+            requested_ids = [call['id'] for batch in batches for call in batch]
+            assert [item['tool_call_id'] for item in request['messages'] if item['role'] == 'tool'] == requested_ids
+            assert ('historical-only-query' in json.dumps(request)) is (connection == 'same')
+            assert 'observation_connection' not in json.dumps(request)
+            assert app.history(conversation, 'succeeded')['messages'][-1]['content'] == '模型审计回答'
+            assert len(app.calls) == 4 and not app.reply_overflow
+        assert len(loki.calls) == 1 and (replacement is None or not replacement.calls)
+    finally:
+        if replacement is not None:
+            replacement.close()

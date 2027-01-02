@@ -263,6 +263,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     tool_message: dict[str, Any] = {"role": "tool", "tool_call_id": call.call_id, "content": body}
                     if runtime.trajectory is not None:
                         tool_message["trajectory_position"] = (runtime.turn_id, assistant_step_seq + index)
+                        tool_message["trajectory_round"] = model_turn
                         if (tag := runtime.observation_connections.get(call.name)) is not None:
                             tool_message["observation_connection"] = tag
                         if runtime.observation_proof is not None and (proof := runtime.observation_proof(call, body)):
@@ -272,9 +273,9 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     result_messages.append(tool_message)
                 runtime.messages.extend(result_messages)
                 if runtime.trajectory is not None:
-                    archive_batch(runtime.trajectory, assistant_step_seq, assistant, result_messages)
+                    archive_batch(runtime.trajectory, assistant_step_seq, model_turn, assistant, result_messages)
+                notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                 if batch_failed:
-                    notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 handoff = None
                 for call in batch.calls:
@@ -291,7 +292,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                             return run_result(AgentRunStatus.FAILED, error_code="invalid_question_receipt")
                         handoff = run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
                         break
-                notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                 if handoff is not None:
                     return handoff
                 has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)

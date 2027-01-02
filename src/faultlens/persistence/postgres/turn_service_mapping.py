@@ -7,6 +7,7 @@ import json
 from typing import Any, Callable
 from uuid import UUID
 
+from faultlens.context.observation_proof import archive_proves
 from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evidence_availability
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.service_mappings import insert_mapping_version, mapping_rejected
@@ -118,7 +119,7 @@ class PostgresTurnServiceMapping:
             # Hot staging alone is not delivery; check formal status and an
             # earlier input, not Investigation selection, while holding claim.
             delivered = conn.execute("""
-                SELECT 1 FROM turns prior
+                SELECT prior.tool_trajectory,prior.model_turn FROM turns prior
                 JOIN turns current ON current.conversation_id=prior.conversation_id AND current.id=%s
                 JOIN messages older ON (older.conversation_id,older.id)=(prior.conversation_id,prior.user_message_id)
                 JOIN messages newer ON (newer.conversation_id,newer.id)=(current.conversation_id,current.user_message_id)
@@ -130,7 +131,10 @@ class PostgresTurnServiceMapping:
                   AND assistant.role='assistant' AND prior.error_code IS NULL
                   AND %s<prior.model_turn AND older.seq<newer.seq
             """, (owner.turn_id, owner.conversation_id, turn_id, earlier_round)).fetchone()
-            if delivered is not None:
+            if delivered is not None and archive_proves(
+                delivered["tool_trajectory"], turn_id=turn_id, source=source, connection=connection,
+                identifier=identifier, step_seq=step_seq, before_round=delivered["model_turn"],
+            ):
                 return turn_id, step_seq
         return None
 
