@@ -30,14 +30,15 @@ class BackgroundTopologyRefresh:
         })
 
     def turn_observer(self, selected_investigation_id: UUID | None, *, attempt_id: UUID, worker_run_id: UUID,
-                      connections: Mapping[str, str],
+                      connections: Mapping[str, str], display_independent: bool = False,
                       live_observations: Mapping[tuple[str, str, int, str], ObservationSnapshot] | None = None) -> AfterBatch:
         retention = getattr(self._settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS)
 
         def observe(identity: ToolBatchIdentity, result: PipelineResult) -> None:
             batch = TurnTopologyBatch.from_accepted_results(
                 identity, result, attempt_id=attempt_id, worker_run_id=worker_run_id,
-                selected_investigation_id=selected_investigation_id, connections=connections,
+                selected_investigation_id=None if display_independent else selected_investigation_id,
+                connections=connections, display_independent=display_independent,
                 live_observations=live_observations,
             )
             if batch is not None:

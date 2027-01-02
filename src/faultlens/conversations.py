@@ -142,6 +142,7 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID, policy: SensitiveP
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         canonical_results = {result["id"]: result for result in canonical_turn_results(conn, conversation_id)}
+        messages_by_id = {message["id"]: message for message in messages}
         progress_by_turn: dict[UUID, list[dict[str, Any]]] = {}
         for call in conn.execute(f"""
             SELECT p.turn_id,p.id,
@@ -166,6 +167,12 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID, policy: SensitiveP
                 # canonical copy and expose the association for continuations.
                 turn["investigation_id"] = result["investigation_id"]
                 turn["result_type"] = result["result_type"]
+                if result["origin"]:
+                    # Keep the origin's historical message DTO. The database
+                    # membership is still exclusively the scoped Turn link.
+                    for key in ("user_message_id", "assistant_message_id"):
+                        if (message := messages_by_id.get(turn[key])) is not None:
+                            message["investigation_id"] = result["investigation_id"]
                 if result["retired_report_id"] is not None:
                     turn["report_id"] = result["retired_report_id"]
                     turn["report_unavailable_reason"] = result["report_unavailable_reason"]
@@ -249,7 +256,18 @@ def cancel_turn(pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID)
         ).fetchone()
         if row is None:
             raise HTTPException(404, "处理轮次不存在")
-        return dict(request_turn_cancel(conn, conversation_id, row))
+        turn = request_turn_cancel(conn, conversation_id, row)
+        return {**turn, "investigation_id": _cancel_view_investigation(conn, conversation_id, turn)}
+
+
+def _cancel_view_investigation(conn: Any, conversation_id: UUID, turn: Any) -> UUID | None:
+    if turn["investigation_id"] is not None or turn["status"] != "handed_off":
+        return turn["investigation_id"]
+    link = conn.execute(
+        "SELECT investigation_id FROM investigation_turns WHERE conversation_id=%s AND turn_id=%s",
+        (conversation_id, turn["id"]),
+    ).fetchone()
+    return link["investigation_id"] if link is not None else None
 
 
 def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
@@ -278,7 +296,8 @@ def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             return {"id": None, "status": None}
         # A handed-off Turn is historical, not the Investigation's execution.
         turn = request_turn_cancel(conn, conversation_id, turn)
-        return {key: turn[key] for key in ("id", "status", "investigation_id")}
+        return {"id": turn["id"], "status": turn["status"],
+                "investigation_id": _cancel_view_investigation(conn, conversation_id, turn)}
 
 
 def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, turn_id: UUID, submission_id: UUID) -> dict[str, Any]:

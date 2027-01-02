@@ -355,7 +355,8 @@ def tempo():
         fixture.close()
 
 
-def _claimed_search(pool, complete, *, conversation_id=None, worker_id=None, after_batch=None, topology_refresh=None, **settings):
+def _claimed_search(pool, complete, *, conversation_id=None, worker_id=None, after_batch=None, topology_refresh=None,
+                    display_independent=False, **settings):
     conversation, _, turn = _seed_turn(pool, conversation_id)
     attempt, worker = uuid4(), worker_id or uuid4()
     with pool.connection() as conn:
@@ -382,6 +383,7 @@ def _claimed_search(pool, complete, *, conversation_id=None, worker_id=None, aft
         pool=pool, settings=config, policy=SensitivePolicy(config), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=complete, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        display_independent=display_independent,
         **({"after_batch": after_batch} if after_batch is not None else {}),
         **({"topology_refresh": topology_refresh} if topology_refresh is not None else {}),
     )

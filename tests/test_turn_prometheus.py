@@ -22,8 +22,10 @@ from faultlens import bootstrap, loki as loki_adapter, prometheus as prometheus_
 from faultlens.api import create_app
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
-from faultlens.conversations import cancel_turn, history
-from faultlens.harness import run_turn
+from faultlens.conversations import cancel_turn, create_conversation, history, submit
+from faultlens.harness import Sessions, run_turn
+from faultlens.queue import create_conversation_queue
+from faultlens.persistence.postgres.turn_gate import claim_queued_turn, read_owned_turn
 from faultlens.investigation_view import canonical_investigation_detail
 from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.conversation_repository import deliver_turn
@@ -487,6 +489,64 @@ def test_claimed_snapshot_write_failure_is_live_only_and_preserves_sibling_repor
     assert retained["id"] == retained_id and retained["target"] == "label_names" and retained["available"]
     assert checkpoint["recovery_frontier"] is None
     assert marker not in json.dumps([wal, checkpoint, past, investigation], default=str)
+
+
+def test_group_selection_change_does_not_block_observation_or_rebind_report(delivery_db, prometheus):
+    conversation_id = create_conversation(delivery_db)["id"]
+    settings = SimpleNamespace(
+        dsn=delivery_db.conninfo, auth_password="", model_key="", sensitive_secrets=(),
+        sensitive_fields=(), sensitive_patterns=(), model_name="fixture-model", thinking="disabled",
+        max_output_tokens=128, max_context=65_536, max_input_tokens=8192, token_reserve=0,
+        token_counter=SimpleNamespace(estimate=lambda _: 100), allow_egress=True,
+        prometheus_url=prometheus.url, prometheus_username=None, prometheus_password=None,
+        prometheus_bearer_token="test-source-token", prometheus_timeout=1, prometheus_max_response=2048,
+        prometheus_max_points=10, tempo_url=None, loki_url=None, allow_insecure_monitoring_http=False,
+    )
+    _, task = create_conversation_queue(settings)
+    opening = submit(delivery_db, task, conversation_id, "Investigate intermittent errors", uuid4(), "opening")
+    investigation_id = deliver_turn(delivery_db, conversation_id, opening["id"], [],
+                                    AgentRunResult(AgentRunStatus.HANDOFF, report="Which service?"))
+    accepted = submit(delivery_db, task, conversation_id, "Observe the API service", uuid4(), "continuation")
+    turn_id, attempt_id, worker_id = str(accepted["id"]), uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker_id,))
+        job_id = conn.execute("SELECT job_id FROM turns WHERE id=%s", (turn_id,)).fetchone()["job_id"]
+    assert claim_queued_turn(delivery_db, turn_id, job_id, attempt_id, worker_id) == {"conversation_id": conversation_id}
+    model_observations = []
+    model_calls = 0
+    prometheus.payload = {"status": "success", "data": ["service"]}
+
+    async def complete(_settings, messages, *, tools):
+        nonlocal model_calls
+        model_calls += 1
+        if model_calls == 1:
+            # Inject an intervening display change only. Leave the claim,
+            # source configuration, group status and user cancellation untouched.
+            with delivery_db.connection() as conn:
+                conn.execute("UPDATE conversations SET active_investigation_id=NULL WHERE id=%s", (conversation_id,))
+            return _batch(("unrelated-display", "prometheus_discover", LABELS))
+        assert model_calls == 2
+        model_observations.extend(_tool_results(messages))
+        return REPORT
+
+    turn = assemble_claimed_turn(
+        pool=delivery_db, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
+        conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id, worker_run_id=worker_id,
+        complete=complete, owned=lambda conn, tid, aid: read_owned_turn(conn, tid, aid, worker_id),
+        settle_cancel=lambda *_: None, publish_validated=lambda _: None, display_independent=True,
+    )
+    result = asyncio.run(run_turn(turn, sessions=Sessions()))
+    assert prometheus.calls == [LABELS_PATH] and prometheus.authorizations == ["Bearer test-source-token"]
+    assert result.status is AgentRunStatus.REPORT
+    (call_id, observed), = model_observations
+    assert call_id == "unrelated-display" and observed["status"] == "success"
+    current = history(delivery_db, conversation_id)
+    assert current["active_investigation"] is None
+    assert current["turns"][-1]["error_code"] == "investigation_context_stale"
+    assert current["turns"][-1]["assistant_message_id"] is None
+    group = canonical_investigation_detail(delivery_db, investigation_id)
+    assert group["status"] == "running" and group["report"] is None
+    assert [member["id"] for member in group["turns"]] == [opening["id"]]
 
 
 @pytest.mark.parametrize("loss", ["selection", "claim", "cancellation"])

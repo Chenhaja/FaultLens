@@ -49,11 +49,13 @@ class TurnTopologyBatch:
     selected_investigation_id: UUID | None
     operation_key: str
     acquisitions: tuple[Acquisition, ...]
+    display_independent: bool = False
 
     @classmethod
     def from_accepted_results(
         cls, identity: ToolBatchIdentity, batch: PipelineResult, *, attempt_id: UUID, worker_run_id: UUID,
         selected_investigation_id: UUID | None, connections: Mapping[str, str],
+        display_independent: bool = False,
         live_observations: Mapping[tuple[str, str, int, str], ObservationSnapshot] | None = None,
     ) -> TurnTopologyBatch | None:
         if not 1 <= len(batch.calls) <= MAX_CALLS or identity.model_turn < 1:
@@ -110,7 +112,7 @@ class TurnTopologyBatch:
             return None
         key = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("ascii")).hexdigest()
         return cls(UUID(identity.conversation_id), UUID(identity.turn_id), identity.model_turn, attempt_id,
-                   worker_run_id, selected_investigation_id, key, tuple(acquisitions))
+                   worker_run_id, selected_investigation_id, key, tuple(acquisitions), display_independent)
 
 
 @dataclass(frozen=True, slots=True)

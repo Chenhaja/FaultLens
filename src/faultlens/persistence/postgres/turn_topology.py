@@ -42,17 +42,22 @@ def _matches(acquisition: Acquisition, row: Any) -> bool:
     ))
 
 
-_LINKED = """
-    it.result_type IN ('report','handoff') AND t.status IN ('handed_off','succeeded') AND t.error_code IS NULL
-    AND m.role='assistant' AND i.status IN ('running','completed') AND i.job_id IS NULL
+_FORMALLY_DELIVERED = """
+    COALESCE(t.result_type,it.result_type) IN ('report','handoff')
+    AND t.status IN ('handed_off','succeeded') AND t.error_code IS NULL AND m.role='assistant'
+"""
+_HISTORICAL_ORIGIN = """
+    i.job_id IS NULL
     AND EXISTS (SELECT 1 FROM investigation_turns origin WHERE origin.conversation_id=i.conversation_id
                 AND origin.investigation_id=i.id AND origin.turn_id=i.source_turn_id)
 """
+_LINKED = f"{_FORMALLY_DELIVERED} AND {_HISTORICAL_ORIGIN} AND i.status IN ('running','completed')"
 
 
 def _owner(conn: Any, batch: TurnTopologyBatch) -> tuple[bool, UUID | None]:
+    selection = "id" if batch.display_independent else "active_investigation_id"
     conversation = conn.execute(
-        "SELECT active_investigation_id FROM conversations WHERE id=%s FOR UPDATE", (batch.conversation_id,),
+        f"SELECT {selection} FROM conversations WHERE id=%s FOR UPDATE", (batch.conversation_id,),
     ).fetchone()
     if conversation is None:
         return False, None
@@ -66,12 +71,21 @@ def _owner(conn: Any, batch: TurnTopologyBatch) -> tuple[bool, UUID | None]:
         return False, None
     selected = batch.selected_investigation_id
     if turn["status"] == "running":
+        if batch.display_independent:
+            return True, None
         current = observation_selection_matches(conn, batch.conversation_id, conversation["active_investigation_id"], selected)
         return current, selected
     if turn["status"] not in {"handed_off", "succeeded"} or turn["error_code"] is not None or turn["model_turn"] < batch.model_turn:
         return False, None
-    # A completed delivery can finish an already scheduled batch, but cannot
-    # transfer it to a different selection or let a non-reporting Turn append.
+    if batch.display_independent:
+        delivered = conn.execute("""
+            SELECT 1 FROM turns t JOIN messages m
+              ON (m.conversation_id,m.id)=(t.conversation_id,t.assistant_message_id)
+            WHERE t.conversation_id=%s AND t.id=%s AND t.result_type IN ('report','handoff')
+              AND m.role='assistant'
+        """, (batch.conversation_id, batch.turn_id)).fetchone()
+        return delivered is not None, None
+    # The compatibility path uses the original formal Investigation link.
     link = conn.execute(f"""
         SELECT i.id,i.source_turn_id FROM investigation_turns it
         JOIN investigations i ON i.conversation_id=it.conversation_id AND i.id=it.investigation_id
@@ -176,26 +190,37 @@ def _append(conn: Any, batch_id: UUID, turn_id: UUID, investigation_id: UUID | N
 
 
 def load_historical_turn_topology(pool: Any, conversation_id: UUID, turn_id: UUID,
-                                  tempo_connection: str) -> list[dict[str, Any]]:
-    """Return only bounded derived observations, never observations from the executing Turn."""
-    # Request projection must come only from an older formally linked Turn.
+                                  tempo_connection: str, *, display_independent: bool = False) -> list[dict[str, Any]]:
+    """Return bounded same-conversation observations from earlier formal delivery."""
+    # A migrated row has its formal result kind only on the historical link.
+    # Keep that provenance and its original batch link identity; the old
+    # group's later status is not an eligibility condition for production.
+    migrated_proof = f"""
+        {_FORMALLY_DELIVERED} AND {_HISTORICAL_ORIGIN}
+        AND ((b.selected_investigation_id IS NOT NULL AND i.id=b.selected_investigation_id)
+             OR (b.selected_investigation_id IS NULL AND i.source_turn_id=b.turn_id))
+    """
+    if not display_independent:
+        migrated_proof += " AND i.status IN ('running','completed')"
     with pool.connection(timeout=0.25) as conn:
         conn.execute("SET LOCAL statement_timeout='250ms'")
         rows = conn.execute(f"""
             SELECT o.observed_start,o.observed_end,o.completeness,o.edges
             FROM turn_topology_batches b
             JOIN topology_observations o ON o.turn_topology_batch_id=b.id
-            JOIN investigation_turns it ON it.conversation_id=b.conversation_id AND it.turn_id=b.turn_id
-            JOIN investigations i ON i.conversation_id=it.conversation_id AND i.id=it.investigation_id
-            JOIN turns t ON t.conversation_id=it.conversation_id AND t.id=it.turn_id
+            JOIN turns t ON t.conversation_id=b.conversation_id AND t.id=b.turn_id
+            LEFT JOIN investigation_turns it ON t.result_type IS NULL
+              AND it.conversation_id=b.conversation_id AND it.turn_id=b.turn_id
+            LEFT JOIN investigations i ON i.conversation_id=it.conversation_id AND i.id=it.investigation_id
             JOIN messages m ON m.conversation_id=t.conversation_id AND m.id=t.assistant_message_id
             JOIN turns requested ON requested.conversation_id=b.conversation_id AND requested.id=%s
             JOIN messages request_input ON request_input.conversation_id=requested.conversation_id
                AND request_input.id=requested.user_message_id
             WHERE b.conversation_id=%s AND m.seq<request_input.seq AND o.connection_id=%s AND o.source='tempo'
-              AND o.scope IS NULL AND t.model_turn>=b.model_turn AND {_LINKED}
-              AND ((b.selected_investigation_id IS NOT NULL AND i.id=b.selected_investigation_id)
-                   OR (b.selected_investigation_id IS NULL AND i.source_turn_id=b.turn_id))
+              AND o.scope IS NULL AND t.model_turn>=b.model_turn
+              AND ((t.result_type IN ('report','handoff') AND t.status IN ('handed_off','succeeded')
+                    AND t.error_code IS NULL AND m.role='assistant')
+                   OR (t.result_type IS NULL AND {migrated_proof}))
             ORDER BY o.recorded_at DESC,o.id LIMIT 12
         """, (turn_id, conversation_id, tempo_connection)).fetchall()
     return [{"observed_start": row["observed_start"].isoformat(), "observed_end": row["observed_end"].isoformat(),

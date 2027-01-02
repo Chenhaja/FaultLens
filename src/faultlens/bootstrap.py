@@ -31,7 +31,7 @@ from faultlens.persistence.postgres.service_mapping_context import load_verified
 from faultlens.persistence.postgres.tool_progress import record_locked_tool_progress, record_tool_progress
 from faultlens.persistence.postgres.tool_wal import record_locked_tool_intent
 from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
-from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim, observation_selection_matches
+from faultlens.persistence.postgres.turn_gate import PostgresTurnGate, lock_live_turn_claim
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
@@ -71,6 +71,7 @@ def assemble_claimed_turn(
     publish_validated: Callable[[str], None],
     after_batch: Callable[[UUID | None], AfterBatch] | None = None,
     topology_refresh: BackgroundTopologyRefresh | None = None,
+    display_independent: bool = False,
     archive_tool_history: bool = False,
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
@@ -79,9 +80,9 @@ def assemble_claimed_turn(
         ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
     ) if url is not None}
     retention_seconds = getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS)
-    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
+                                           formal_results=display_independent)
     gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
-    selected: UUID | None = None
     observation: PostgresTurnObservation | None = None
     temporary = None if archive_tool_history else TemporaryEvidence()
     accepted: dict[tuple[str, str, int, str], ObservationSnapshot] = {}
@@ -149,17 +150,16 @@ def assemble_claimed_turn(
         submit_mapping=submit_turn_mapping if connections else None, dispatch_question=dispatch_question,
     )
 
-    def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
-        nonlocal selected, observation
-        selected = selected_investigation_id
+    def bind_tool_context(prior_scope: UUID | None) -> ToolContextFactory:
+        nonlocal observation
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
-                                              worker_run_id, selected_investigation_id)
+                                              worker_run_id, None if archive_tool_history else prior_scope, display_independent=display_independent)
         mapping = PostgresTurnServiceMapping(
             observation, retention_seconds,
             (lambda source, connection, identifier: matching_proofs(last_visible, source, connection, identifier))
             if archive_tool_history else None,
         )
-        evidence = PostgresTurnEvidence(observation, retention_seconds)
+        evidence = PostgresTurnEvidence(observation, retention_seconds) if saved_reads else None
 
         def context_for(call: ToolCall) -> AgentToolContext:
             on_dispatch = lambda conn: dispatch_locked(conn, call)
@@ -167,7 +167,7 @@ def assemble_claimed_turn(
                 settle = partial(mapping.settle, on_dispatch=on_dispatch)
                 return AgentToolContext(connections, {}, {SUBMIT_SERVICE_MAPPING: TurnMappingAccess(settle)})
             source = saved_reads.get(call.name)
-            if source is not None:
+            if source is not None and evidence is not None:
                 read = partial(evidence.read, on_dispatch=on_dispatch)
                 return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": read})
             config, _ = observation_bindings.get(call.name, (None, None))
@@ -203,7 +203,10 @@ def assemble_claimed_turn(
 
     async def historical_topology() -> list[dict[str, Any]]:
         try:
-            return await asyncio.to_thread(load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"])
+            return await asyncio.to_thread(
+                load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"],
+                display_independent=display_independent,
+            )
         except (PostgresError, PoolTimeout):
             logging.getLogger(__name__).warning("Historical topology unavailable", extra={
                 "event": "historical_turn_topology_unavailable", "turn_id": turn_id,
@@ -247,13 +250,15 @@ def assemble_claimed_turn(
         conn = gate.admission_connection
         if conn is None:
             raise ModelFailure("turn_execution_failed")
-        conversation = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s",
-                                    (conversation_id,)).fetchone()
-        if conversation is None or not observation_selection_matches(conn, conversation_id,
-                                                                     conversation["active_investigation_id"], selected):
+        if observation is None:
+            return set()
+        try:
+            observation.check_admission(conn)
+        except ObservationDenied:
             return set()
         return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
-                                  selected_investigation_id=selected, retention_seconds=retention_seconds)
+                                  selected_investigation_id=observation.prior_evidence_scope(conn),
+                                  retention_seconds=retention_seconds)
 
     def admit_temporary_evidence() -> None:
         # Recheck even when no retained evidence IDs caused a lookup. Share
@@ -301,7 +306,8 @@ def assemble_claimed_turn(
 
     if topology_refresh is not None and connections and settings.allow_egress and after_batch is None:
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
-                              connections=connections, live_observations=accepted if archive_tool_history else None)
+                              connections=connections, display_independent=display_independent,
+                              live_observations=accepted if archive_tool_history else None)
 
     def bind_batch(selected_id: UUID | None) -> AfterBatch:
         notify = after_batch(selected_id) if after_batch is not None else None

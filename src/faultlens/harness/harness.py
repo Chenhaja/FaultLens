@@ -116,7 +116,13 @@ async def _assemble_turn(
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
 
     running = history.running_investigation
-    selected_investigation_id = running.investigation_id if running is not None else None
+    selected_investigation_id = (
+        loaded.selected_investigation_id if loaded is not None else
+        running.investigation_id if running is not None else None
+    )
+    # Until the old saved-observation readers are retired, their lookups still
+    # need the original group scope. It is not model context or dispatch authority.
+    legacy_selection = running.investigation_id if running is not None else None
     tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
     if session is not None and turn.snapshot_preparer is not None:
         prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)
@@ -190,7 +196,7 @@ async def _assemble_turn(
             tool_context_factory=tool_context, tool_wal=turn.tool_wal, tool_finished=turn.tool_finished,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
             non_investigative_tools=turn.non_investigative_tools,
-            after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
+            after_batch=turn.bind_after_batch(legacy_selection) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
             trajectory=trajectory, observation_proof=turn.observation_proof,
             observation_connections=turn.observation_connections,

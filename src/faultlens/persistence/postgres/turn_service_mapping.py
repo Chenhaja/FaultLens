@@ -39,6 +39,7 @@ class PostgresTurnServiceMapping:
               or type(identity.call_index) is not int or identity.call_index < 0):
             raise ObservationDenied("service_mapping_not_allowed")
         key = (owner.conversation_id, owner.turn_id, identity.model_turn, identity.call_id)
+        receipt_scope = None if owner.display_independent else owner.selected_investigation_id
         # Batch position is an exact receipt field, not part of the logical key.
         # Keep a fingerprint rather than a second copy of arguments or config.
         digest = sha256(json.dumps([identity.call_index, arguments, connection_id], ensure_ascii=True, sort_keys=True,
@@ -51,7 +52,7 @@ class PostgresTurnServiceMapping:
             ).fetchone()
             if prior is not None:
                 if (prior["inputs_digest"], prior["selected_investigation_id"]) != (
-                    digest, owner.selected_investigation_id,
+                    digest, receipt_scope,
                 ):
                     raise ValueError("mapping receipt logical call mismatch")
                 return _receipt(prior["mapping_id"], prior["status"], prior["error_code"])
@@ -64,7 +65,7 @@ class PostgresTurnServiceMapping:
                 "INSERT INTO turn_service_mapping_receipts "
                 "(conversation_id,turn_id,model_turn,call_id,selected_investigation_id,inputs_digest,mapping_id,error_code) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                (*key, owner.selected_investigation_id, digest, mapping_id, rejection),
+                (*key, receipt_scope, digest, mapping_id, rejection),
             )
             return _receipt(mapping_id, arguments.get("status"), rejection)
 
@@ -124,7 +125,8 @@ class PostgresTurnServiceMapping:
                 JOIN messages assistant ON (assistant.conversation_id,assistant.id)=(prior.conversation_id,prior.assistant_message_id)
                 JOIN investigation_turns formal ON (formal.conversation_id,formal.turn_id)=(prior.conversation_id,prior.id)
                 WHERE prior.conversation_id=%s AND prior.id=%s AND prior.tool_trajectory IS NOT NULL
-                  AND formal.result_type IN ('report','handoff') AND prior.status IN ('succeeded','handed_off')
+                  AND COALESCE(prior.result_type, formal.result_type) IN ('report','handoff')
+                  AND prior.status IN ('succeeded','handed_off')
                   AND assistant.role='assistant' AND prior.error_code IS NULL
                   AND %s<prior.model_turn AND older.seq<newer.seq
             """, (owner.turn_id, owner.conversation_id, turn_id, earlier_round)).fetchone()
@@ -136,10 +138,11 @@ class PostgresTurnServiceMapping:
         self, conn: Any, model_turn: int, evidence_id: UUID, source: str, connection_id: str,
         identifier: str,
     ) -> UUID | None:
-        # The checked owner transaction is already holding conversation, Turn,
-        # worker and Investigation. Use a fresh snapshot after the 041 lock.
-        lock_turn_evidence_availability(conn)
+        # The owner transaction already holds the conversation and live claim.
+        # Recheck the old prior scope separately, before locking availability.
         owner = self.owner
+        prior_scope = owner.prior_evidence_scope(conn)
+        lock_turn_evidence_availability(conn)
         row = conn.execute(
             """
             SELECT e.turn_id FROM turn_evidence e
@@ -159,7 +162,7 @@ class PostgresTurnServiceMapping:
                   JOIN messages newer ON (newer.conversation_id,newer.id)=(current.conversation_id,current.user_message_id)
                   JOIN messages delivered ON (delivered.conversation_id,delivered.id)=(prior.conversation_id,prior.assistant_message_id)
                   WHERE (link.conversation_id,link.turn_id)=(e.conversation_id,e.turn_id)
-                    AND link.investigation_id=%s AND link.result_type IN ('report','handoff')
+                    AND link.investigation_id=%s AND COALESCE(prior.result_type,link.result_type) IN ('report','handoff')
                     AND prior.status IN ('succeeded','handed_off') AND delivered.role='assistant'
                     AND prior.error_code IS NULL AND e.model_turn<prior.model_turn AND older.seq<newer.seq
               ))
@@ -167,6 +170,6 @@ class PostgresTurnServiceMapping:
             """,
             (evidence_id, owner.conversation_id, source, connection_id, self.evidence_retention_seconds,
              identifier, identifier, identifier, identifier, owner.turn_id, model_turn, owner.turn_id,
-             owner.selected_investigation_id),
+             prior_scope),
         ).fetchone()
         return row["turn_id"] if row is not None else None
