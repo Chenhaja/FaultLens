@@ -100,17 +100,7 @@ class AgentRunResult:
         return self.report
 
 
-class NormalModelDirective(Enum):
-    """The Harness withheld the response; spend the next normal round."""
-
-    NEXT_ROUND = "next_round"
-
-
 ModelCall = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Awaitable[dict[str, Any]]]
-NormalModelCall = Callable[
-    [int, list[dict[str, Any]], list[dict[str, Any]] | None, bool],
-    Awaitable[dict[str, Any] | NormalModelDirective],
-]
 ToolExecutor = Callable[[dict[str, Any]], Awaitable[Any]]
 
 
@@ -141,7 +131,6 @@ class AgentRunInput:
     non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
-    normal_model_call: NormalModelCall | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -178,9 +167,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 instruction = _REPORT_REQUEST if allow_handoff else _CONTROL_FINAL_REQUEST
                 request_messages = _with_instruction(request_messages, instruction)
             try:
-                response = (await runtime.normal_model_call(model_turn, request_messages, request_tools, final_round)
-                            if runtime.normal_model_call is not None
-                            else await runtime.model_call(request_messages, request_tools))
+                response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
                 report_expected = allow_handoff and (final_round or (request_tools == [] and has_investigation_material))
                 undeliverable_prose = (
@@ -190,8 +177,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 if (report_expected and exc.code in _UNDELIVERABLE_REPORT_ERRORS) or undeliverable_prose:
                     return await _handoff(runtime, model_turn)
                 raise
-            if response is NormalModelDirective.NEXT_ROUND:
-                continue
             message, finish = _assistant_response(response)
             if request_tools == [] and _returns_tools(message, finish):
                 return run_result(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")

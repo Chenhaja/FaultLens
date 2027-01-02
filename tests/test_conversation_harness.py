@@ -11,9 +11,11 @@ import pytest
 
 from faultlens.bootstrap import assemble_claimed_turn
 from faultlens.context.request import PreparedConversation
-from faultlens.harness import ClaimedTurnInput, run_turn
+from faultlens.harness import ClaimedTurnInput, Sessions, run_turn
 from faultlens.model import ModelFailure
-from faultlens.persistence.contracts.conversation_repository import ConversationHistory
+from faultlens.persistence.contracts.conversation_repository import (
+    ConversationHistory, ConversationSnapshot, SavedTurn, SessionCursor, SessionLoad, TurnSaveError, TurnSegment,
+)
 from faultlens.react_loop import AgentRunStatus
 from faultlens.safety import SensitivePolicy
 from faultlens.tool_registry import build_default_registry
@@ -83,6 +85,64 @@ def test_harness_assembles_one_turn_from_narrow_capabilities_and_delivers() -> N
     assert result.report == "hello back"
     assert len(delivery.calls) == 1
     assert delivery.calls[0][0][-1] == {"role": "assistant", "content": "hello back"}
+
+
+@pytest.mark.parametrize("persistence_fails", [True, False], ids=["save-error", "fenced-rejection"])
+def test_harness_keeps_only_an_unpersisted_result_not_an_explicitly_rejected_result(persistence_fails, caplog):
+    snapshot = ConversationSnapshot("Frozen instructions", [], [], False)
+    model_history = []
+    attempts = []
+
+    class Source:
+        def __init__(self, number):
+            self.number = number
+
+        async def load_session(self, after):
+            return SessionLoad(
+                SessionCursor(self.number, self.number, 0), after is not None, [], [],
+                TurnSegment(self.number, {"id": str(self.number), "seq": self.number,
+                                          "role": "user", "content": f"input {self.number}"}),
+                ConversationHistory([], None, []), snapshot,
+            )
+
+    class Preparer(FakeContext):
+        async def prepare_session(self, history, model, frozen):
+            assert frozen == snapshot
+            return await self.prepare(history, model)
+
+    class Delivery:
+        async def deliver(self, messages, result, **_):
+            attempts.append(result.assistant_content)
+            if len(attempts) == 1:
+                if persistence_fails:
+                    raise TurnSaveError
+                return None
+            return SavedTurn(3, messages[-1])
+
+    async def model(messages, tools):
+        model_history.append([item["content"] for item in messages])
+        return {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "hot answer" if len(model_history) == 1 else "next answer",
+        }}]}
+
+    async def scenario():
+        delivery = Delivery()
+        hot = Sessions()
+        for number, sessions in [(1, hot), (2, hot), (3, Sessions())]:
+            result = await run_turn(ClaimedTurnInput(
+                "conversation", str(number), FakeContext(), FakeContext(), model, lambda reply, _: (reply, 0),
+                FakeGate(), lambda: None, delivery, unexpected_tool,
+                session_source=Source(number), snapshot_preparer=Preparer(),
+            ), sessions=sessions)
+            assert result.status is AgentRunStatus.NONE
+            assert result.assistant_content == ("hot answer" if number == 1 else "next answer")
+
+    asyncio.run(scenario())
+    assert model_history == [
+        ["input 1"], ["input 1", "hot answer", "input 2"] if persistence_fails else ["input 2"], ["input 3"],
+    ]
+    assert attempts == ["hot answer", "next answer", "next answer"]
+    assert sum(getattr(record, "event", None) == "turn_delivery_persistence_failed" for record in caplog.records) == int(persistence_fails)
 
 
 def _claimed_turn(registry, pool=None):
