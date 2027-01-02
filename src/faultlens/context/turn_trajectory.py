@@ -215,6 +215,10 @@ def _archived_read_receipt(body: Any) -> dict[str, Any]:
         receipt["error_code"] = code
     if (reason := body.get("report_unavailable_reason")) in ("capacity", "expired"):
         receipt["report_unavailable_reason"] = reason
+    if body.get("truncated") is True:
+        receipt["truncated"] = True
+        if body.get("truncation_reason") == "tool_result_token_limit":
+            receipt["truncation_reason"] = "tool_result_token_limit"
     return receipt
 
 
@@ -302,7 +306,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                 "name": function["name"], "arguments": function["arguments"],
             }})
             if function["name"] == "read_context_message":
-                result_body = encode_tool_result(_archived_read_receipt(body))
+                result_body = _archive_result_body(function["name"], result_body)
             elif (function["name"] == "ask_user" and isinstance(body, dict)
                     and body.get("status") == "question" and body.get("call_id") == call_id):
                 result_body = encode_tool_result({**body, "call_id": replay_id})
