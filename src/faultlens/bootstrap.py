@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Coroutine
 from functools import partial
 from typing import Any
 from uuid import UUID
 
-from psycopg_pool import ConnectionPool
+from psycopg import Error as PostgresError
+from psycopg_pool import ConnectionPool, PoolTimeout
 
-from faultlens.config import Settings
+from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
+from faultlens.context.evidence_request import EvidenceRef, project_available_evidence
 from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
 from faultlens.conversations import read_context_message
@@ -19,15 +22,21 @@ from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
+from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, available_evidence
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
+from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
+from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
 from faultlens.safety import SensitiveFailure, SensitivePolicy
-from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
+from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
+from faultlens.tools.loki import LokiToolConfig, query_loki
 from faultlens.tools.observation import ObservationAccess
 from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
-from faultlens.tools.tempo import TempoSearchConfig, search_tempo
+from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
+from faultlens.tools.tempo import TempoToolConfig, observe_tempo
+from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
 
 def assemble_claimed_turn(
@@ -37,35 +46,72 @@ def assemble_claimed_turn(
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
+    after_batch: Callable[[UUID | None], AfterBatch] | None = None,
+    topology_refresh: BackgroundTopologyRefresh | None = None,
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
     turn_uuid = UUID(turn_id)
+    connections = {source: url for source, url in (
+        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
+    ) if url is not None}
+    retention_seconds = getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS)
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
+    selected: UUID | None = None
+    tempo = TempoToolConfig.configured(settings)
+    loki = LokiToolConfig.configured(settings)
     observation_bindings = {
         "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
-        "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+        "tempo_discover": (tempo, observe_tempo),
+        "tempo_search": (tempo, observe_tempo),
+        "tempo_read_trace": (tempo, observe_tempo),
+        "loki_discover": (loki, query_loki),
+        "loki_query_logs": (loki, query_loki),
+        "loki_query_stats": (loki, query_loki),
     }
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
+    observation_sources = {name: name.split("_", 1)[0] for name in observation_bindings} | READ_EVIDENCE_TOOLS
+    saved_reads = {name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections}
+    observation_tools.update({name: partial(read_evidence, settings=settings, process=policy.process)
+                              for name in saved_reads})
     capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
+        nonlocal selected
+        selected = selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
+        evidence = PostgresTurnEvidence(observation, retention_seconds)
 
         def context_for(call: ToolCall) -> AgentToolContext:
+            source = saved_reads.get(call.name)
+            if source is not None:
+                return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": evidence.read})
             config, _ = observation_bindings.get(call.name, (None, None))
             if config is not None:
                 return config.context(ObservationAccess(observation.admit, observation.save))
             return AgentToolContext({}, {}, {})
 
         return context_for
-    connections = {source: url for source, url in (
-        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
-    ) if url is not None}
 
     async def service_mappings() -> list[dict[str, Any]]:
         return await asyncio.to_thread(load_verified_service_mappings, pool, connections)
+
+    async def historical_topology() -> list[dict[str, Any]]:
+        try:
+            return await asyncio.to_thread(load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"])
+        except (PostgresError, PoolTimeout):
+            logging.getLogger(__name__).warning("Historical topology unavailable", extra={
+                "event": "historical_turn_topology_unavailable", "turn_id": turn_id,
+            })
+            return []
+
+    preparer = ConversationContextPreparerAdapter(
+        settings, policy, capability.schemas,
+        load_service_mappings=service_mappings if connections else None,
+        load_historical_topology=historical_topology if "tempo" in connections and settings.allow_egress else None,
+    )
 
     async def execute_tool(call: dict[str, Any]) -> tuple[Any, int]:
         try:
@@ -79,23 +125,41 @@ def assemble_claimed_turn(
             capability.validate_batch(safe_response)
         return safe_response, count
 
+    def live_evidence(refs: set[EvidenceRef]) -> set[EvidenceRef]:
+        # Model task creation shares this transaction with cancellation and
+        # availability. No external call runs while the locks are held.
+        conn = gate.admission_connection
+        if conn is None:
+            raise ModelFailure("turn_execution_failed")
+        conversation = conn.execute("SELECT active_investigation_id FROM conversations WHERE id=%s",
+                                    (conversation_id,)).fetchone()
+        if conversation is None or not observation_selection_matches(conn, conversation_id,
+                                                                     conversation["active_investigation_id"], selected):
+            return set()
+        return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
+                                  selected_investigation_id=selected, retention_seconds=retention_seconds)
+
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
-        request = project_no_tool_request(messages) if tools == [] else messages
+        rendered = any(message["role"] == "system" for message in messages)
+        request = project_available_evidence(messages, observation_sources, live_evidence, rendered=rendered)
+        if tools == []:
+            request = project_no_tool_request(request)
         if connections:
             request = fit_optional_service_mappings(settings, request, tools)
-        return complete(settings, request, tools=tools)
+        return complete(settings, preparer.project_historical_topology(request, tools), tools=tools)
+
+    if topology_refresh is not None and connections and settings.allow_egress and after_batch is None:
+        after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
+                              connections=connections)
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
         context=store,
-        preparer=ConversationContextPreparerAdapter(
-            settings, policy, capability.schemas,
-            load_service_mappings=service_mappings if connections else None,
-        ),
+        preparer=preparer,
         model=model_request,
         prepare_response=prepare_response,
-        gate=PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned),
+        gate=gate,
         settle_cancel=partial(settle_cancel, turn_id, attempt_id),
         delivery=store,
         execute_tool=execute_tool,
@@ -105,4 +169,12 @@ def assemble_claimed_turn(
         worker_run_id=str(worker_run_id),
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
+        # Writes a frontier for the original Harness path only; takeover and
+        # Worker/supervisor routing to recover_turn are separate work.
+        recovery_frontier=(PostgresTurnRecovery(
+            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
+            evidence_retention_seconds=getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS),
+            prometheus_connection_id=settings.prometheus_url if settings.allow_egress else None,
+        ) if "prometheus_query" in observation_tools else None),
+        bind_after_batch=after_batch,
     )

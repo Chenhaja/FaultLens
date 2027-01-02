@@ -38,6 +38,7 @@ def append_mapping(
     source: str, query_identifier: str, status: str,
     evidence_id: UUID | None, uncertainty: str,
     expected_investigation_id: UUID | None = None,
+    turn_topology_batch_id: UUID | None = None,
 ) -> UUID:
     """Append an Agent assertion; evidence is mechanically checked, not semantically interpreted."""
     if status not in {"candidate", "verified"}:
@@ -48,6 +49,8 @@ def append_mapping(
     if scope is not None and (not isinstance(scope, str) or not scope.strip()):
         raise ValueError("scope must be explicit or unknown")
 
+    if turn_topology_batch_id is not None and (status != "candidate" or scope is not None or evidence_id is None):
+        raise ValueError("Turn topology mappings require candidate provenance")
     evidence_fields: tuple[Any, ...] = (None, None, scope, None)
     if status == "verified":
         if evidence_id is None:
@@ -101,19 +104,23 @@ def append_mapping(
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                  (f"{connection_id}:{scope or ''}:{service}",))
     row = conn.execute(
-        "SELECT COALESCE(MAX(version),0)+1 AS next_version FROM service_mapping_versions "
-        "WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s AND service=%s",
-        (connection_id, scope, service),
+        "SELECT COALESCE(MAX(version),0)+1 AS next_version FROM service_mapping_versions m "
+        "WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s AND service=%s "
+        "AND (to_jsonb(m)->>'turn_topology_batch_id' IS NOT NULL)=%s",
+        (connection_id, scope, service, turn_topology_batch_id is not None),
     ).fetchone()
     next_version = row["next_version"] if hasattr(row, "keys") else row[0]
     identifier = uuid4()
+    parameters = (identifier, service, connection_id, scope, source, query_identifier, status,
+                  evidence_id, *evidence_fields, uncertainty, next_version)
+    # Keep the original write unchanged for manual, legacy and Agent mappings.
+    columns, extra = (",turn_topology_batch_id", ",%s") if turn_topology_batch_id is not None else ("", "")
     conn.execute(
-        """INSERT INTO service_mapping_versions
+        f"""INSERT INTO service_mapping_versions
            (id,service,connection_id,scope,source,query_identifier,status,evidence_id,
-            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-        (identifier, service, connection_id, scope, source, query_identifier, status,
-         evidence_id, *evidence_fields, uncertainty, next_version),
+            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version{columns})
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s{extra})""",
+        (*parameters, turn_topology_batch_id) if turn_topology_batch_id is not None else parameters,
     )
     return identifier
 
@@ -186,8 +193,11 @@ def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
     if not 1 <= limit <= 1000:
         raise ValueError("invalid mapping limit")
     rows = conn.execute(
-        """SELECT * FROM service_mapping_versions WHERE connection_id=%s
-           AND scope IS NOT DISTINCT FROM %s ORDER BY recorded_at DESC,id LIMIT %s""",
+        """SELECT m.id,m.service,m.connection_id,m.scope,m.source,m.query_identifier,m.status,m.evidence_id,
+                  m.evidence_source,m.evidence_target,m.evidence_scope,m.evidence_investigation_id,
+                  m.observed_at,m.uncertainty,m.version,m.recorded_at
+           FROM service_mapping_versions m WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s
+           AND to_jsonb(m)->>'turn_topology_batch_id' IS NULL ORDER BY recorded_at DESC,id LIMIT %s""",
         (connection_id, scope, limit),
     ).fetchall()
     return [dict(row) for row in rows]
