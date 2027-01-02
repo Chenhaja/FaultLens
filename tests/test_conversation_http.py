@@ -1064,7 +1064,7 @@ from faultlens import bootstrap, worker
 from faultlens.context import request
 source = Path({str(source)!r})
 request.CORE_SYSTEM_PROMPT = 'System settings revision: ' + source.read_text(encoding='utf-8')
-bootstrap.load_verified_service_mappings = lambda *_: [{{'service': source.read_text(encoding='utf-8')}}]
+bootstrap.load_verified_service_mappings = lambda *_, archive_only=False: [{{'service': source.read_text(encoding='utf-8')}}]
 """
     pre_session = """
 original = worker.run_claimed_attempt
@@ -2022,10 +2022,15 @@ def test_cold_session_replays_complete_batches_without_provider_id_collisions(ap
     assert [c["function"] for c in assistant["tool_calls"]] == [c["function"] for c in calls]
     historical_ids = [call["id"] for call in assistant["tool_calls"]]
     assert len(set(historical_ids)) == 2 and set(historical_ids).isdisjoint({"provider-reused", "bad-source"})
-    assert [first_tool, second_tool] == [
-        {**item, "tool_call_id": historical_id}
-        for item, historical_id in zip(first_round_results, historical_ids, strict=True)
-    ]
+    assert first_tool["role"] == second_tool["role"] == "tool"
+    assert [first_tool["tool_call_id"], second_tool["tool_call_id"]] == historical_ids
+    assert json.loads(first_tool["content"]) == {
+        "status": "read", "archive_body_omitted": True, "message_id": first["user_message_id"],
+    }
+    assert json.loads(second_tool["content"]) == {
+        "status": "unavailable", "archive_body_omitted": True, "message_id": "not-a-uuid",
+    }
+    assert json.dumps(app.calls[2]["body"], ensure_ascii=False).count(first_user) == 1
     assert final_reply == {"role": "assistant", "content": report}
     assert current == {"role": "user", "content": newer}
     assert app.calls[3]["body"]["messages"][-2:] == first_round_results
@@ -2097,7 +2102,7 @@ def test_conversation_turn_reads_scoped_original_and_delivers_report(app: Harnes
     assert body["evidence"] == []
     call, = body["tool_calls"]
     assert call == {"id": str(UUID(call["id"])), "tool_name": "read_context_message", "model_turn": 1,
-                    "call_index": 0, "status": "completed", "result": {}}
+                    "call_index": 0, "status": "completed" if own_source else "failed", "result": {}}
     assert "scoped-original" not in detail.text and "reasoning_content" not in detail.text
     assert app.client.get(f"/api/investigations/{uuid4()}").status_code == 404
     assert len(app.calls) == 3 and not app.reply_overflow

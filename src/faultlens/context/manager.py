@@ -358,7 +358,8 @@ def compact_messages(
             keep.add(call_index)
 
     latest_tool_index = next(
-        (index for index in range(len(copied) - 1, -1, -1) if copied[index].get("role") == "tool"),
+        (index for index in range(len(copied) - 1, -1, -1)
+         if copied[index].get("role") == "tool" and copied[index].get("tool_call_id") not in retired_ask_user_calls),
         None,
     )
     latest_batch: set[int] = set()
