@@ -179,7 +179,10 @@ def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> Tool
         raise ValueError(f"ToolSet {name} contains a schema without a function name")
     if len(set(names)) != len(names):
         raise ValueError(f"ToolSet {name} contains duplicate tool names")
-    policies = {"chat": CHAT_TOOLSET, "investigation": INVESTIGATION_TOOLSET, "rcaeval": RCA_EVAL_TOOLSET}
+    policies = {
+        "chat": CHAT_TOOLSET, "investigation": INVESTIGATION_TOOLSET,
+        "legacy_investigation": LEGACY_INVESTIGATION_TOOLSET, "rcaeval": RCA_EVAL_TOOLSET,
+    }
     try:
         policy = policies[name]
     except KeyError as exc:
@@ -189,7 +192,8 @@ def toolset_for_schemas(name: str, schemas: Iterable[Mapping[str, Any]]) -> Tool
     return ToolSet(name, frozenset(names))
 
 # Flow policy is explicit and inert.  Adding a declaration does not alter any set.
-CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))
+CHAT_TOOLSET = ToolSet("chat", frozenset({"create_investigation"}))  # Legacy declaration only.
+CONVERSATION_TOOLSET = ToolSet("conversation", frozenset({"ask_user", "read_context_message"}))
 INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
     "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
@@ -197,6 +201,10 @@ INVESTIGATION_TOOLSET = ToolSet("investigation", frozenset({
     "tcp_tls_check", "http_health_check", "ask_user", "submit_service_mapping",
     "read_context_message",
 }))
+# Only the pre-cutover investigation job still delivers through the structured report tool.
+LEGACY_INVESTIGATION_TOOLSET = ToolSet(
+    "legacy_investigation", INVESTIGATION_TOOLSET.tool_names | {"submit_report"},
+)
 RCAEval_TOOLSET = ToolSet("rcaeval", frozenset({
     "describe_case", "list_metrics", "get_metric", "search_logs", "trace_summary", "call_graph", "submit_report",
 }))

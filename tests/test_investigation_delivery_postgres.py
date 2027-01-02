@@ -1,6 +1,9 @@
 """PostgreSQL seam tests for ReAct Turn delivery."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,11 +18,19 @@ from psycopg_pool import ConnectionPool
 from procrastinate.schema import SchemaManager
 
 from faultlens import migrate
+from faultlens.context.request import ConversationContextPreparerAdapter
+from faultlens.conversations import create_conversation, history, submit
 from faultlens.db import create_pool
+from faultlens.harness import ClaimedTurnInput, TurnInput, run_turn
 from faultlens.investigation_view import investigation_view
 from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports, detail
-from faultlens.persistence.postgres.conversation_repository import deliver_turn, running_investigation_context
-from faultlens.react_loop import AgentRunResult, AgentRunStatus
+from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn, running_investigation_context
+from faultlens.queue import create_queue
+from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
+from faultlens.safety import SensitivePolicy
+from faultlens.tokens import load_tokenizer
+from faultlens.tool_pipeline import validate_arguments
+from faultlens.tool_registry import ToolSet, build_default_registry
 
 ROOT = Path(__file__).resolve().parents[1]
 DSN = os.environ.get(
@@ -135,11 +146,31 @@ def test_report_is_readable_from_the_investigation_view(delivery_db) -> None:
     conversation_id, _, turn_id = _seed_turn(delivery_db)
     body = "## API outage\nThe upstream response timed out."
 
-    investigation_id = deliver_turn(
-        delivery_db, conversation_id, turn_id, [],
-        AgentRunResult(AgentRunStatus.REPORT, report=body, model_turn=2),
-    )
+    messages = [{"role": "user", "content": "Why did the API time out?"}]
 
+    async def model(history, tools):
+        if history[-1]["role"] == "user":
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "trace", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            }}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": body}}]}
+
+    async def lookup(call):
+        return {"status": "success", "observation": "Upstream timeout"}
+
+    investigation_id = None
+
+    async def deliver(history, result):
+        nonlocal investigation_id
+        investigation_id = deliver_turn(delivery_db, conversation_id, turn_id, history, result)
+
+    result = asyncio.run(run_turn(TurnInput(
+        AgentRunInput(messages, model, tools=[{"name": "lookup"}], execute_tool=lookup), deliver,
+    )))
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+    assert result.report == body
+    assert investigation_id is not None
     view = investigation_view(delivery_db, investigation_id)
     assert view["status"] == "completed"
     assert view["display_name"] == "API outage"
@@ -156,12 +187,14 @@ def test_handoff_materializes_running_investigation_and_question_receipt(deliver
     investigation_id = deliver_turn(
         delivery_db, conversation_id, turn_id, [],
         AgentRunResult(AgentRunStatus.HANDOFF, report="which region?", question_receipt=receipt, model_turn=1),
+        sensitive_processed=True,
     )
 
     assert investigation_id is not None
     assert _row(delivery_db, "SELECT status FROM investigations WHERE id=%s", (investigation_id,))["status"] == "running"
-    turn = _row(delivery_db, "SELECT status,response,investigation_id FROM turns WHERE id=%s", (turn_id,))
+    turn = _row(delivery_db, "SELECT status,response,investigation_id,sensitive_processed FROM turns WHERE id=%s", (turn_id,))
     assert turn["status"] == "handed_off"
+    assert turn["sensitive_processed"] is True
     assert turn["investigation_id"] == investigation_id
     assert turn["response"]["question_receipt"] == receipt
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == investigation_id
@@ -189,6 +222,7 @@ def test_follow_up_handoff_and_report_share_the_original_investigation(delivery_
     assert deliver_turn(
         delivery_db, conversation_id, follow_up_turn, [],
         AgentRunResult(AgentRunStatus.HANDOFF, report="Which cluster?", model_turn=1),
+        selected_investigation_id=investigation_id,
     ) == investigation_id
     assert investigation_view(delivery_db, investigation_id)["status"] == "running"
 
@@ -197,6 +231,7 @@ def test_follow_up_handoff_and_report_share_the_original_investigation(delivery_
     assert deliver_turn(
         delivery_db, conversation_id, final_turn, [],
         AgentRunResult(AgentRunStatus.REPORT, report="EU cluster A outage", model_turn=2),
+        selected_investigation_id=investigation_id,
     ) == investigation_id
 
     view = investigation_view(delivery_db, investigation_id)
@@ -214,6 +249,84 @@ def test_follow_up_handoff_and_report_share_the_original_investigation(delivery_
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == investigation_id
 
 
+def test_reply_using_inherited_tool_history_does_not_complete_running_investigation(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more evidence"),
+    )
+    _, _, followup = _seed_turn(delivery_db, conversation, content="What does that observation mean?")
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "old", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "old", "content": '{"latency_ms":500}'},
+        {"role": "user", "content": "What does that observation mean?"},
+    ]
+
+    async def model(messages, tools):
+        assert messages[-2]["content"] == '{"latency_ms":500}'
+        return {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "The request took half a second.",
+        }}]}
+
+    selected = running_investigation_context(delivery_db, conversation)
+    assert selected == investigation
+
+    async def deliver(messages, result):
+        deliver_turn(delivery_db, conversation, followup, messages, result, selected_investigation_id=selected)
+
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(history, model), deliver)))
+    assert result.status is AgentRunStatus.NONE
+    assert result.assistant_content == "The request took half a second."
+    view = investigation_view(delivery_db, investigation)
+    assert view["status"] == "running"
+    assert [turn["id"] for turn in view["turns"]] == [origin]
+
+
+@pytest.mark.parametrize("compensation", [
+    pytest.param({"finish_reason": "stop", "message": {"role": "assistant", "content": ""}}, id="empty"),
+    pytest.param({"finish_reason": "max_tokens", "message": {"role": "assistant", "content": "Partial summary"}}, id="truncated"),
+    pytest.param({"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "Not a handoff", "tool_calls": [{"id": "forbidden"}],
+    }}, id="unexpected-tool"),
+])
+def test_final_report_compensation_failures_are_view_metadata_not_assistant_messages(delivery_db, compensation) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need evidence"),
+    )
+    _, _, followup = _seed_turn(delivery_db, conversation, content="Continue the investigation")
+    replies = iter([
+        {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Incomplete final"}}]},
+        {"choices": [compensation]},
+    ])
+    requests = []
+    messages = [{"role": "user", "content": "Continue the investigation"}]
+
+    async def model(history, tools):
+        requests.append((list(history), tools))
+        return next(replies)
+
+    selected = running_investigation_context(delivery_db, conversation)
+    assert selected == investigation
+
+    async def deliver(history, result):
+        deliver_turn(delivery_db, conversation, followup, history, result, selected_investigation_id=selected)
+
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, max_model_turns=1), deliver)))
+    assert result.status is AgentRunStatus.FAILED
+    assert result.report == ""
+    assert result.model_turn == 1
+    assert [tools for _, tools in requests] == [[], []]
+    assert [item["role"] for item in messages] == ["user"]
+    view = investigation_view(delivery_db, investigation)
+    assert view["status"] == "running"
+    assert view["report"] is None
+    failed = view["turns"][-1]
+    assert (failed["id"], failed["result_type"], failed["assistant_content"]) == (followup, "failed", None)
+    assert failed["error_message"] == "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
+
+
 def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db) -> None:
     conversation_id, _, first_turn = _seed_turn(delivery_db)
     assert running_investigation_context(delivery_db, conversation_id) is None
@@ -227,6 +340,7 @@ def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db
     assert deliver_turn(
         delivery_db, conversation_id, second_turn, [],
         AgentRunResult(AgentRunStatus.REPORT, report="First report", model_turn=1),
+        selected_investigation_id=first_id,
     ) == first_id
     assert running_investigation_context(delivery_db, conversation_id) is None
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == first_id
@@ -325,14 +439,14 @@ def test_view_preserves_legacy_origin_when_a_failed_turn_is_linked(delivery_db) 
     _, _, ordinary_turn = _seed_turn(delivery_db, conversation_id, content="Ordinary question")
     assert deliver_turn(delivery_db, conversation_id, ordinary_turn, [], AgentRunResult(AgentRunStatus.NONE, report="Ordinary answer")) is None
     _, _, failed_turn = _seed_turn(delivery_db, conversation_id, content="Follow-up")
-    assert deliver_turn(delivery_db, conversation_id, failed_turn, [], AgentRunResult(AgentRunStatus.FAILED, error_code="model_error")) == investigation_id
+    assert deliver_turn(delivery_db, conversation_id, failed_turn, [], AgentRunResult(AgentRunStatus.FAILED, error_code="model_error")) is None
 
     view = investigation_view(delivery_db, investigation_id)
     assert view["status"] == "running"
     assert view["display_name"] == "Original incident question"
     assert view["report"] is None
-    assert [(turn["id"], turn["result_type"]) for turn in view["turns"]] == [(origin_turn, "handoff"), (failed_turn, "failed")]
-    assert view["turns"][1]["error_code"] == "model_error"
+    assert [(turn["id"], turn["result_type"]) for turn in view["turns"]] == [(origin_turn, "handoff")]
+    assert history(delivery_db, conversation_id)["turns"][-1]["error_code"] == "model_error"
     assert [call["id"] for call in view["tool_calls"]] == [legacy_call]
     assert [item["id"] for item in view["evidence"]] == [legacy_evidence]
 
@@ -372,7 +486,10 @@ def test_view_collects_only_linked_turn_tools_and_evidence(delivery_db) -> None:
     deliver_turn(delivery_db, conversation, ordinary, [], AgentRunResult(AgentRunStatus.NONE, report="No change"))
     _, _, continuation = _seed_turn(delivery_db, conversation)
     next_calls, next_evidence = _seed_turn_records(delivery_db, conversation, continuation)
-    deliver_turn(delivery_db, conversation, continuation, [], AgentRunResult(AgentRunStatus.REPORT, report="Report", model_turn=3))
+    deliver_turn(
+        delivery_db, conversation, continuation, [], AgentRunResult(AgentRunStatus.REPORT, report="Report", model_turn=3),
+        selected_investigation_id=investigation,
+    )
 
     view = investigation_view(delivery_db, investigation)
     assert [turn["id"] for turn in view["turns"]] == [origin, continuation]
@@ -527,3 +644,178 @@ def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
     assert conversation == {"active_investigation_id": None, "context_summary": None}
     assert _row(delivery_db, "SELECT count(*) AS n FROM investigations")["n"] == 0
     assert _row(delivery_db, "SELECT count(*) AS n FROM messages WHERE conversation_id=%s", (conversation_id,))["n"] == 1
+
+
+def test_question_handoff_then_ordinary_message_uses_running_context_without_linking(delivery_db) -> None:
+    settings = SimpleNamespace(
+        dsn=delivery_db.conninfo, auth_password="", model_key="", sensitive_secrets=(),
+        sensitive_fields=(), sensitive_patterns=(), model_name="deepseek-flash", thinking="disabled",
+        max_input_tokens=8192, max_output_tokens=128, token_reserve=32,
+        token_counter=load_tokenizer(Path(os.environ.get(
+            "FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41"),
+        ))),
+    )
+    _, task, _ = create_queue(settings)
+    conversation = create_conversation(delivery_db)["id"]
+    first = submit(delivery_db, task, conversation, "API errors after release", uuid4(), "first")
+    first_turn = first["id"]
+    _, evidence = _seed_turn_records(delivery_db, conversation, first_turn)
+    worker = uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+
+    class Gate:
+        @contextmanager
+        def admit_model(self):
+            yield True
+
+        @contextmanager
+        def watch(self):
+            yield "running"
+
+    toolset = ToolSet("investigation", frozenset({"ask_user"}))
+    registry = build_default_registry()
+    preparer = ConversationContextPreparerAdapter(settings, SensitivePolicy(settings), lambda: toolset.schemas(registry))
+
+    async def execute(call, context, sensitive_processed):
+        tool = validate_arguments(registry, toolset, call["name"], call["arguments"])
+        return tool.executor(call["arguments"], call["id"])
+
+    def run(turn_id, model):
+        attempt = uuid4()
+        with delivery_db.connection() as conn:
+            conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, turn_id))
+        store = PostgresConversationRepository(delivery_db, conversation, turn_id, attempt, worker)
+        return asyncio.run(run_turn(ClaimedTurnInput(
+            str(conversation), str(turn_id), store, preparer, model, lambda response: (response, 0),
+            Gate(), lambda: None, store, execute,
+        )))
+
+    calls = []
+
+    async def ask(messages, tools):
+        from fastapi import HTTPException
+
+        calls.append("ask")
+        with pytest.raises(HTTPException) as busy:
+            submit(delivery_db, task, conversation, "too early", uuid4(), "busy")
+        assert busy.value.status_code == 409
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": "question-1", "type": "function", "function": {
+                    "name": "ask_user", "arguments": json.dumps({
+                        "question": "Which region?", "missing_information_significance": "Limits evidence scope",
+                    }),
+                },
+            }],
+        }}]}
+
+    first_result = run(first_turn, ask)
+    assert first_result.status is AgentRunStatus.HANDOFF
+    assert first_result.question_receipt["call_id"] == "question-1"
+    assert calls == ["ask"]
+    after_question = history(delivery_db, conversation)
+    active = after_question["active_investigation"]
+    assert active["status"] == "running" and active["waiting_question"] is None
+    assert [turn["id"] for turn in after_question["turns"]] == [first_turn]
+    assert [(message["role"], message["content"]) for message in after_question["messages"]] == [
+        ("user", "API errors after release"), ("assistant", "Which region?"),
+    ]
+
+    second = submit(delivery_db, task, conversation, "EU", uuid4(), "second")
+    assert second["status"] == "queued" and second["id"] != first_turn
+    assert [turn["id"] for turn in investigation_view(delivery_db, active["id"])["turns"]] == [first_turn]
+
+    async def answer(messages, tools):
+        calls.append("answer")
+        envelope = next(json.loads(message["content"]) for message in messages
+                        if message["role"] == "user" and message["content"].startswith('{"type":"faultlens_request_context"'))
+        item = next(item for item in envelope["items"] if item["kind"] == "running_investigation")
+        assert item["data"]["investigation_id"] == str(active["id"])
+        assert [record["evidence_id"] for record in item["data"]["evidence"]] == [str(evidence)]
+        assert [m["content"] for m in messages[-2:]] == ["Which region?", "EU"]
+        assert not any(m["role"] == "tool" for m in messages)
+        assert [tool["function"]["name"] for tool in tools] == ["ask_user"]
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Got it."}}]}
+
+    second_result = run(second["id"], answer)
+    assert second_result.status is AgentRunStatus.NONE
+    assert second_result.model_turn == first_result.model_turn == 1
+    assert calls == ["ask", "answer"]
+    assert history(delivery_db, conversation)["supplements"] == []
+    view = investigation_view(delivery_db, active["id"])
+    assert view["status"] == "running"
+    assert [(turn["id"], turn["assistant_content"]) for turn in view["turns"]] == [(first_turn, "Which region?")]
+
+    third = submit(delivery_db, task, conversation, "Please clarify further", uuid4(), "third")
+
+    async def stale_question(messages, tools):
+        assert cancel(delivery_db, active["id"])["status"] == "cancelled"
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": "question-2", "type": "function", "function": {
+                    "name": "ask_user", "arguments": json.dumps({
+                        "question": "Do not deliver this question", "missing_information_significance": "scope",
+                    }),
+                },
+            }],
+        }}]}
+
+    run(third["id"], stale_question)
+    after_stale = history(delivery_db, conversation)
+    assert after_stale["active_investigation"]["id"] == active["id"]
+    assert after_stale["active_investigation"]["status"] == "cancelled"
+    assert after_stale["turns"][-1]["status"] == "failed"
+    assert "Do not deliver this question" not in json.dumps(after_stale, default=str)
+    assert [turn["id"] for turn in investigation_view(delivery_db, active["id"])["turns"]] == [first_turn]
+    fourth = submit(delivery_db, task, conversation, "New request", uuid4(), "fourth")
+    assert fourth["status"] == "queued"
+
+    async def new_request(messages, tools):
+        envelope = next(json.loads(m["content"]) for m in messages if m["role"] == "user")
+        assert all(item["kind"] != "running_investigation" for item in envelope["items"])
+        return await stale_question(messages, tools)
+
+    assert run(fourth["id"], new_request).status is AgentRunStatus.HANDOFF
+    new_active = history(delivery_db, conversation)["active_investigation"]
+    assert new_active["status"] == "running" and new_active["id"] != active["id"]
+    assert [turn["id"] for turn in investigation_view(delivery_db, new_active["id"])["turns"]] == [fourth["id"]]
+
+
+def test_turn_with_no_selection_never_adopts_an_investigation_opened_after_snapshot(delivery_db) -> None:
+    conversation, source, writer = _seed_turn(delivery_db)
+    deliver_turn(delivery_db, conversation, writer, [], AgentRunResult(AgentRunStatus.NONE, report="Prior answer"))
+    _, _, stale = _seed_turn(delivery_db, conversation, content="In-flight original request")
+    attempt, worker = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, stale))
+    store = PostgresConversationRepository(delivery_db, conversation, stale, attempt, worker)
+    assert asyncio.run(store.load()).running_investigation is None
+
+    # Model the intervening durable state at the persistence seam; do not
+    # create a second active Turn to set up the race.
+    late_candidate = uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute(
+            "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,'running','[]')", (late_candidate, conversation, source, writer, writer),
+        )
+        conn.execute(
+            "INSERT INTO investigation_turns(investigation_id,turn_id,conversation_id,result_type) VALUES (%s,%s,%s,'handoff')",
+            (late_candidate, writer, conversation),
+        )
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (late_candidate, conversation))
+    asyncio.run(store.deliver(
+        [], AgentRunResult(AgentRunStatus.REPORT, report="Undeliverable report", model_turn=2),
+        summary=None, sensitive_processed=False, selected_investigation_id=None,
+    ))
+
+    session = history(delivery_db, conversation)
+    assert session["active_investigation"]["id"] == late_candidate
+    assert session["turns"][-1]["status"] == "failed"
+    assert session["turns"][-1]["error_code"] == "investigation_context_stale"
+    assert "Undeliverable report" not in json.dumps(session, default=str)
+    view = investigation_view(delivery_db, late_candidate)
+    assert view["status"] == "running" and view["report"] is None
+    assert [turn["id"] for turn in view["turns"]] == [writer]

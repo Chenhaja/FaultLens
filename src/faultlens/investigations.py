@@ -146,67 +146,46 @@ def ask_user_receipt(arguments: dict[str, Any], call_id: str) -> dict[str, Any]:
         "missing_information_significance": arguments["missing_information_significance"],
         "call_id": call_id,
     }
-def persist_question_message(pool: ConnectionPool[Any], conversation_id: UUID, investigation_id: UUID,
-                             question: str, receipt: dict[str, Any]) -> UUID:
-    """Persist an ask_user question as a formal assistant timeline message."""
-    with pool.connection() as conn:
-        with conn.transaction():
-            conversation = conn.execute(
-                "SELECT next_seq FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,),
-            ).fetchone()
-            if conversation is None:
-                raise ValueError("会话不存在")
-            existing = conn.execute(
-                "SELECT m.id FROM messages m JOIN investigations i ON i.conversation_id=m.conversation_id "
-                "WHERE i.id=%s AND m.role='assistant' AND m.content=%s ORDER BY m.seq DESC LIMIT 1",
-                (investigation_id, question),
-            ).fetchone()
-            if existing is not None:
-                return existing["id"]
-            message_id = uuid4()
-            conn.execute(
-                "INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'assistant',%s,%s)",
-                (message_id, conversation_id, question, conversation["next_seq"]),
-            )
-            conn.execute("UPDATE conversations SET next_seq=next_seq+1,active_investigation_id=%s WHERE id=%s",
-                         (investigation_id, conversation_id))
-            conn.execute(
-                "UPDATE turns SET assistant_message_id=%s,response=%s "
-                "WHERE id=(SELECT source_turn_id FROM investigations WHERE id=%s) AND status='handed_off'",
-                (message_id, Jsonb({"status": "handoff", "question_receipt": receipt}), investigation_id),
-            )
-            return message_id
 
 
 def wait_for_user(pool: ConnectionPool[Any], investigation_id: UUID, job_id: int, question: str,
                   significance: str, assistant_message: dict[str, Any], call_id: str, *,
                   worker_run_id: UUID | None = None) -> str:
-    """Persist a question handoff without entering the legacy waiting state."""
-    receipt = ask_user_receipt({
-        "question": question,
-        "missing_information_significance": significance,
-    }, call_id)
+    """Settle a legacy investigation job; canonical Turns deliver via Harness."""
+    receipt = ask_user_receipt({"question": question, "missing_information_significance": significance}, call_id)
+    question_id = receipt["question_id"]
+    result = {"status": "waiting_user", "question_id": question_id}
     with pool.connection() as conn:
+        _require_execution_owner(conn, investigation_id, job_id, worker_run_id)
         row = conn.execute(
-            "SELECT conversation_id,model_round,status FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE",
+            "SELECT status,model_context,model_round FROM investigations WHERE id=%s AND job_id=%s FOR UPDATE",
             (investigation_id, job_id),
         ).fetchone()
         if row is None or row["status"] != "running":
             raise ValueError("调查执行身份已失效")
-        if row["conversation_id"] is None:
-            raise ValueError("调查交接缺少会话")
-        message_id = persist_question_message(pool, row["conversation_id"], investigation_id, question, receipt)
-        with conn.transaction():
-            conn.execute(
-                "UPDATE investigation_tool_lifecycle SET state='completed',result=%s,updated_at=now() "
-                "WHERE investigation_id=%s AND model_round=%s AND call_id=%s "
-                "AND state IN ('pending','running','unknown')",
-                (Jsonb(receipt), investigation_id, row["model_round"], call_id),
-            )
-            progress = user_progress("ask_user", receipt)
-            if progress is not None:
-                _write_result_progress(conn, investigation_id, row["model_round"], call_id, progress)
-    return str(receipt["question_id"])
+        if conn.execute(
+            "SELECT 1 FROM investigation_supplements WHERE investigation_id=%s AND status='pending' LIMIT 1",
+            (investigation_id,),
+        ).fetchone():
+            return "supplement_pending"
+        waiting_question = {
+            "id": question_id, "question": question, "missing_information_significance": significance,
+            "tool_call_id": call_id,
+        }
+        context = [*row["model_context"], assistant_message]
+        conn.execute(
+            "UPDATE investigations SET model_context=%s,waiting_question=%s,pending_tool_call=NULL,status='waiting_user' "
+            "WHERE id=%s AND job_id=%s", (Jsonb(context), Jsonb(waiting_question), investigation_id, job_id),
+        )
+        conn.execute(
+            "UPDATE investigation_tool_lifecycle SET state='completed',result=%s,updated_at=now() "
+            "WHERE investigation_id=%s AND model_round=%s AND call_id=%s AND state IN ('pending','running','unknown')",
+            (Jsonb(result), investigation_id, row["model_round"], call_id),
+        )
+        progress = user_progress("ask_user", result)
+        if progress is not None:
+            _write_result_progress(conn, investigation_id, row["model_round"], call_id, progress)
+    return question_id
 
 
 def answer_question(pool: ConnectionPool[Any], task: Task[Any, Any, Any], investigation_id: UUID, question_id: str, answer: str) -> dict[str, Any]:
