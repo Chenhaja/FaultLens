@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable
@@ -18,9 +19,7 @@ from faultlens.tool_pipeline import (
     ToolWalRecorder,
     encode_tool_result,
     execute_batch,
-    is_invalid_arguments_result,
     notify_after_batch,
-    prepare_model_tool_batch,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -169,13 +168,25 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     return await _handoff(runtime, model_turn)
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             if finish == "tool_calls":
+                raw_calls = message.get("tool_calls")
                 execute_tool = runtime.execute_tool
-                if execute_tool is None:
+                if not isinstance(raw_calls, list) or execute_tool is None:
                     return run_result(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
-                try:
-                    calls, history_calls = prepare_model_tool_batch(message.get("tool_calls"), runtime.execution_mode)
-                except ValueError:
-                    return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_call")
+                parsed_calls: list[ToolCall] = []
+                for raw_call in raw_calls:
+                    call_id = raw_call.get("id") if isinstance(raw_call, dict) else None
+                    function = raw_call.get("function") if isinstance(raw_call, dict) else None
+                    if not isinstance(call_id, str) or not isinstance(function, dict):
+                        return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_call")
+                    try:
+                        arguments = json.loads(function.get("arguments", "{}"))
+                        if not isinstance(arguments, dict):
+                            raise ValueError
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_arguments")
+                    name = function.get("name", "")
+                    mode = runtime.execution_mode(name) if runtime.execution_mode is not None else ExecutionMode.SERIAL
+                    parsed_calls.append(ToolCall(call_id, name, arguments, mode=mode))
 
                 temporary: dict[str, TemporaryToolResult] = {}
 
@@ -200,15 +211,16 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     call.state = CallState.COMPLETED
                     return call
 
-                identity = (runtime.wal_identity_factory(model_turn, calls[0].call_id)
-                            if runtime.wal_identity_factory is not None
+                identity = (runtime.wal_identity_factory(model_turn, parsed_calls[0].call_id)
+                            if runtime.wal_identity_factory is not None and parsed_calls
                             else ToolWalIdentity(runtime.conversation_id, runtime.turn_id, model_turn, "", runtime.worker_run_id))
-                # Reuse Pipeline's replayable assistant call representation.
-                runtime.messages.append({"content": None, **message, "tool_calls": history_calls})
+                # A streamed tool-only reply can omit the null content delta.
+                # Conversation history needs the explicit null when replayed.
+                runtime.messages.append({"content": None, **message})
                 if runtime.before_tool_batch is not None:
                     await runtime.before_tool_batch(model_turn, runtime.messages)
                 batch = await execute_batch(
-                    calls, run_tool, runner=run_tool,
+                    parsed_calls, lambda call: run_tool(call), runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
                     context_factory=runtime.tool_context_factory,
                     wal=runtime.tool_wal, wal_identity=identity,
@@ -225,8 +237,6 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 for call in batch.calls:
                     if call.name == "ask_user":
                         receipt = call.result
-                        if is_invalid_arguments_result(receipt):
-                            continue  # An admission error is not a question receipt.
                         question = receipt.get("question") if isinstance(receipt, dict) else None
                         question_id = receipt.get("question_id") if isinstance(receipt, dict) else None
                         if (not isinstance(receipt, dict) or receipt.get("status") != "question"
