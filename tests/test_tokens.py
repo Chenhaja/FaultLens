@@ -401,18 +401,20 @@ def react_model_stub(monkeypatch: pytest.MonkeyPatch):
     return model, requests, replies
 
 
-@pytest.mark.parametrize("finish", ["stop", "tool_calls"])
+@pytest.mark.parametrize("finish", ["stop", "tool_calls", "function_call"])
 def test_final_report_with_forbidden_streamed_tool_call_never_executes_or_compensates(react_model_stub, finish: str) -> None:
     from faultlens.react_loop import AgentRunInput, AgentRunStatus, react_loop
     from test_conversation_http import stream_reply
 
     model, requests, replies = react_model_stub
+    # Legacy function_call can be signalled by the stop reason alone.
+    message: dict[str, Any] = {"role": "assistant", "content": "Not a report."}
+    if finish != "function_call":
+        message["tool_calls"] = [{
+            "id": "forbidden", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+        }]
     replies.extend([
-        stream_reply({"choices": [{"finish_reason": finish, "message": {
-            "role": "assistant", "content": "Not a report.", "tool_calls": [{
-                "id": "forbidden", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
-            }],
-        }}]}),
+        stream_reply({"choices": [{"finish_reason": finish, "message": message}]}),
         stream_reply({"choices": [{"finish_reason": "stop", "message": {
             "role": "assistant", "content": "Unexpected compensation.",
         }}]}),

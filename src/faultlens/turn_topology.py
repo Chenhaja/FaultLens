@@ -20,7 +20,8 @@ MAX_DERIVED_WRITES = 32
 _MAX_WINDOW = timedelta(days=1)
 _TOOLS = {
     "tempo_read_trace": "tempo", "tempo_search": "tempo",
-    "prometheus_query": "prometheus", "loki_query_logs": "loki", "loki_discover": "loki",
+    "prometheus_query": "prometheus", "prometheus_discover": "prometheus",
+    "loki_query_logs": "loki", "loki_discover": "loki",
 }
 _SERVICE = re.compile(r"[A-Za-z0-9_.:-]{1,200}\Z")
 _TRACE = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
@@ -125,6 +126,8 @@ def derive(acquisition: Acquisition, row: Mapping[str, Any]) -> DerivedObservati
         if data.get("resultType") not in {"vector", "matrix"}:
             return None
         labels = (_label(row.get("metric")) for row in _dicts(data.get("result")))
+    elif acquisition.tool == "prometheus_discover" and target == "series" and isinstance(data, list):
+        labels = (_label(item) for item in _dicts(data))
     elif acquisition.tool == "loki_query_logs" and target == "logs" and isinstance(data, dict):
         if data.get("resultType") != "streams":
             return None

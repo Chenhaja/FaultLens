@@ -253,7 +253,8 @@ def test_claimed_loki_stats_uses_the_same_scoped_snapshot_seam(delivery_db, loki
     loki.payload = {"status": "success", "data": {"entries": entries, "streams": entries, "bytes": 7 * entries}}
     turn, result, requests = _run_query(delivery_db, _tool_reply(("stats", "loki_query_stats", RANGE)), loki_url=loki.url)
     assert result.status is AgentRunStatus.REPORT
-    assert requests[0][1] == {"ask_user", "read_context_message", "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence"}
+    assert requests[0][1] == {"ask_user", "read_context_message", "submit_service_mapping", "loki_discover",
+                             "loki_query_logs", "loki_query_stats", "loki_read_evidence"}
     assert _calls(loki) == [STATS_REQUEST]
     (call_id, observed), = _observations(requests[1][0])
     assert call_id == "stats" and observed["status"] == "success"
@@ -400,7 +401,8 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
     assert turn["id"] == response.json()["id"] and turn["result_type"] == "report"
     assert len(app.calls) == 2 and not app.reply_overflow
     assert {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]} == {
-        "ask_user", "read_context_message", "loki_discover", "loki_query_logs", "loki_query_stats", "loki_read_evidence",
+        "ask_user", "read_context_message", "submit_service_mapping", "loki_discover", "loki_query_logs",
+        "loki_query_stats", "loki_read_evidence",
     }
     observed = _observations(app.calls[1]["body"]["messages"])
     assert [call_id for call_id, _ in observed] == ["rejected", "discover", "logs", "stats"]

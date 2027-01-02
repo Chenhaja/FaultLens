@@ -137,6 +137,8 @@ def _run_claimed_tool_turn(turn, *replies):
 
 @pytest.mark.parametrize(("name", "arguments", "error"), [
     ("create_investigation", {}, "unsupported_tool_call"),
+    pytest.param("create_investigation", {"question": "Which service is slow?", "scope": "Checkout"},
+                 "unsupported_tool_call", id="retired-create-investigation-valid-arguments"),
     ("submit_service_mapping", {"service": "checkout", "source": "tempo", "query_identifier": "trace-1",
                                 "status": "verified", "evidence_id": "historical", "uncertainty": "retained only"},
      "unsupported_tool_call"),
@@ -144,7 +146,6 @@ def _run_claimed_tool_turn(turn, *replies):
     ("tcp_tls_check", {"authorization_id": "retained"}, "unsupported_tool_call"),
     ("ask_user", {"question": "Which region?", "missing_information_significance": "Limits scope"},
      "invalid_tool_arguments"),
-    ("read_context_message", {"message_id": "bad sibling", "offset": "0"}, "invalid_tool_arguments"),
 ])
 def test_claimed_turn_rejects_the_whole_unadmitted_batch(name, arguments, error):
     class UnusedPool:

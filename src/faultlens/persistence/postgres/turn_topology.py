@@ -9,13 +9,14 @@ from psycopg.types.json import Jsonb
 from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evidence_availability
 from faultlens.persistence.postgres.turn_recovery import observation_selection_matches
 from faultlens.refresh import _RefreshDatabase
-from faultlens.service_mappings import append_mapping
+from faultlens.service_mappings import insert_mapping_version
 from faultlens.turn_topology import Acquisition, DerivedObservation, MAX_DERIVED_WRITES, MAX_EVIDENCE_BYTES, TurnTopologyBatch, derive
 
 
 _LIVE_EVIDENCE = """
     e.conversation_id=%s AND e.turn_id=%s AND e.model_turn=%s
     AND e.id=ANY(%s) AND e.completeness IN ('complete','partial')
+    AND COALESCE(e.acquisition_succeeded,e.value->>'status'='success')
     AND r.id IS NULL AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
 """
 
@@ -128,12 +129,12 @@ def refresh_turn_batch(dsn: str, retention: int, batch: TurnTopologyBatch) -> No
             return
         remaining = MAX_DERIVED_WRITES
         for item, derived in observations:
-            remaining -= _append(conn, batch_id["id"], investigation_id, item, derived, remaining)
+            remaining -= _append(conn, batch_id["id"], batch.turn_id, investigation_id, item, derived, remaining)
             if remaining == 0:
                 break
 
 
-def _append(conn: Any, batch_id: UUID, investigation_id: UUID | None,
+def _append(conn: Any, batch_id: UUID, turn_id: UUID, investigation_id: UUID | None,
             item: Acquisition, derived: DerivedObservation, limit: int) -> int:
     count = 0
     if derived.trace_id is not None and derived.edges:
@@ -146,10 +147,13 @@ def _append(conn: Any, batch_id: UUID, investigation_id: UUID | None,
         count = 1
     services = derived.services[:limit - count]
     for service in services:
-        append_mapping(conn, service=service, connection_id=item.connection, scope=None, source=item.source,
-                       query_identifier=service, status="candidate", evidence_id=item.evidence_id,
-                       uncertainty="Service label sampled from saved Turn evidence; identity and scope unverified.",
-                       turn_topology_batch_id=batch_id)
+        insert_mapping_version(
+            conn, service=service, connection_id=item.connection, scope=None, source=item.source,
+            query_identifier=service, status="candidate", evidence_id=item.evidence_id,
+            uncertainty="Service label sampled from saved Turn evidence; identity and scope unverified.",
+            evidence_fields=(item.source, None, None, None), evidence_turn_id=turn_id,
+            turn_topology_batch_id=batch_id,
+        )
     return count + len(services)
 
 

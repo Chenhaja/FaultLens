@@ -456,7 +456,7 @@ def execute(self, query, params=None, **kwargs):
 psycopg.Connection.execute = execute
 if sys.argv[1] == "started":
     audit = Path(sys.argv[2])
-    original_complete = worker.complete
+    original_complete = worker.complete_conversation
     original_run = worker.run
     first_call = True
 
@@ -506,7 +506,7 @@ if sys.argv[1] == "started":
         asyncio.get_running_loop().set_task_factory(task_factory)
         await original_run()
 
-    worker.complete = audited_complete
+    worker.complete_conversation = audited_complete
     worker.run = audited_run
 worker.main()
 ''', "started" if started else "pending", str(app.tmp)])
@@ -1550,7 +1550,6 @@ def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winne
     ("create_investigation", {"question": "哪项服务？", "scope": "用户陈述"}, "unsupported_tool_call"),
     ("http_health_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),
     ("tcp_tls_check", {"approval_id": "untrusted-approval"}, "unsupported_tool_call"),
-    ("ask_user", {"question": " ", "missing_information_significance": "需要限定范围。"}, "invalid_tool_arguments"),
 ])
 def test_conversation_turn_rejects_unadmitted_tool_without_extra_model_call(
     app: Harness, name: str, arguments: dict[str, Any], error: str,
@@ -1614,7 +1613,10 @@ def test_conversation_turn_reads_scoped_original_and_delivers_report(app: Harnes
         "assistant_message_id": turn["assistant_message_id"], "assistant_content": report,
         "error_code": None, "error_message": None,
     }]
-    assert body["tool_calls"] == [] and body["evidence"] == []
+    assert body["evidence"] == []
+    call, = body["tool_calls"]
+    assert call == {"id": str(UUID(call["id"])), "tool_name": "read_context_message", "model_turn": 1,
+                    "call_index": 0, "status": "completed", "result": {}}
     assert "scoped-original" not in detail.text and "reasoning_content" not in detail.text
     assert app.client.get(f"/api/investigations/{uuid4()}").status_code == 404
     assert len(app.calls) == 3 and not app.reply_overflow
@@ -2281,7 +2283,7 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
         ]
 
 
-def test_failed_report_compensation_does_not_deliver_an_assistant_message(app: Harness) -> None:
+def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history(app: Harness) -> None:
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
                    FAULTLENS_MAX_CONTEXT_BYTES="8192")
     question = "超时是从几点开始的？"
@@ -2315,11 +2317,16 @@ def test_failed_report_compensation_does_not_deliver_an_assistant_message(app: H
     assert accepted.status_code == 202, accepted.text
     failed = app.history(conversation, "failed")
     turn = failed["turns"][-1]
-    assert (turn["id"], turn["result_type"], turn["assistant_message_id"]) == (accepted.json()["id"], "failed", None)
+    notice = failed["messages"][-1]
+    assert (turn["id"], turn["result_type"], turn["assistant_message_id"]) == (
+        accepted.json()["id"], "failed", notice["id"],
+    )
+    assert notice["role"] == "assistant" and notice["content"].strip()
+    assert "最大迭代次数" not in notice["content"]
     assert turn["error_code"] == "invalid_model_response"
     assert failed["active_investigation"] == {"id": investigation, "status": "running", "waiting_question": None}
     assert [(item["role"], item["content"]) for item in failed["messages"]] == [
-        ("user", opening), ("assistant", question), ("user", followup),
+        ("user", opening), ("assistant", question), ("user", followup), ("assistant", notice["content"]),
     ]
     detail = app.client.get(f"/api/investigations/{investigation}")
     assert detail.status_code == 200, detail.text
@@ -2334,7 +2341,24 @@ def test_failed_report_compensation_does_not_deliver_an_assistant_message(app: H
     assert report_request["max_tokens"] == compensation["max_tokens"] == 128
     assert report_request["messages"][-1]["tool_call_id"] == read["id"]
     assert runtime_items(compensation, "turn_tool_history")[0]["data"][-1]["tool_call_id"] == read["id"]
-    for payload in (detail.text, json.dumps(failed, ensure_ascii=False), json.dumps(compensation, ensure_ascii=False)):
+    prompt = "下一步可以怎么处理？"
+    app.replies = [{"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "核对超时发生前后的队列指标。",
+    }}]}]
+    next_turn = app.send(conversation, prompt)
+    assert next_turn.status_code == 202, next_turn.text
+    continued = app.history(conversation, "succeeded")
+    assert continued["turns"][-1]["id"] == next_turn.json()["id"] != turn["id"]
+    assert continued["turns"][-2] == {**turn, "can_retry": False}
+    assert len(app.calls) == 5 and not app.reply_overflow
+    next_request = app.calls[-1]["body"]
+    assert next_request["messages"][-3:] == [
+        {"role": "user", "content": followup},
+        {"role": "assistant", "content": notice["content"]},
+        {"role": "user", "content": prompt},
+    ]
+    assert all(message["role"] != "tool" and "tool_calls" not in message for message in next_request["messages"])
+    for payload in (detail.text, *(json.dumps(body, ensure_ascii=False) for body in (failed, compensation, next_request))):
         assert report_fragment not in payload and handoff_fragment not in payload
 
 

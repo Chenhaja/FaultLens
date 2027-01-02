@@ -220,26 +220,6 @@ def answer_question(pool: ConnectionPool[Any], task: Task[Any, Any, Any], invest
             return {"id": investigation_id, "status": "queued", "question_id": question_id}
 
 
-CREATE_INVESTIGATION_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "create_investigation",
-        "description": "在需要现场取证时可靠发起调查。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "question": {"type": "string", "description": "用户要调查的问题"},
-                "scope": {"type": "string", "description": "当前已知的目标范围；未知时明确说明"},
-            },
-            "required": ["question", "scope"],
-            "additionalProperties": False,
-        },
-    },
-}
-
-
-
-
 SUBMIT_REPORT_TOOL = {
     "type": "function",
     "function": {
@@ -1041,7 +1021,10 @@ def handoff(
     context: list[dict[str, Any]],
     sensitive_processed: bool,
 ) -> dict[str, Any]:
-    """原子创建并排队调查，同时结束发起会话处理的模型 job。
+    """Reproduce a pre-cutover queued handoff for historical test fixtures only.
+
+    Do not register this writer as a model tool. Independent HTTP/queue
+    admission uses ``create_independent`` instead.
 
     Args:
         pool: 当前进程 PostgreSQL 连接池。
@@ -1867,7 +1850,6 @@ def tool_declarations():
     from faultlens.tool_registry import AgentTool, ExecutionMode
 
     return (
-        AgentTool("create_investigation", CREATE_INVESTIGATION_TOOL, handoff, "investigations"),
         AgentTool("ask_user", ASK_USER_TOOL, ask_user_receipt, "investigations"),
         AgentTool("submit_report", SUBMIT_REPORT_TOOL, complete, "investigations", schema_validation=False),
         AgentTool("read_context_message", READ_CONTEXT_TOOL, read_context_original, "investigations"),

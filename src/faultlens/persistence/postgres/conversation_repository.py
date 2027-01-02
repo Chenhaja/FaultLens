@@ -132,7 +132,10 @@ def deliver_turn(
     content = result.assistant_content if result.assistant_content.strip() else ""
     if result.status is AgentRunStatus.FAILED:
         content = ""
-    legacy_response = dict(result.model_response) if result.model_response else None
+    # The notice belongs to the conversation and checkpoint, not a model response.
+    legacy_response = (
+        dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
+    )
     result_payload: dict[str, Any] = legacy_response or {
         "status": result.status.value,
         "report": content or None,
@@ -155,7 +158,7 @@ def deliver_turn(
             if conversation is None:
                 raise ValueError("conversation not found")
             turn = conn.execute(
-                "SELECT id,user_message_id,status,investigation_id,attempt_id,worker_run_id FROM turns "
+                "SELECT id,user_message_id,status,attempt_id,worker_run_id FROM turns "
                 "WHERE id=%s AND conversation_id=%s FOR UPDATE",
                 (turn_id, conversation_id),
             ).fetchone()
@@ -191,26 +194,6 @@ def deliver_turn(
                     (Jsonb(late_payload), result.error_code,
                      "Turn result arrived after cancellation", turn_id, conversation_id),
                 )
-                return None
-
-            # create_investigation is a domain handoff: its executor atomically
-            # creates the queued Investigation and fences the Turn before the
-            # Harness delivery callback runs.  Persist the ReAct checkpoint here
-            # without materializing a second Investigation.
-            if result.handoff is not None and result.handoff.get("investigation_id") is not None:
-                handed_off_id = UUID(str(result.handoff["investigation_id"]))
-                if turn["status"] == "handed_off" and turn["investigation_id"] == handed_off_id:
-                    if summary is not None:
-                        conn.execute(
-                            "UPDATE conversations SET context_summary=%s WHERE id=%s",
-                            (Jsonb(summary), conversation_id),
-                        )
-                    conn.execute(
-                        "UPDATE turns SET turn_checkpoint=%s,model_turn=%s "
-                        "WHERE id=%s AND conversation_id=%s AND status='handed_off'",
-                        (Jsonb(messages), result.model_turn, turn_id, conversation_id),
-                    )
-                    return handed_off_id
                 return None
 
             if turn["status"] != ("running" if owner is not None else "queued"):
@@ -249,12 +232,13 @@ def deliver_turn(
                 )
 
             assistant_id: UUID | None = None
-            if content:
+            assistant_body = result.failure_notice or content
+            if assistant_body:
                 assistant_id = uuid4()
                 conn.execute(
                     "INSERT INTO messages(id,conversation_id,role,content,seq) "
                     "VALUES (%s,%s,'assistant',%s,%s)",
-                    (assistant_id, conversation_id, content, conversation["next_seq"]),
+                    (assistant_id, conversation_id, assistant_body, conversation["next_seq"]),
                 )
                 conn.execute(
                     "UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s",
@@ -276,13 +260,13 @@ def deliver_turn(
                     if owner is not None else "Turn failed"
                 )
                 conn.execute(
-                    "UPDATE turns SET status='failed',response=%s,assistant_message_id=NULL,"
+                    "UPDATE turns SET status='failed',response=%s,assistant_message_id=%s,"
                     "error_code=%s,error_message=%s,"
                     "turn_checkpoint=CASE WHEN %s THEN turn_checkpoint ELSE %s END,"
                     "model_turn=CASE WHEN %s THEN model_turn ELSE %s END "
                     "WHERE id=%s AND conversation_id=%s "
                     "AND status IN ('queued','running','handed_off')",
-                    (Jsonb(result_payload), result.error_code, error_message,
+                    (Jsonb(result_payload), assistant_id, result.error_code, error_message,
                      result.preserve_checkpoint, Jsonb(messages), result.preserve_checkpoint, result.model_turn,
                      turn_id, conversation_id),
                 )

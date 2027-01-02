@@ -1,7 +1,10 @@
 """Append-only service mapping versions and bounded refresh outcomes."""
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 import json
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -9,12 +12,13 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from faultlens.model import ModelFailure
-from faultlens.tool_pipeline import ToolCall, encode_tool_result
+from faultlens.tool_pipeline import CallState, ToolCall, ToolWalIdentity, encode_tool_result
 
+SUBMIT_SERVICE_MAPPING = "submit_service_mapping"
 SUBMIT_SERVICE_MAPPING_TOOL = {
     "type": "function",
     "function": {
-        "name": "submit_service_mapping",
+        "name": SUBMIT_SERVICE_MAPPING,
         "description": "提交服务标识映射候选或有保存证据支持的 verified 断言。verified 的 service 是你的语义身份判断，程序只机械校验证据归属、来源、成功、完整性和标识链接；不得从名称推断环境/范围，未知保持未知。",
         "parameters": {
             "type": "object",
@@ -33,12 +37,43 @@ SUBMIT_SERVICE_MAPPING_TOOL = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class TurnMappingAccess:
+    """Claim-bound persistence capability for a canonical mapping assertion."""
+
+    settle: Callable[[ToolWalIdentity, Any, str | None, str | None], dict[str, Any]]
+
+
+async def submit_turn_mapping(call: ToolCall) -> dict[str, Any]:
+    """Use only the configured connection identity; mapping never queries it."""
+    context, identity = call.context, call.identity
+    if context is None:
+        raise ValueError("mapping call has no claimed executor")
+    access = context.capabilities.get(SUBMIT_SERVICE_MAPPING)
+    if (not isinstance(access, TurnMappingAccess) or identity is None or identity.call_id != call.call_id
+            or call.name != SUBMIT_SERVICE_MAPPING):
+        raise ValueError("mapping call has no claimed executor")
+    arguments = call.arguments
+    source = arguments.get("source") if isinstance(arguments, dict) else None
+    connection_id = context.connections.get(source) if isinstance(source, str) else None
+    rejection = None
+    if call.state is CallState.FAILED or any(not arguments[key].strip() or "\x00" in arguments[key]
+                                            for key in arguments):
+        rejection = "invalid_service_mapping_arguments"
+    elif connection_id is None:
+        rejection = "service_mapping_source_unavailable"
+    return await asyncio.to_thread(access.settle, identity, arguments, connection_id, rejection)
+
+
+def mapping_rejected(code: str) -> dict[str, str]:
+    return {"status": "rejected", "error_code": code}
+
+
 def append_mapping(
     conn: Any, *, service: str, connection_id: str, scope: str | None,
     source: str, query_identifier: str, status: str,
     evidence_id: UUID | None, uncertainty: str,
     expected_investigation_id: UUID | None = None,
-    turn_topology_batch_id: UUID | None = None,
 ) -> UUID:
     """Append an Agent assertion; evidence is mechanically checked, not semantically interpreted."""
     if status not in {"candidate", "verified"}:
@@ -49,8 +84,6 @@ def append_mapping(
     if scope is not None and (not isinstance(scope, str) or not scope.strip()):
         raise ValueError("scope must be explicit or unknown")
 
-    if turn_topology_batch_id is not None and (status != "candidate" or scope is not None or evidence_id is None):
-        raise ValueError("Turn topology mappings require candidate provenance")
     evidence_fields: tuple[Any, ...] = (None, None, scope, None)
     if status == "verified":
         if evidence_id is None:
@@ -100,27 +133,41 @@ def append_mapping(
             raise ValueError("evidence ownership, source, success, completeness, or linkage mismatch")
         evidence_fields = (source_value, target, scope, row["investigation_id"])
 
-    # Serialize version allocation for each service/connection/scope identity.
+    return insert_mapping_version(
+        conn, service=service, connection_id=connection_id, scope=scope,
+        source=source, query_identifier=query_identifier, status=status,
+        evidence_id=evidence_id, uncertainty=uncertainty, evidence_fields=evidence_fields,
+    )
+
+
+def insert_mapping_version(
+    conn: Any, *, service: str, connection_id: str, scope: str | None,
+    source: str, query_identifier: str, status: str, evidence_id: UUID | None,
+    uncertainty: str, evidence_fields: tuple[Any, ...],
+    evidence_turn_id: UUID | None = None, turn_topology_batch_id: UUID | None = None,
+) -> UUID:
+    """Allocate and insert a version with already validated provenance."""
+    if turn_topology_batch_id is not None and (status != "candidate" or evidence_turn_id is None):
+        raise ValueError("Turn topology requires candidate provenance")
+    # Serialize each service/connection/scope using the established lock key.
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                  (f"{connection_id}:{scope or ''}:{service}",))
     row = conn.execute(
-        "SELECT COALESCE(MAX(version),0)+1 AS next_version FROM service_mapping_versions m "
+        "SELECT COALESCE(MAX(version),0)+1 AS next_version FROM service_mapping_versions "
         "WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s AND service=%s "
-        "AND (to_jsonb(m)->>'turn_topology_batch_id' IS NOT NULL)=%s",
+        "AND (turn_topology_batch_id IS NOT NULL)=%s",
         (connection_id, scope, service, turn_topology_batch_id is not None),
     ).fetchone()
     next_version = row["next_version"] if hasattr(row, "keys") else row[0]
     identifier = uuid4()
-    parameters = (identifier, service, connection_id, scope, source, query_identifier, status,
-                  evidence_id, *evidence_fields, uncertainty, next_version)
-    # Keep the original write unchanged for manual, legacy and Agent mappings.
-    columns, extra = (",turn_topology_batch_id", ",%s") if turn_topology_batch_id is not None else ("", "")
     conn.execute(
-        f"""INSERT INTO service_mapping_versions
+        """INSERT INTO service_mapping_versions
            (id,service,connection_id,scope,source,query_identifier,status,evidence_id,
-            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version{columns})
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s{extra})""",
-        (*parameters, turn_topology_batch_id) if turn_topology_batch_id is not None else parameters,
+            evidence_source,evidence_target,evidence_scope,evidence_investigation_id,uncertainty,version,
+            evidence_turn_id,turn_topology_batch_id)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (identifier, service, connection_id, scope, source, query_identifier, status,
+         evidence_id, *evidence_fields, uncertainty, next_version, evidence_turn_id, turn_topology_batch_id),
     )
     return identifier
 
@@ -195,9 +242,9 @@ def list_mappings(conn: Any, *, connection_id: str, scope: str | None,
     rows = conn.execute(
         """SELECT m.id,m.service,m.connection_id,m.scope,m.source,m.query_identifier,m.status,m.evidence_id,
                   m.evidence_source,m.evidence_target,m.evidence_scope,m.evidence_investigation_id,
-                  m.observed_at,m.uncertainty,m.version,m.recorded_at
+                  m.observed_at,m.uncertainty,m.version,m.recorded_at,m.evidence_turn_id
            FROM service_mapping_versions m WHERE connection_id=%s AND scope IS NOT DISTINCT FROM %s
-           AND to_jsonb(m)->>'turn_topology_batch_id' IS NULL ORDER BY recorded_at DESC,id LIMIT %s""",
+           AND m.turn_topology_batch_id IS NULL ORDER BY recorded_at DESC,id LIMIT %s""",
         (connection_id, scope, limit),
     ).fetchall()
     return [dict(row) for row in rows]

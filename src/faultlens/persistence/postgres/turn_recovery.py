@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -117,6 +117,25 @@ def observation_receipt(
             "arguments": _canonical_arguments(arguments)}
 
 
+def stage_interrupted_turn(conn: Any, job_id: int, run_id: UUID) -> bool:
+    """Stage a candidate for the same queue job; not semantic recovery admission.
+
+    The supervisor holds the conversation lock and proved process exit. Clear
+    both owner IDs so an intervening normal queued cancellation still wins.
+    Full checkpoint, evidence and current authorization checks belong to the
+    replacement, not the supervisor.
+    """
+    return conn.execute(
+        "UPDATE turns SET status='queued',attempt_id=NULL,worker_run_id=NULL,"
+        "recovery_count=1,recovered_run_id=%s "
+        "WHERE job_id=%s AND status='running' AND recovery_count=0 AND attempt_id IS NOT NULL "
+        "AND worker_run_id=%s AND recovery_frontier->>'worker_run_id'=%s "
+        "AND recovery_frontier->'recovery_count'='0'::jsonb AND recovery_frontier->'model_turn'='1'::jsonb "
+        "AND EXISTS (SELECT 1 FROM worker_runs w WHERE w.id=%s AND w.exited_at IS NOT NULL) "
+        "RETURNING id", (run_id, job_id, run_id, str(run_id), run_id),
+    ).fetchone() is not None
+
+
 @dataclass(frozen=True, slots=True)
 class PostgresTurnRecovery:
     pool: ConnectionPool[Any]
@@ -128,6 +147,12 @@ class PostgresTurnRecovery:
     # The caller supplies this from current admitted settings, never from the
     # saved model request or evidence. None means unavailable/egress denied.
     prometheus_connection_id: str | None = None
+    prometheus_argument_rejection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+
+    def _reject_replay(self, call: RecoveryCall) -> dict[str, Any] | None:
+        if call.tool_name == _SUPPORTED_TOOL and self.prometheus_argument_rejection is not None:
+            return self.prometheus_argument_rejection(call.arguments)
+        return None
 
     def _lock_claim(self, conn: Any, *, recovered: bool = True) -> Any:
         # Match delivery/observation lock order; never span external I/O.
@@ -148,7 +173,8 @@ class PostgresTurnRecovery:
             if not row["recovery_count"] or row["recovered_run_id"] in (None, self.worker_run_id):
                 raise RecoveryFenceLost
             if conn.execute(
-                "SELECT id FROM worker_runs WHERE id=%s AND exited_at IS NOT NULL FOR SHARE", (row["recovered_run_id"],),
+                "SELECT id FROM worker_runs WHERE id=%s AND exited_at IS NOT NULL AND reconciled_at IS NOT NULL FOR SHARE",
+                (row["recovered_run_id"],),
             ).fetchone() is None:
                 raise RecoveryFenceLost
         return {**row, **conversation}
@@ -243,7 +269,7 @@ class PostgresTurnRecovery:
                          row["tool_name"], row["arguments"]), row["status"], row["result"], row["call_index"],
         ) for row in rows)
         return RecoverySnapshot(claim, prior["turn_checkpoint"] if prior else None, current["turn_checkpoint"],
-                                wal, receipts, frontier)
+                                wal, receipts, frontier, reject_replay=self._reject_replay)
 
     def _load_frontier(
         self, conn: Any, current: Any, claim: RecoveryClaim,
@@ -356,30 +382,34 @@ class PostgresTurnRecovery:
             self._write(conn, None)
             yield
 
-    @contextmanager
-    def admit_model(self, snapshot: RecoverySnapshot) -> Iterator[None]:
-        """Recheck reused bodies at model admission, even after a sibling requery."""
+    def check_model_admission(self, conn: Any, snapshot: RecoverySnapshot) -> None:
+        """Run on the same transaction as the actual model task's admission."""
         frontier = snapshot.frontier
         if frontier is None:
             raise RecoveryRefused
-        with self.pool.connection() as conn:
-            current = self._lock_claim(conn)
-            if self._claim(current) != frontier.claim:
-                raise RecoveryFenceLost
-            if not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"],
-                                                 frontier.selected_investigation_id):
+        current = self._lock_claim(conn)
+        if self._claim(current) != frontier.claim:
+            raise RecoveryFenceLost
+        if not observation_selection_matches(conn, self.conversation_id, current["active_investigation_id"],
+                                             frontier.selected_investigation_id):
+            raise RecoveryRefused
+        if snapshot.domain_receipts:
+            ids = [UUID(receipt.result["evidence_ids"][0]) for receipt in snapshot.domain_receipts]
+            lock_turn_evidence_availability(conn)
+            live = conn.execute("""
+                SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
+                WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s
+                  AND e.source='prometheus' AND e.connection_id=%s AND retired.id IS NULL
+                  AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
+                FOR SHARE OF e
+            """, (ids, self.conversation_id, self.turn_id, self.prometheus_connection_id,
+                  self.evidence_retention_seconds)).fetchall()
+            if {row["id"] for row in live} != set(ids):
                 raise RecoveryRefused
-            if snapshot.domain_receipts:
-                ids = [UUID(receipt.result["evidence_ids"][0]) for receipt in snapshot.domain_receipts]
-                lock_turn_evidence_availability(conn)
-                live = conn.execute("""
-                    SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired retired ON retired.id=e.id
-                    WHERE e.id=ANY(%s) AND e.conversation_id=%s AND e.turn_id=%s
-                      AND e.source='prometheus' AND e.connection_id=%s AND retired.id IS NULL
-                      AND e.executed_at >= clock_timestamp()-make_interval(secs => %s)
-                    FOR SHARE OF e
-                """, (ids, self.conversation_id, self.turn_id, self.prometheus_connection_id,
-                      self.evidence_retention_seconds)).fetchall()
-                if {row["id"] for row in live} != set(ids):
-                    raise RecoveryRefused
+
+    @contextmanager
+    def admit_model(self, snapshot: RecoverySnapshot) -> Iterator[None]:
+        """Recheck reused bodies at model admission, even after a sibling requery."""
+        with self.pool.connection() as conn:
+            self.check_model_admission(conn, snapshot)
             yield
