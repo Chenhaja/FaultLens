@@ -16,6 +16,7 @@ from faultlens.context.turn_trajectory import TurnTrajectory, replay_trajectory
 from faultlens.persistence.contracts.conversation_repository import (
     ConversationSnapshot, SavedTurn, SessionCursor, SessionLoad, TurnSegment,
 )
+from faultlens.persistence.contracts.session_projection import project_session_messages
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
 
@@ -28,61 +29,11 @@ class Session:
     snapshot: ConversationSnapshot
     trust_compaction: bool = False
 
-    @staticmethod
-    def project(segments: list[TurnSegment], legacy_messages: list[dict[str, Any]],
-                current: TurnSegment, *, include_history_transcript: bool = False,
-                native: bool = False) -> list[dict[str, Any]]:
-        history: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        legacy = iter(legacy_messages)
-        earlier = next(legacy, None)
-        def positioned(message: dict[str, Any], turn: TurnSegment, step: int) -> dict[str, Any]:
-            if not native:
-                return message
-            return {**message, "context_position": (turn.turn_seq, step),
-                    "context_old": turn is not current, "context_current": turn is current}
-
-        def append_legacy_before(seq: int) -> None:
-            nonlocal earlier
-            while earlier is not None and earlier["seq"] < seq:
-                history.append({**earlier, "context_old": True} if native else earlier)
-                earlier = next(legacy, None)
-
-        for turn in (*segments, current):
-            append_legacy_before(turn.user["seq"])
-            user_id = turn.user["id"]
-            if turn.include_user and user_id not in seen:
-                history.append(positioned({**turn.user, "content": render_input_note(turn.user["content"], turn.input_note)},
-                                          turn, USER_STEP))
-                seen.add(user_id)
-            elif turn is current and native:
-                # A retry uses the original message, not a second copy. Pin it
-                # even if its original Turn would otherwise be summarized.
-                for index, message in enumerate(history):
-                    if message.get("id") == user_id:
-                        history[index] = {**message, "context_current": True}
-                        break
-                if note := render_input_note("", turn.input_note):
-                    history.append(positioned({"role": "user", "content": note, "id": f"input-note:{turn.turn_seq}"},
-                                              turn, USER_STEP))
-            elif note := render_input_note("", turn.input_note):
-                # The receiving Turn owns the note, even when its input is
-                # excluded or its original has already appeared in history.
-                history.append(positioned({"role": "user", "content": note, "id": f"input-note:{turn.turn_seq}"},
-                                          turn, USER_STEP))
-            if turn is not current and include_history_transcript:
-                history.extend(replay_trajectory(turn.turn_seq, turn.trajectory, turn_id=turn.turn_id))
-            if turn.assistant is not None:
-                append_legacy_before(turn.assistant["seq"])
-                history.append(positioned(turn.assistant, turn, FINAL_STEP))
-        if not native and history and history[-1]["role"] == "assistant":
-            # Native requests render this frame after compaction instead.
-            history.append({"role": "user", "content": RETRY_CONTINUATION, "id": f"retry:{current.turn_seq}"})
-        return history
-
     def messages(self, current: TurnSegment, *, native: bool = False) -> list[dict[str, Any]]:
-        return deepcopy(self.project(self.segments, self.legacy_messages, current, native=native,
-                                     include_history_transcript=self.snapshot.include_history_transcript))
+        return deepcopy(project_session_messages(
+            self.segments, self.legacy_messages, current, native=native,
+            include_history_transcript=self.snapshot.include_history_transcript,
+        ))
 
 
 @dataclass(slots=True)
@@ -127,7 +78,8 @@ class Sessions:
 
     def stage(self, conversation_id: str, session: Session, current: TurnSegment,
               result: AgentRunResult, summary: dict[str, Any] | None, trajectory: TurnTrajectory | None,
-              *, compaction: SessionCompaction | None = None) -> None:
+              *, compaction: SessionCompaction | None = None) -> Session:
+        previous = deepcopy(session)
         body = result.failure_notice if result.status is AgentRunStatus.FAILED else result.assistant_content
         assistant = {"id": str(uuid4()), "role": "assistant", "content": body,
                      "seq": session.cursor.message_seq + 1} if body else None
@@ -142,6 +94,12 @@ class Sessions:
         self._entries.move_to_end(conversation_id)
         if len(self._entries) > 64:
             self._entries.popitem(last=False)
+        return previous
+
+    def restore_rejected(self, conversation_id: str, session: Session, previous: Session) -> None:
+        if self._entries.get(conversation_id) is session:
+            self._entries[conversation_id] = previous
+            self._entries.move_to_end(conversation_id)
 
     def saved(self, session: Session, saved: SavedTurn) -> None:
         assistant = {**saved.assistant, "seq": saved.message_seq} if saved.assistant is not None else None

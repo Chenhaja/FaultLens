@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from psycopg import Error as PostgresError
@@ -18,6 +18,7 @@ from faultlens.persistence.contracts.conversation_repository import (
     ConversationHistory, ConversationSnapshot, RunningInvestigationContext, SavedTurn, SessionCursor,
     SessionLoad, TurnSaveError, TurnSegment,
 )
+from faultlens.persistence.contracts.session_projection import project_session_messages
 from faultlens.persistence.postgres.turn_gate import lock_live_turn_claim
 from faultlens.persistence.postgres.reference_reports import CANONICAL_REPORT_JOIN
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
@@ -108,14 +109,12 @@ class PostgresConversationRepository:
 
     async def load(self) -> ConversationHistory:
         """Load the same model view without retaining a worker-local Session."""
-        from faultlens.harness.session import Session
-
         loaded = await asyncio.to_thread(self._load_session, None, require_claim=False)
         if loaded is None:
             # The historical read interface permits a non-matching Turn, but
             # must never project that Turn's references into this conversation.
             return ConversationHistory([], None, [])
-        return replace(loaded.context, messages=Session.project(
+        return replace(loaded.context, messages=project_session_messages(
             loaded.segments, loaded.legacy_messages, loaded.current,
             include_history_transcript=bool(loaded.snapshot and loaded.snapshot.include_history_transcript),
             native=self.formal_results,
@@ -286,7 +285,7 @@ def _delivery_response(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Keep receipt and audit metadata, not another copy of report/question prose."""
     model_response = result.model_response if result.status is not AgentRunStatus.FAILED else None
-    payload = dict(model_response) if model_response else {
+    payload: dict[str, Any] = dict(model_response) if model_response else {
         "status": result.status.value,
         "report": content or None,
         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content or None}}],
@@ -298,8 +297,8 @@ def _delivery_response(
         # non-prose fields (e.g. usage), without mutating the hot result.
         payload.pop("report", None)
         payload["choices"] = [
-            {**choice, "message": {key: value for key, value in choice["message"].items() if key != "content"}}
-            for choice in payload["choices"]
+            {**choice, "message": {key: value for key, value in cast(dict[str, Any], choice["message"]).items() if key != "content"}}
+            for choice in cast(list[dict[str, Any]], payload["choices"])
         ]
         if receipt is not None:
             receipt = {key: value for key, value in receipt.items() if key != "question"}
@@ -525,7 +524,7 @@ def _deliver_turn(
                     "turn_checkpoint=%s,model_turn=%s,sensitive_processed=sensitive_processed OR %s "
                     "WHERE id=%s AND conversation_id=%s",
                     (investigation_id if is_origin and not formal_results else None,
-                     "handed_off" if is_origin else "succeeded", Jsonb(result_payload),
+                     "succeeded" if formal_results else ("handed_off" if is_origin else "succeeded"), Jsonb(result_payload),
                      assistant_id, result_type, checkpoint, result.model_turn, sensitive_processed, turn_id, conversation_id),
                 )
                 conn.execute(
