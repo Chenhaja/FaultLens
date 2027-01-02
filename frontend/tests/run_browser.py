@@ -10,12 +10,13 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import psycopg
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from test_conversation_http import Harness  # noqa: E402
+from test_conversation_http import Harness, runtime_items  # noqa: E402
 from test_prometheus_http import PrometheusFixture  # noqa: E402
 
 
@@ -72,6 +73,56 @@ def run_large_answer(app: Harness, env: dict[str, str], cli: Path, config: Path,
     assert len(app.calls) == calls_before + 1, "大正文接续不得重复调用模型"
 
 
+def run_conversation_handoff(app: Harness, env: dict[str, str], cli: Path, config: Path) -> None:
+    """Exercise a browser handoff and its continuation with exactly three model calls."""
+    opening = "服务为什么变慢？"
+    question = "超时从什么时候开始？"
+    followup = "从 14:00 开始出现超时。"
+    report = "用户反馈 14:00 起出现超时，现有信息不足以确定原因。\n建议核对该时段的队列等待时间。"
+    read_call_id = "browser-read-original"
+
+    def read_original(request: dict[str, Any]) -> dict[str, Any]:
+        assert request["messages"][-3:] == [
+            {"role": "user", "content": opening},
+            {"role": "assistant", "content": question},
+            {"role": "user", "content": followup},
+        ]
+        scope, = runtime_items(request, "running_investigation")
+        investigation_id = scope["data"]["investigation_id"]
+        # Message IDs are omitted from provider history; use the public view's origin ID.
+        response = app.client.get(f"/api/investigations/{investigation_id}")
+        response.raise_for_status()
+        message_id = response.json()["source_message_id"]
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
+            "id": read_call_id, "type": "function", "function": {"name": "read_context_message", "arguments": json.dumps({
+                "message_id": message_id, "offset": 0,
+            })},
+        }]}}]}
+
+    calls_before = len(app.calls)
+    app.replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
+            "id": "browser-ask-user", "type": "function", "function": {"name": "ask_user", "arguments": json.dumps({
+                "question": question, "missing_information_significance": "用于限定核查时段。",
+            })},
+        }]}}]},
+        read_original,
+        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
+    ]
+    subprocess.run(["node", str(cli), "test", "--config", str(config),
+                    "--grep", "自然语言问题可交接调查并阅读正式报告后返回会话$"],
+                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+    assert len(app.calls) == calls_before + 3 and not app.reply_overflow, (
+        f"会话调查交接与续接应恰好调用模型替身 3 次，实际 {len(app.calls) - calls_before} 次"
+    )
+    tool_result = app.calls[-1]["body"]["messages"][-1]
+    assert (tool_result["role"], tool_result["tool_call_id"]) == ("tool", read_call_id)
+    original = json.loads(tool_result["content"])
+    assert (original["kind"], original["source"], original["content"], original["complete"]) == (
+        "original_message", "user", opening, True,
+    )
+
+
 def run() -> None:
     """启动隔离产品环境，逐个外部模型场景执行浏览器验收。
 
@@ -108,6 +159,10 @@ def run() -> None:
                        FAULTLENS_AUTH_PASSWORD=app.env["FAULTLENS_AUTH_PASSWORD"])
             cli = ROOT / "frontend/node_modules/@playwright/test/cli.js"
             config = ROOT / "frontend/playwright.config.ts"
+            if os.environ.get("FAULTLENS_BROWSER_HANDOFF_ONLY") == "1":
+                run_conversation_handoff(app, env, cli, config)
+                assert not prometheus.calls
+                return
             if os.environ.get("FAULTLENS_BROWSER_HTTP_HEALTH_ONLY") == "1":
                 subprocess.run(["node", str(cli), "test", "--config", str(config),
                                 "--grep", "HTTP health approval binds"], cwd=ROOT / "frontend", env=env, check=True, timeout=120)
@@ -223,22 +278,8 @@ def run() -> None:
                             "--grep", "Prometheus证据报告"], cwd=ROOT / "frontend", env=env, check=True)
             assert len(app.calls) == prometheus_calls_before + 2
             assert len(prometheus.calls) == 1
-            app.replies = [
-                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "browser-create", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "服务为何变慢？", "scope": "未提供现场观测"})},
-                }]}}]},
-                {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "browser-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-                        "coverage": "仅有用户描述", "certainty": "inconclusive", "conclusion": "现有信息不足以确定原因", "evidence": [],
-                        "alternatives": ["其他原因未知"], "gaps": ["缺少现场观测"], "recommendations": ["补充指标与日志"],
-                        "risks": ["不构成根因确认"], "recovery_status": "未验证",
-                    })},
-                }]}}]},
-            ]
-            investigation_calls_before = len(app.calls)
-            subprocess.run(["node", str(cli), "test", "--config", str(config),
-                            "--grep", "自然语言问题可交接调查"], cwd=ROOT / "frontend", env=env, check=True)
-            assert len(app.calls) == investigation_calls_before + 2
+            run_conversation_handoff(app, env, cli, config)
+            assert len(prometheus.calls) == 1, "普通会话调查续接只读取原文，不查询 Prometheus"
             loki_calls_before = len(app.calls)
             subprocess.run(["node", str(cli), "test", "--config", str(config),
                             "--grep", "Loki connection capabilities"], cwd=ROOT / "frontend", env=env, check=True)

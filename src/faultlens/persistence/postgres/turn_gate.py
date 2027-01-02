@@ -10,6 +10,19 @@ from uuid import UUID
 from psycopg_pool import ConnectionPool
 
 
+def lock_live_turn_claim(
+    conn: Any, conversation_id: UUID, turn_id: UUID, attempt_id: UUID, worker_run_id: UUID,
+) -> str | None:
+    """Lock the exact Turn and worker exit fence; caller locks the conversation first."""
+    row = conn.execute(
+        "SELECT t.status FROM turns t JOIN worker_runs w ON w.id=t.worker_run_id "
+        "WHERE t.conversation_id=%s AND t.id=%s AND t.attempt_id=%s AND t.worker_run_id=%s "
+        "AND w.exited_at IS NULL AND w.reconciled_at IS NULL FOR UPDATE OF t FOR SHARE OF w",
+        (conversation_id, turn_id, attempt_id, worker_run_id),
+    ).fetchone()
+    return str(row["status"]) if row else None
+
+
 def request_turn_cancel(conn: Any, conversation_id: UUID, turn: dict[str, Any]) -> dict[str, Any]:
     """Use the locked Turn's own claim, not an Investigation's execution identity."""
     if turn["status"] == "queued":

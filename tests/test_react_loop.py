@@ -191,6 +191,10 @@ def test_empty_handoff_fails_without_another_retry() -> None:
     result = asyncio.run(react_loop(AgentRunInput([], model)))
 
     assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "handoff_failed"
+    assert result.failure_message
+    assert result.failure_notice == result.failure_message
+    assert result.assistant_content == ""
     assert calls == 2
 
 
@@ -215,7 +219,8 @@ def test_tool_execution_failure_is_failed_turn_not_investigation_transition() ->
     assert result.error_code == "turn_execution_failed"
 
 
-def test_report_is_assistant正文_and_toolset_is_closed_on_thirtieth_model_turn() -> None:
+@pytest.mark.parametrize("control_only", [False, True], ids=["investigation", "control-only"])
+def test_assistant_prose_converges_with_tools_closed_on_thirtieth_model_turn(control_only: bool) -> None:
     requests = []
     executions = []
 
@@ -225,16 +230,22 @@ def test_report_is_assistant正文_and_toolset_is_closed_on_thirtieth_model_turn
             return {"choices": [{"finish_reason": "tool_calls", "message": {
                 "role": "assistant", "tool_calls": [{"id": str(len(requests)), "function": {"name": "lookup", "arguments": "{}"}}],
             }}]}
-        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Final report正文"}}]}
+        guidance = next(message["content"] for message in messages if message["role"] == "system")
+        assert "Tools are unavailable" in guidance
+        assert ("final answer" if control_only else "final investigation report") in guidance
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Final assistant text"}}]}
 
     async def execute(call):
         executions.append(call)
         return {"status": "success"}
 
-    result = asyncio.run(react_loop(AgentRunInput([], model, tools=[{"name": "lookup"}], execute_tool=execute)))
+    result = asyncio.run(react_loop(AgentRunInput(
+        [], model, tools=[{"name": "lookup"}], execute_tool=execute,
+        non_investigative_tools=frozenset({"lookup"}) if control_only else frozenset(),
+    )))
 
-    assert result.status is AgentRunStatus.REPORT
-    assert result.report == "Final report正文"
+    assert result.status is (AgentRunStatus.NONE if control_only else AgentRunStatus.REPORT)
+    assert result.report == "Final assistant text"
     assert result.assistant_content == result.report
     assert len(requests) == 30
     assert all(requests[index] == [{"name": "lookup"}] for index in range(29))
@@ -242,13 +253,17 @@ def test_report_is_assistant正文_and_toolset_is_closed_on_thirtieth_model_turn
     assert len(executions) == 29
 
 
-def test_tools_returned_when_tools_are_disabled_are_protocol_errors_without_execution() -> None:
+@pytest.mark.parametrize("finish", ["tool_calls", "function_call"])
+def test_tools_returned_when_tools_are_disabled_are_protocol_errors_without_execution(finish: str) -> None:
+    requested = []
     executed = []
 
     async def model(messages, tools):
-        return {"choices": [{"finish_reason": "tool_calls", "message": {
-            "role": "assistant", "tool_calls": [{"id": "bad", "function": {"name": "lookup", "arguments": "{}"}}],
-        }}]}
+        requested.append(tools)
+        message = {"role": "assistant"}
+        if finish == "tool_calls":
+            message["tool_calls"] = [{"id": "bad", "function": {"name": "lookup", "arguments": "{}"}}]
+        return {"choices": [{"finish_reason": finish, "message": message}]}
 
     async def execute(call):
         executed.append(call)
@@ -257,6 +272,8 @@ def test_tools_returned_when_tools_are_disabled_are_protocol_errors_without_exec
 
     assert result.status is AgentRunStatus.FAILED
     assert result.error_code == "tools_returned_when_disabled"
+    assert result.failure_notice is result.failure_message is None
+    assert requested == [[]]
     assert executed == []
 
 

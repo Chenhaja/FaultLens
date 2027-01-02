@@ -92,7 +92,8 @@ class ConversationContextPreparerAdapter:
 
         safe_messages, summary = await prepare_context(
             messages, settings=self.settings, generate=summarize_context,
-            saved_summary=history.saved_summary, tools=tools, render_request=request,
+            saved_summary=history.saved_summary, tools=tools,
+            render_request=lambda candidate: project_conversation_dialogue(self.settings, request(candidate), tools),
             anchor_message_id=str(running.source_message_id) if running is not None else None,
         )
         view = protocol_messages(request(safe_messages))
@@ -118,14 +119,32 @@ class ConversationContextPreparerAdapter:
             enriched = [
                 *view[:index], _MAPPING_GUIDANCE, request_context_message([*envelope["items"], item]), *view[index + 1:],
             ]
-            if _fits_request(self.settings, enriched, tools):
+            if fits_request(self.settings, enriched, tools):
                 return enriched
             size //= 2
         return view
 
 
-def _fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
-    payload = build_request_payload(settings, messages, tools)
+def project_conversation_dialogue(
+    settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Adapt plain assistant dialogue for the DeepSeek thinking+tools request only.
+
+    Conversation history contains formal prose, not provider reasoning. Supply
+    the required empty protocol field without changing the transcript or touching
+    the current Turn's tool-call messages, whose reasoning round-trip is separate.
+    """
+    if settings.thinking != "enabled" or not tools:
+        return messages
+    return [
+        {**message, "reasoning_content": ""}
+        if message["role"] == "assistant" and not message.get("tool_calls") else message
+        for message in messages
+    ]
+
+
+def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
+    payload = build_request_payload(settings, project_conversation_dialogue(settings, messages, tools), tools)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return (len(encoded) <= settings.max_context
             and settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens)
@@ -149,7 +168,7 @@ def _project_historical_topology(
         item = runtime_item("historical_topology", "derived_turn_topology", rows[:size])
         view = [*messages[:index], _TOPOLOGY_GUIDANCE, request_context_message([*envelope["items"], item]),
                 *messages[index + 1:]]
-        if _fits_request(settings, view, tools or []):
+        if fits_request(settings, view, tools or []):
             return view
     return messages
 
@@ -175,7 +194,7 @@ def fit_optional_service_mappings(
     if not isinstance(items, list):
         return messages
     retained = [item for item in items if not isinstance(item, dict) or item.get("kind") != "verified_service_mappings"]
-    if len(retained) == len(items) or _fits_request(settings, messages, tools or []):
+    if len(retained) == len(items) or fits_request(settings, messages, tools or []):
         return messages
     return [
         *(message for message in messages[:index] if message != _MAPPING_GUIDANCE),

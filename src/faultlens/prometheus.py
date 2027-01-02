@@ -16,9 +16,20 @@ import httpx
 class PrometheusFailure(RuntimeError):
     """Prometheus 查询或响应未满足受控协议。"""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
         super().__init__(code)
         self.code = code
+        self.retryable = retryable
+
+
+def read_with_transport_retry(read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Opt in to one retry; each adapter request runs its own admission."""
+    try:
+        return read()
+    except PrometheusFailure as exc:
+        if not exc.retryable:
+            raise
+    return read()
 
 
 class PrometheusAdapter:
@@ -92,7 +103,9 @@ class PrometheusAdapter:
         except PrometheusFailure:
             raise
         except (httpx.HTTPError, TimeoutError) as exc:
-            raise PrometheusFailure("prometheus_http_error") from exc
+            raise PrometheusFailure("prometheus_http_error", retryable=isinstance(exc, (
+                httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError,
+            ))) from exc
         try:
             value = json.loads(body)
         except (ValueError, UnicodeError) as exc:

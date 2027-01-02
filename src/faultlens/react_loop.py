@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable
@@ -11,6 +10,7 @@ from faultlens.model import ModelFailure
 from faultlens.tool_pipeline import (
     AfterBatch,
     CallState,
+    TemporaryToolResult,
     ToolBatchIdentity,
     ToolCall,
     ToolContextFactory,
@@ -18,7 +18,9 @@ from faultlens.tool_pipeline import (
     ToolWalRecorder,
     encode_tool_result,
     execute_batch,
+    is_invalid_arguments_result,
     notify_after_batch,
+    prepare_model_tool_batch,
 )
 from faultlens.tool_registry import ExecutionMode
 
@@ -28,11 +30,15 @@ _REPORT_REQUEST = (
     "Tools are unavailable. Write the final investigation report in the assistant response using only available "
     "material. State the scope, impact, evidence and conclusions, alternatives, unknowns, risks, and next steps."
 )
+_CONTROL_FINAL_REQUEST = (
+    "Tools are unavailable. Give a final answer in the assistant response based on the available material. "
+    "State any limits on what was verified."
+)
 _HANDOFF_REQUEST = (
     "The final investigation report could not be delivered. Tools are unavailable. Write a brief handoff "
     "summarizing the available evidence, remaining uncertainties, and the next useful steps."
 )
-_HANDOFF_FAILURE = "调查已达到最大迭代次数，无法继续执行工具。当前调查尚未完成，请根据已有结果继续处理。"
+_HANDOFF_FAILURE = "本轮调查未能生成可交付的报告或交接。调查尚未完成，可根据现有结果继续处理。"
 _UNDELIVERABLE_REPORT_ERRORS = {"invalid_model_response", "response_limit"}
 
 
@@ -56,11 +62,18 @@ class AgentRunResult:
     report: str = ""
     error_code: str | None = None
     question_receipt: dict[str, Any] | None = None
-    handoff: dict[str, Any] | None = None
     model_response: dict[str, Any] | None = None
     model_turn: int = 0
+    # Trusted fixed prose only when no-tools report compensation was undeliverable.
     failure_message: str | None = None
     preserve_checkpoint: bool = False
+
+    @property
+    def failure_notice(self) -> str | None:
+        """Ordinary assistant history only; never a model response or report."""
+        if self.status is AgentRunStatus.FAILED and not self.preserve_checkpoint:
+            return self.failure_message
+        return None
 
     @property
     def delivery_metadata(self) -> dict[str, Any]:
@@ -70,7 +83,7 @@ class AgentRunResult:
             "report": self.report or None,
             "error_code": self.error_code,
             "question_receipt": self.question_receipt,
-            "handoff": self.handoff,
+            "handoff": None,  # Preserve the late-delivery metadata shape.
             "model_turn": self.model_turn,
         }
 
@@ -105,7 +118,9 @@ class AgentRunInput:
     execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
     before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
+    non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
+    stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -124,6 +139,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
     tools = runtime.tools
     model_turn = runtime.model_turn_start
     has_investigation_material = runtime.recovered_tool_work
+    ran_non_investigative_tool = False
 
     def run_result(status: AgentRunStatus, **kwargs: Any) -> AgentRunResult:
         return AgentRunResult(status, model_turn=model_turn, **kwargs)
@@ -133,11 +149,17 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             model_turn += 1
             final_round = model_turn == runtime.max_model_turns
             request_tools = [] if final_round else tools
-            request_messages = _with_instruction(runtime.messages, _REPORT_REQUEST) if final_round else runtime.messages
+            # A standalone control-only Turn may answer but never escalate to
+            # a report or compensating Investigation handoff by iteration alone.
+            allow_handoff = has_investigation_material or not ran_non_investigative_tool
+            request_messages = runtime.messages
+            if final_round:
+                instruction = _REPORT_REQUEST if allow_handoff else _CONTROL_FINAL_REQUEST
+                request_messages = _with_instruction(request_messages, instruction)
             try:
                 response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
-                report_expected = final_round or (request_tools == [] and has_investigation_material)
+                report_expected = allow_handoff and (final_round or (request_tools == [] and has_investigation_material))
                 undeliverable_prose = (
                     has_investigation_material and exc.code == "invalid_model_response"
                     and exc.diagnostics.get("parse_reason") in {"empty_prose", "truncated_prose"}
@@ -149,29 +171,19 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
             if request_tools == [] and _returns_tools(message, finish):
                 return run_result(AgentRunStatus.FAILED, error_code="tools_returned_when_disabled")
             if message is None:
-                if final_round or (request_tools == [] and has_investigation_material):
+                if allow_handoff and (final_round or (request_tools == [] and has_investigation_material)):
                     return await _handoff(runtime, model_turn)
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             if finish == "tool_calls":
-                raw_calls = message.get("tool_calls")
                 execute_tool = runtime.execute_tool
-                if not isinstance(raw_calls, list) or execute_tool is None:
+                if execute_tool is None:
                     return run_result(AgentRunStatus.FAILED, error_code="tool_execution_unavailable")
-                parsed_calls: list[ToolCall] = []
-                for raw_call in raw_calls:
-                    call_id = raw_call.get("id") if isinstance(raw_call, dict) else None
-                    function = raw_call.get("function") if isinstance(raw_call, dict) else None
-                    if not isinstance(call_id, str) or not isinstance(function, dict):
-                        return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_call")
-                    try:
-                        arguments = json.loads(function.get("arguments", "{}"))
-                        if not isinstance(arguments, dict):
-                            raise ValueError
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_arguments")
-                    name = function.get("name", "")
-                    mode = runtime.execution_mode(name) if runtime.execution_mode is not None else ExecutionMode.SERIAL
-                    parsed_calls.append(ToolCall(call_id, name, arguments, mode=mode))
+                try:
+                    calls, history_calls = prepare_model_tool_batch(message.get("tool_calls"), runtime.execution_mode)
+                except ValueError:
+                    return run_result(AgentRunStatus.FAILED, error_code="invalid_tool_call")
+
+                temporary: dict[str, TemporaryToolResult] = {}
 
                 async def run_tool(call: ToolCall) -> ToolCall:
                     spec: dict[str, Any] = {"id": call.call_id, "name": call.name, "arguments": call.arguments}
@@ -185,20 +197,24 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
                         return call
+                    if isinstance(result, TemporaryToolResult):
+                        # Only metadata flows through Tool Pipeline hooks and WAL.
+                        if runtime.stage_temporary_result is not None:
+                            temporary[call.call_id] = result
+                        result = result.metadata
                     call.result = result
                     call.state = CallState.COMPLETED
                     return call
 
-                identity = (runtime.wal_identity_factory(model_turn, parsed_calls[0].call_id)
-                            if runtime.wal_identity_factory is not None and parsed_calls
+                identity = (runtime.wal_identity_factory(model_turn, calls[0].call_id)
+                            if runtime.wal_identity_factory is not None
                             else ToolWalIdentity(runtime.conversation_id, runtime.turn_id, model_turn, "", runtime.worker_run_id))
-                # A streamed tool-only reply can omit the null content delta.
-                # Conversation history needs the explicit null when replayed.
-                runtime.messages.append({"content": None, **message})
+                # Reuse Pipeline's replayable assistant call representation.
+                runtime.messages.append({"content": None, **message, "tool_calls": history_calls})
                 if runtime.before_tool_batch is not None:
                     await runtime.before_tool_batch(model_turn, runtime.messages)
                 batch = await execute_batch(
-                    parsed_calls, lambda call: run_tool(call), runner=run_tool,
+                    calls, run_tool, runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
                     context_factory=runtime.tool_context_factory,
                     wal=runtime.tool_wal, wal_identity=identity,
@@ -206,24 +222,17 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 )
                 if any(call.state is CallState.FAILED for call in batch.calls):
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
-                runtime.messages.extend(
-                    {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
-                    for call in batch.calls
-                )
+                for call in batch.calls:
+                    tool_message = {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
+                    if runtime.stage_temporary_result is not None and (pending := temporary.pop(call.call_id, None)) is not None:
+                        runtime.stage_temporary_result(tool_message, pending)
+                    runtime.messages.append(tool_message)
                 handoff = None
                 for call in batch.calls:
-                    if call.name == "create_investigation" and isinstance(call.result, dict):
-                        # The domain handoff is already persisted by its executor;
-                        # delivery only records the ReAct checkpoint for this Turn.
-                        if call.result.get("investigation_id") is not None:
-                            handoff = AgentRunResult(
-                                AgentRunStatus.HANDOFF,
-                                handoff=dict(call.result),
-                                model_turn=model_turn,
-                            )
-                            break
                     if call.name == "ask_user":
                         receipt = call.result
+                        if is_invalid_arguments_result(receipt):
+                            continue  # An admission error is not a question receipt.
                         question = receipt.get("question") if isinstance(receipt, dict) else None
                         question_id = receipt.get("question_id") if isinstance(receipt, dict) else None
                         if (not isinstance(receipt, dict) or receipt.get("status") != "question"
@@ -236,11 +245,12 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
                 if handoff is not None:
                     return handoff
-                has_investigation_material |= bool(batch.calls)
+                has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)
+                ran_non_investigative_tool |= any(call.name in runtime.non_investigative_tools for call in batch.calls)
                 continue
             content = _completed_text(message, finish)
             if content is None:
-                if final_round or has_investigation_material or (finish == "stop" and not _returns_tools(message, finish)):
+                if allow_handoff and (final_round or has_investigation_material or (finish == "stop" and not _returns_tools(message, finish))):
                     return await _handoff(runtime, model_turn)
                 return run_result(AgentRunStatus.FAILED, error_code="invalid_model_response")
             status = AgentRunStatus.REPORT if has_investigation_material else AgentRunStatus.NONE
@@ -272,7 +282,7 @@ def _assistant_response(response: Any) -> tuple[dict[str, Any] | None, Any]:
 
 
 def _returns_tools(message: dict[str, Any] | None, finish: Any) -> bool:
-    return finish == "tool_calls" or bool(message and (message.get("tool_calls") or message.get("function_call")))
+    return finish in ("tool_calls", "function_call") or bool(message and (message.get("tool_calls") or message.get("function_call")))
 
 
 def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
@@ -284,9 +294,10 @@ def _completed_text(message: dict[str, Any], finish: Any) -> str | None:
 
 async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     """Make the single permitted no-tools compensation request."""
-    def failed(code: str) -> AgentRunResult:
+    def failed(code: str, *, undeliverable: bool = True) -> AgentRunResult:
         return AgentRunResult(
-            AgentRunStatus.FAILED, error_code=code, model_turn=model_turn, failure_message=_HANDOFF_FAILURE,
+            AgentRunStatus.FAILED, error_code=code, model_turn=model_turn,
+            failure_message=_HANDOFF_FAILURE if undeliverable else None,
         )
 
     try:
@@ -294,7 +305,9 @@ async def _handoff(runtime: AgentRunInput, model_turn: int) -> AgentRunResult:
     except ModelFailure as exc:
         if exc.code == "context_cancelled":
             raise
-        return failed(exc.code)
+        return failed(exc.code, undeliverable=(
+            exc.code in _UNDELIVERABLE_REPORT_ERRORS or exc.code == "tools_returned_when_disabled"
+        ))
     message, finish = _assistant_response(response)
     if _returns_tools(message, finish):
         return failed("tools_returned_when_disabled")

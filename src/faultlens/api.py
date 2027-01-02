@@ -31,6 +31,8 @@ from faultlens.queue import create_queue
 from faultlens import conversations
 from faultlens import investigations, refresh as topology_refresh
 from faultlens import tcp_handshake, tcp_tls, http_health
+from faultlens.persistence.postgres import probe_approvals as approval_store
+from faultlens.tools import probe_approvals
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.logging import configure_logging, request_id
 
@@ -42,6 +44,10 @@ class TcpTlsApprovalInput(BaseModel):
     host: str = Field(min_length=1, max_length=253)
     port: int = Field(ge=1, le=65535)
     tls: bool
+
+
+class ConversationTcpTlsApprovalInput(TcpTlsApprovalInput):
+    safety_confirmed: bool
 
 
 class HttpHealthAuthorizationInput(BaseModel):
@@ -311,6 +317,55 @@ def create_app() -> FastAPI:
             正式消息和处理状态。
         """
         return conversations.history(request.app.state.pool, conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/tcp-tls-authorizations", status_code=201)
+    def approve_conversation_tcp_tls(
+        conversation_id: UUID, body: ConversationTcpTlsApprovalInput, request: Request,
+    ) -> dict[str, object]:
+        try:
+            host = probe_approvals.admit_tcp_tls(body.host, body.port, safety_confirmed=body.safety_confirmed)
+        except tcp_tls.TcpTlsFailure as exc:
+            raise HTTPException(422, exc.code) from None
+        approval = approval_store.create_tcp_tls(
+            request.app.state.pool, conversation_id, host=host, port=body.port, tls=body.tls,
+        )
+        if approval is None:
+            raise HTTPException(404, "会话不存在")
+        return approval
+
+    @app.post("/api/conversations/{conversation_id}/http-health-authorizations", status_code=201)
+    def approve_conversation_http_health(
+        conversation_id: UUID, body: HttpHealthAuthorizationInput, request: Request,
+    ) -> dict[str, object]:
+        try:
+            spec = probe_approvals.admit_http_health(
+                purpose=body.purpose, safety_confirmed=body.safety_confirmed, method=body.method,
+                scheme=body.scheme, host=body.host, port=body.port, path=body.path,
+                parameters=body.parameters, credential_ref=body.credential_ref,
+            )
+        except http_health.HttpHealthFailure as exc:
+            raise HTTPException(422, exc.code) from None
+        approval = approval_store.create_http_health(request.app.state.pool, conversation_id, spec)
+        if approval is None:
+            raise HTTPException(404, "会话不存在")
+        return approval
+
+    @app.get("/api/conversations/{conversation_id}/{kind}-authorizations")
+    def list_conversation_authorizations(
+        conversation_id: UUID, kind: approval_store.ApprovalKind, request: Request,
+    ) -> dict[str, object]:
+        approvals = approval_store.list_approvals(request.app.state.pool, conversation_id, kind)
+        if approvals is None:
+            raise HTTPException(404, "会话不存在")
+        return {"authorizations": approvals}
+
+    @app.delete("/api/conversations/{conversation_id}/{kind}-authorizations/{authorization_id}", status_code=204)
+    def revoke_conversation_authorization(
+        conversation_id: UUID, kind: approval_store.ApprovalKind, authorization_id: UUID, request: Request,
+    ) -> Response:
+        if not approval_store.revoke_approval(request.app.state.pool, conversation_id, kind, authorization_id):
+            raise HTTPException(404, "授权不存在")
+        return Response(status_code=204)
 
     @app.post("/api/investigations", status_code=202)
     def create_independent_investigation(body: InvestigationInput, request: Request) -> dict[str, object]:

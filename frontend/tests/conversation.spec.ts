@@ -464,17 +464,45 @@ test.describe('Tempo connection capabilities', () => {
 });
 
 test('自然语言问题可交接调查并阅读正式报告后返回会话', async ({ page }) => {
+  test.setTimeout(60_000);
+  const opening = '服务为什么变慢？';
+  const question = '超时从什么时候开始？';
+  const followup = '从 14:00 开始出现超时。';
+  const report = '用户反馈 14:00 起出现超时，现有信息不足以确定原因。\n建议核对该时段的队列等待时间。';
   await page.goto('/');
   await page.getByRole('button', { name: '新建会话' }).click();
+  await expect(page).toHaveURL(/\?conversation=/);
+  const conversationUrl = page.url();
   const input = page.getByRole('textbox', { name: '消息' });
-  await input.fill('服务为什么变慢？');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(page.getByText('调查已可靠交接。')).toBeVisible({ timeout: 30_000 });
-  await page.getByRole('button', { name: '查看调查报告' }).click();
-  await expect(page.getByTestId('investigation-report')).toContainText('现有信息不足以确定原因', { timeout: 30_000 });
-  await expect(page.getByText('当前没有现场观测材料')).toHaveCount(0);
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  const answers = page.getByTestId('assistant-message');
+  const history = page.getByLabel('消息历史', { exact: true });
+
+  await input.fill(opening);
+  await send.click();
+  await expect(answers).toHaveText([question], { timeout: 30_000 });
+  await expect(history.getByRole('button', { name: '查看调查交接' })).toBeVisible();
+  await expect(page.getByTestId('conversation-investigation-status')).toHaveText('调查尚未完成');
+
+  await input.fill(followup);
+  await send.click();
+  await expect(answers).toHaveText([question, report], { timeout: 30_000 });
+  const followupTurn = history.getByRole('article').filter({ hasText: followup });
+  await followupTurn.getByRole('button', { name: '查看调查报告' }).click();
+
+  await expect(page).toHaveURL(/\?investigation=/);
+  const detail = page.getByTestId('investigation-report');
+  const handoffSection = detail.locator('section').filter({ has: page.getByRole('heading', { name: '调查交接', exact: true }) });
+  await expect(handoffSection.getByText(question, { exact: true })).toBeVisible();
+  await expect(detail.getByRole('heading', { name: '正式报告', exact: true })).toBeVisible();
+  await expect(detail).toContainText('调查状态：已完成');
+  await expect(detail).toContainText(report);
+  await expect(detail).not.toContainText('确定程度');
+
   await page.getByRole('button', { name: '返回发起会话' }).click();
-  await expect(page.getByText('调查已可靠交接。')).toBeVisible();
+  await expect(page).toHaveURL(conversationUrl);
+  await expect(history.getByText(followup, { exact: true })).toBeVisible();
+  await expect(answers).toHaveText([question, report]);
   await expect(input).toBeEnabled();
 });
 test('实时双标签空闲视图收到另一标签的正式回答', async ({ page, context }) => {

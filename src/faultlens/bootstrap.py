@@ -12,13 +12,14 @@ from psycopg import Error as PostgresError
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
-from faultlens.context.evidence_request import EvidenceRef, project_available_evidence
-from faultlens.context.report_request import project_no_tool_request
-from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
+from faultlens.context.evidence_request import (
+    EvidenceRef, TemporaryEvidence, project_available_evidence, project_temporary_evidence,
+)
+from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
-from faultlens.model import ModelFailure
+from faultlens.model import ModelFailure, complete
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
 from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
@@ -26,17 +27,31 @@ from faultlens.persistence.postgres.turn_evidence import PostgresTurnEvidence, a
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
 from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery, observation_selection_matches
+from faultlens.persistence.postgres.turn_service_mapping import PostgresTurnServiceMapping
 from faultlens.persistence.postgres.turn_topology import load_historical_turn_topology
+from faultlens.recovery import RecoveryRefused, RecoverySnapshot
 from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING, TurnMappingAccess, submit_turn_mapping
 from faultlens.tool_pipeline import AfterBatch, AgentToolContext, ToolCall, ToolContextFactory
 from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
 from faultlens.tools.loki import LokiToolConfig, query_loki
-from faultlens.tools.observation import ObservationAccess
-from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.observation import ObservationAccess, ObservationDenied
+from faultlens.tools.prometheus import PrometheusToolConfig, prometheus_argument_rejection, query_prometheus
+from faultlens.tools.prometheus_discovery import discover_prometheus
 from faultlens.tools.saved_evidence import READ_EVIDENCE_TOOLS, read_evidence
 from faultlens.tools.tempo import TempoToolConfig, observe_tempo
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
+
+
+def _advertised_names(tools: list[dict[str, Any]] | None) -> frozenset[str]:
+    return frozenset(tool["function"]["name"] for tool in tools or ())
+
+
+async def complete_conversation(
+    settings: Settings, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    return await complete(settings, messages, tools=tools, defer_tool_arguments=_advertised_names(tools))
 
 
 def assemble_claimed_turn(
@@ -46,6 +61,8 @@ def assemble_claimed_turn(
     owned: Callable[[Any, str, UUID], dict[str, Any] | None],
     settle_cancel: Callable[[str, UUID], None],
     publish_validated: Callable[[str], None],
+    recovery_count: int = 0,
+    recovering: bool = False,
     after_batch: Callable[[UUID | None], AfterBatch] | None = None,
     topology_refresh: BackgroundTopologyRefresh | None = None,
 ) -> ClaimedTurnInput:
@@ -58,10 +75,14 @@ def assemble_claimed_turn(
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
     gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
     selected: UUID | None = None
+    observation: PostgresTurnObservation | None = None
+    temporary = TemporaryEvidence()
+    prometheus = PrometheusToolConfig.configured(settings)
     tempo = TempoToolConfig.configured(settings)
     loki = LokiToolConfig.configured(settings)
     observation_bindings = {
-        "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
+        "prometheus_discover": (prometheus, discover_prometheus),
+        "prometheus_query": (prometheus, query_prometheus),
         "tempo_discover": (tempo, observe_tempo),
         "tempo_search": (tempo, observe_tempo),
         "tempo_read_trace": (tempo, observe_tempo),
@@ -75,16 +96,22 @@ def assemble_claimed_turn(
     saved_reads = {name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections}
     observation_tools.update({name: partial(read_evidence, settings=settings, process=policy.process)
                               for name in saved_reads})
-    capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
+    capability = ConversationTools(
+        registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools,
+        submit_mapping=submit_turn_mapping if connections else None,
+    )
 
     def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
-        nonlocal selected
+        nonlocal selected, observation
         selected = selected_investigation_id
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
                                               worker_run_id, selected_investigation_id)
+        mapping = PostgresTurnServiceMapping(observation, retention_seconds)
         evidence = PostgresTurnEvidence(observation, retention_seconds)
 
         def context_for(call: ToolCall) -> AgentToolContext:
+            if call.name == SUBMIT_SERVICE_MAPPING and connections:
+                return AgentToolContext(connections, {}, {SUBMIT_SERVICE_MAPPING: TurnMappingAccess(mapping.settle)})
             source = saved_reads.get(call.name)
             if source is not None:
                 return AgentToolContext({source: {"url": connections[source]}}, {}, {"read_saved_evidence": evidence.read})
@@ -119,10 +146,14 @@ def assemble_claimed_turn(
         except SensitiveFailure:
             raise ModelFailure("sensitive_processing_failed") from None
 
+    mapping_tools = frozenset({SUBMIT_SERVICE_MAPPING}) if connections else frozenset()
+
     def prepare_response(response: dict[str, Any], tools: list[dict[str, Any]] | None) -> tuple[dict[str, Any], int]:
-        safe_response, count = prepare_turn_response(policy, response)
-        if tools:
-            capability.validate_batch(safe_response)
+        advertised = _advertised_names(tools)
+        safe_response, count = prepare_turn_response(policy, response, defer_tool_arguments=advertised,
+                                                     tools_allowed=tools != [])
+        if advertised:
+            capability.validate_batch(safe_response, advertised)
         return safe_response, count
 
     def live_evidence(refs: set[EvidenceRef]) -> set[EvidenceRef]:
@@ -139,18 +170,76 @@ def assemble_claimed_turn(
         return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
                                   selected_investigation_id=selected, retention_seconds=retention_seconds)
 
+    def admit_temporary_evidence() -> None:
+        # Recheck even when no retained evidence IDs caused a lookup. Share
+        # model admission's transaction; never hold its fences during I/O.
+        conn = gate.admission_connection
+        if conn is None or observation is None:
+            raise ModelFailure("observation_not_allowed")
+        try:
+            observation.check_admission(conn)
+        except ObservationDenied:
+            raise ModelFailure("observation_not_allowed") from None
+
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
+        pending = temporary.take(admit_temporary_evidence)
         rendered = any(message["role"] == "system" for message in messages)
         request = project_available_evidence(messages, observation_sources, live_evidence, rendered=rendered)
-        if tools == []:
-            request = project_no_tool_request(request)
-        if connections:
-            request = fit_optional_service_mappings(settings, request, tools)
-        return complete(settings, preparer.project_historical_topology(request, tools), tools=tools)
+
+        async def send() -> dict[str, Any]:
+            # Fit optional redacted data after leaving SQL admission, just like
+            # transport. Only the local claim/availability check fences task creation.
+            view = project_temporary_evidence(settings, request, tools, pending)
+            view = preparer.project_historical_topology(view, tools)
+            return await complete(settings, project_conversation_dialogue(settings, view, tools), tools=tools)
+
+        return send()
 
     if topology_refresh is not None and connections and settings.allow_egress and after_batch is None:
         after_batch = partial(topology_refresh.turn_observer, attempt_id=attempt_id, worker_run_id=worker_run_id,
                               connections=connections)
+
+    def recovered_body_is_safe(body: Any) -> bool:
+        try:
+            return bool(policy.process(body)[0] == body)
+        except SensitiveFailure:
+            return False
+
+    def reject_prometheus_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+        rejection = prometheus_argument_rejection(registry, arguments)
+        if rejection is not None and not recovered_body_is_safe(rejection):
+            raise RecoveryRefused
+        return rejection
+
+    recovery = PostgresTurnRecovery(
+        pool, conversation_id, turn_uuid, attempt_id, worker_run_id, evidence_retention_seconds=retention_seconds,
+        prometheus_connection_id=(settings.prometheus_url
+                                  if settings.prometheus_url is not None and settings.allow_egress else None),
+        prometheus_argument_rejection=reject_prometheus_arguments if recovering else None,
+    )
+
+    async def replay_prometheus(call: ToolCall) -> tuple[Any, int]:
+        # No legacy/global fallback and no generic dispatch of the saved tool.
+        # The current tool pipeline validates the request and applies the
+        # configured observation admission, limits and durable evidence save.
+        if call.name != "prometheus_query":
+            raise RecoveryRefused
+        return await execute_tool({"id": call.call_id, "name": "prometheus_query", "arguments": call.arguments,
+                                   "identity": call.identity, "context": call.context})
+
+    def check_recovered_material(snapshot: RecoverySnapshot) -> bool:
+        # Refuse proofs whose saved model-visible material is no longer safe
+        # under current deployment rules; rewriting could change call identity.
+        assert snapshot.frontier is not None
+        return all(recovered_body_is_safe(body) for body in (
+            snapshot.frontier.messages, [receipt.result for receipt in (*snapshot.wal, *snapshot.domain_receipts)],
+        ))
+
+    def check_recovery_model_admission(snapshot: RecoverySnapshot) -> None:
+        conn = gate.admission_connection
+        if conn is None:
+            raise RecoveryRefused
+        recovery.check_model_admission(conn, snapshot)
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
@@ -167,14 +256,15 @@ def assemble_claimed_turn(
         bind_tool_context=bind_tool_context,
         tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
         worker_run_id=str(worker_run_id),
+        recovery_count=recovery_count,
         tool_execution_mode=capability.execution_mode,
         tool_concurrency=getattr(settings, "conversation_concurrency", 4),
-        # Writes a frontier for the original Harness path only; takeover and
-        # Worker/supervisor routing to recover_turn are separate work.
-        recovery_frontier=(PostgresTurnRecovery(
-            pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
-            evidence_retention_seconds=getattr(settings, "evidence_retention_seconds", DEFAULT_EVIDENCE_RETENTION_SECONDS),
-            prometheus_connection_id=settings.prometheus_url if settings.allow_egress else None,
-        ) if "prometheus_query" in observation_tools else None),
+        non_investigative_tools=mapping_tools | {"ask_user"},
+        recovery_frontier=recovery if "prometheus_query" in observation_tools and not recovering else None,
+        recovery_source=recovery if recovering else None,
+        replay_read_only={"prometheus_query": replay_prometheus} if recovering and recovery.prometheus_connection_id else None,
+        check_recovered_material=check_recovered_material if recovering else None,
+        check_recovery_model_admission=check_recovery_model_admission if recovering else None,
         bind_after_batch=after_batch,
+        stage_temporary_result=temporary.stage,
     )
