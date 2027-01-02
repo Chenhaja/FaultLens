@@ -15,7 +15,6 @@ from faultlens.persistence.postgres.reference_reports import (
     CANONICAL_REPORT_JOIN, lock_report_reference_submission, selectable_reports,
 )
 from faultlens.persistence.postgres.turn_gate import request_turn_cancel
-from faultlens.persistence.postgres.turn_supplements import accept_supplement
 from faultlens.realtime import cursor, scope_snapshot
 
 
@@ -42,9 +41,7 @@ def read_context_message(pool: ConnectionPool[Any], conversation_id: UUID, messa
             "SELECT m.role,CASE WHEN retired.report_id IS NULL THEN m.content END AS content,retired.reason "
             "FROM messages m LEFT JOIN canonical_report_retirements retired "
             "ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id "
-            "WHERE m.id=%s AND m.conversation_id=%s AND NOT EXISTS ("
-            "SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id "
-            "AND s.turn_id IS NOT NULL AND s.status<>'included')",
+            "WHERE m.id=%s AND m.conversation_id=%s",
             (message_id, conversation_id),
         ).fetchone()
     if row is None:
@@ -89,12 +86,8 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             WHERE m.conversation_id=%s ORDER BY m.seq
         """, (conversation_id,)).fetchall()
         turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,t.rationale,t.observation,t.next_step,t.user_visible,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
-        supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,s.status,s.inclusion_model_round,s.status_reason,s.turn_id FROM investigation_supplements s WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
+        supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,s.status,s.inclusion_model_round,s.status_reason FROM investigation_supplements s WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
         for supplement in supplements:
-            if supplement["turn_id"] is None:
-                del supplement["turn_id"]  # Preserve the legacy history shape.
-            else:
-                del supplement["fingerprint"]  # Canonical idempotency data is not history.
             if supplement["status"] in {"pending", "in_flight"}:
                 supplement["status"] = "pending_supplement"
         references = conn.execute(f"""
@@ -158,21 +151,10 @@ def _accepted(turn: Any) -> dict[str, Any]:
     return {"id": turn["id"], "status": "queued", "user_message_id": turn["user_message_id"]}
 
 
-def _supplement_receipt(message_id: UUID, investigation_id: UUID, turn_id: UUID | None = None) -> dict[str, Any]:
-    receipt = {"status": "pending_supplement", "user_message_id": message_id, "investigation_id": investigation_id}
-    return {**receipt, "turn_id": turn_id} if turn_id is not None else receipt
-
-
 def _retransmission(conn: Any, conversation_id: UUID, submission_id: UUID, fingerprint: str) -> dict[str, Any] | None:
     """在共同会话锁内先识别重传或身份冲突。"""
     previous = conn.execute("SELECT id,user_message_id,submission_fingerprint FROM turns WHERE conversation_id=%s AND submission_id=%s", (conversation_id, submission_id)).fetchone()
     if previous is None:
-        # Sending and retrying share the submission identity namespace.
-        if fingerprint.startswith("retry:") and conn.execute(
-            "SELECT 1 FROM investigation_supplements WHERE conversation_id=%s AND submission_id=%s AND turn_id IS NOT NULL",
-            (conversation_id, submission_id),
-        ).fetchone():
-            raise HTTPException(409, "提交身份已用于不同内容或操作")
         return None
     if previous["submission_fingerprint"] != fingerprint:
         raise HTTPException(409, "提交身份已用于不同内容或操作")
@@ -289,34 +271,24 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
     turn_id, message_id = uuid4(), uuid4()
     with pool.connection() as conn:
         with conn.transaction():
-            row = conn.execute("SELECT next_seq,active_investigation_id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
+            row = conn.execute("SELECT next_seq FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "会话不存在")
             previous = _retransmission(conn, conversation_id, submission_id, fingerprint)
             if previous is not None:
                 return previous
-            receipt = conn.execute("SELECT user_message_id,investigation_id,fingerprint,turn_id FROM investigation_supplements WHERE conversation_id=%s AND submission_id=%s", (conversation_id, submission_id)).fetchone()
+            receipt = conn.execute("SELECT user_message_id,investigation_id,fingerprint FROM investigation_supplements WHERE conversation_id=%s AND submission_id=%s", (conversation_id, submission_id)).fetchone()
             if receipt is not None:
                 if receipt["fingerprint"] != fingerprint:
                     raise HTTPException(409, "提交身份已用于不同内容或操作")
-                return _supplement_receipt(receipt["user_message_id"], receipt["investigation_id"], receipt["turn_id"])
-            active_id = row["active_investigation_id"]
-            if active_id is not None and investigation_id is None and question_id is None and not reference_ids:
-                supplement_turn = accept_supplement(
-                    conn, conversation_id, active_id, message_id=message_id, submission_id=submission_id,
-                    fingerprint=fingerprint, content=content, seq=row["next_seq"],
-                )
-                if supplement_turn is not None:
-                    return _supplement_receipt(message_id, active_id, supplement_turn)
-            # Do not take the canonical Investigation lock ahead of the Turn.
-            # Its own input path above already fenced the exact running claim.
+                return {"status": "pending_supplement", "user_message_id": receipt["user_message_id"], "investigation_id": receipt["investigation_id"]}
             selected = conn.execute(
                 "SELECT i.id,i.status,i.waiting_question,i.model_context,i.job_id FROM investigations i "
                 "WHERE i.id=(SELECT active_investigation_id FROM conversations WHERE id=%s) "
-                "AND i.conversation_id=%s AND i.job_id IS NOT NULL FOR UPDATE", (conversation_id, conversation_id),
+                "AND i.conversation_id=%s FOR UPDATE", (conversation_id, conversation_id),
             ).fetchone()
-            # The legacy execution may still accept supplements or answers
-            # against its own Investigation job. Canonical has no such job.
+            # Only the legacy execution still accepts supplements or answers
+            # against an Investigation job. A canonical handoff owns no such job.
             investigation = (
                 selected if selected is not None and selected["job_id"] is not None
                 and selected["status"] in {"running", "waiting_user"} else None
