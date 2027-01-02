@@ -121,7 +121,6 @@ class AgentRunInput:
     non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
-    normal_model_call: Callable[[int, list[dict[str, Any]], list[dict[str, Any]] | None], Awaitable[dict[str, Any]]] | None = None
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -158,9 +157,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 instruction = _REPORT_REQUEST if allow_handoff else _CONTROL_FINAL_REQUEST
                 request_messages = _with_instruction(request_messages, instruction)
             try:
-                response = (await runtime.normal_model_call(model_turn, request_messages, request_tools)
-                            if runtime.normal_model_call is not None
-                            else await runtime.model_call(request_messages, request_tools))
+                response = await runtime.model_call(request_messages, request_tools)
             except ModelFailure as exc:
                 report_expected = allow_handoff and (final_round or (request_tools == [] and has_investigation_material))
                 undeliverable_prose = (

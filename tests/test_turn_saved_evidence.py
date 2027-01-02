@@ -166,7 +166,7 @@ def test_read_is_scoped_to_owned_or_delivered_selected_turn_and_exact_config(del
     assert requests == 2 and not loki.calls
 
 
-def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Harness, loki):
+def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_exposure(app: Harness, loki):
     from test_turn_loki_queries import LOGS
 
     app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_LOKI_TIMEOUT_SECONDS='2',
@@ -189,21 +189,14 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Ha
     _, observation = _observations(app.calls[1]['body']['messages'])[0]
     identifier, = observation['evidence_ids']
     endpoint = f'/api/investigations/{investigation}'
-    snapshot_endpoint = f'{endpoint}/evidence/{identifier}'
     original_detail = app.client.get(endpoint).json()
-    card, = original_detail['evidence']
-    assert (card['id'], card['source'], card['target'], card['available']) == (identifier, 'loki', 'logs', True)
-    assert card['query'] is None and 'value' not in card
-    assert app.client.get(f'{endpoint}/evidence').json()['evidence'] == [card]
-    snapshot = app.client.get(snapshot_endpoint)
-    assert snapshot.status_code == 200
-    assert snapshot.json()['value']['data']['result'][0]['values'] == [['1700000000000000000', saved_payload]]
+    assert original_detail['evidence'] == []
     origin_calls = original_detail['tool_calls']
     assert [(call['tool_name'], call['model_turn'], call['call_index']) for call in origin_calls] == [
         ('loki_query_logs', 1, 0), ('ask_user', 2, 0),
     ]
     assert all(call['result'] == {} for call in origin_calls)
-    assert identifier not in json.dumps(origin_calls) and saved_payload not in json.dumps(original_detail)
+    assert identifier not in json.dumps(original_detail)
 
     def read_linked(body):
         scope, = runtime_items(body, 'running_investigation')
@@ -215,14 +208,7 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Ha
         assert saved_payload in json.dumps(body)
         with ConnectionPool(app.env['FAULTLENS_DATABASE_DSN']) as conn_pool:
             cleanup_evidence(conn_pool, retention_seconds=3600, max_bytes=0)
-        retired_detail = app.client.get(endpoint).json()
-        tombstone, = retired_detail['evidence']
-        assert (tombstone['id'], tombstone['available'], tombstone['unavailable_reason']) == (identifier, False, 'capacity')
-        assert tombstone['source'] is None and tombstone['warnings'] == [] and 'value' not in tombstone
-        assert {**retired_detail, 'evidence': [card]} == original_detail
-        assert app.client.get(f'{endpoint}/evidence').json()['evidence'] == [tombstone]
-        unavailable = app.client.get(snapshot_endpoint)
-        assert unavailable.status_code == 410 and saved_payload not in unavailable.text
+        assert app.client.get(endpoint).json() == original_detail
         return _tool_reply(('retired', 'loki_read_evidence', {'evidence_id': identifier}))
 
     def report_without_retired(body):
@@ -237,13 +223,11 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Ha
     final = app.history(conversation, 'succeeded')
     assert len(final['turns']) == 2 and final['turns'][-1]['investigation_id'] == investigation
     detail = app.client.get(endpoint).json()
-    tombstone, = detail['evidence']
-    assert (tombstone['id'], tombstone['available'], tombstone['unavailable_reason']) == (identifier, False, 'capacity')
-    assert app.client.get(snapshot_endpoint).status_code == 410
+    assert detail['evidence'] == []
     assert detail['tool_calls'][:2] == origin_calls
     assert [(call['tool_name'], call['model_turn'], call['call_index']) for call in detail['tool_calls'][2:]] == [
         ('loki_read_evidence', 1, 0), ('loki_read_evidence', 2, 0),
     ]
     assert all(call['result'] == {} for call in detail['tool_calls'])
-    assert saved_payload not in json.dumps(detail) and identifier not in json.dumps(detail['tool_calls'])
+    assert saved_payload not in json.dumps(detail) and identifier not in json.dumps(detail)
     assert len(loki.calls) == 1 and len(app.calls) == 5 and not app.reply_overflow

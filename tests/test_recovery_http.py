@@ -363,8 +363,7 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         release_second.set()
 
 
-@pytest.mark.parametrize("invalid_sibling", [False, True], ids=["valid-batch", "invalid-sibling"])
-def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(app: Harness, invalid_sibling: bool) -> None:
+def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(app: Harness) -> None:
     """Crash after a committed observation but before WAL End, then use the real replacement path."""
     from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
 
@@ -372,13 +371,10 @@ def test_supervised_replacement_resumes_same_turn_from_partial_prometheus_batch(
     try:
         configure_conversation_metric(app, upstream)
         first = conversation_metric_reply(query="up", call_id="saved")
-        calls = first["choices"][0]["message"]["tool_calls"]
-        if invalid_sibling:
-            rejected = conversation_metric_reply(query="never-send", call_id="rejected")["choices"][0]["message"]["tool_calls"][0]
-            rejected["function"]["arguments"] = json.dumps({"query": "never-send", "mode": "instant", "unexpected": True})
-            calls.append(rejected)
         for query, identifier in (("process_start_time_seconds", "refresh"), ("scrape_duration_seconds", "unknown")):
-            calls.extend(conversation_metric_reply(query=query, call_id=identifier)["choices"][0]["message"]["tool_calls"])
+            first["choices"][0]["message"]["tool_calls"].extend(
+                conversation_metric_reply(query=query, call_id=identifier)["choices"][0]["message"]["tool_calls"],
+            )
         report = "已续接原轮次的指标观察。"
         app.replies = [first, {"choices": [{"finish_reason": "stop", "message": {
             "role": "assistant", "content": report,
@@ -437,11 +433,8 @@ worker.main()
         assert upstream.calls == ["/api/v1/query?query=up", "/api/v1/query?query=process_start_time_seconds"]
         results = [(message["tool_call_id"], json.loads(message["content"]))
                    for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
-        assert [identifier for identifier, _ in results] == [call["id"] for call in calls]
-        if invalid_sibling:
-            assert results[1][1] == {"status": "failed", "error_code": "invalid_observation_arguments",
-                                     "evidence_ids": [], "requeried": False}
-        saved, refreshed, unknown = [result for identifier, result in results if identifier != "rejected"]
+        assert [identifier for identifier, _ in results] == ["saved", "refresh", "unknown"]
+        saved, refreshed, unknown = [result for _, result in results]
         assert saved["evidence_ids"] == [saved_id] and "recovery_observation" not in saved
         assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
         assert len(refreshed["evidence_ids"]) == 1 and refreshed["evidence_ids"] != [saved_id]

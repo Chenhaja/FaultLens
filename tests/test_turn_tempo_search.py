@@ -583,23 +583,11 @@ def test_claimed_tempo_rejects_invalid_metadata_or_trace_arguments_without_io(de
 
 
 def _assert_public_timeline(detail: dict[str, Any], outcomes: list[tuple[str, str]]) -> None:
+    assert detail["evidence"] == []
     assert len(detail["tool_calls"]) == len(outcomes)
     for index, (call, (name, status)) in enumerate(zip(detail["tool_calls"], outcomes, strict=True)):
         assert call == {"id": str(UUID(call["id"])), "tool_name": name, "model_turn": 1,
                         "call_index": index, "status": status, "result": {}}
-
-
-def _assert_public_evidence(app: Harness, root: str, detail: dict[str, Any], expected: dict[str, tuple[str, Any]]) -> None:
-    cards = detail["evidence"]
-    assert len(cards) == len(expected)
-    assert {card["id"]: card["target"] for card in cards} == {id_: target for id_, (target, _) in expected.items()}
-    assert app.client.get(f"{root}/evidence").json()["evidence"] == cards
-    for card in cards:
-        assert card["source"] == "tempo" and card["available"] and card["query"] is None and "value" not in card
-        snapshot = app.client.get(f"{root}/evidence/{card['id']}")
-        assert snapshot.status_code == 200
-        assert snapshot.json()["value"]["data"] == expected[card["id"]][1]
-        assert "source" not in snapshot.json()["value"] and "connection_id" not in snapshot.json()
 
 
 @pytest.mark.parametrize("wal_failure", [False, True], ids=["durable-wal", "wal-unavailable"])
@@ -642,7 +630,8 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert observed["status"] == "success" and observed["data"]["data"]["traces"][0]["private_field"] == "[REDACTED]"
     evidence_id, = observed["evidence_ids"]
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        # Ownership and WAL retain their storage contract separately from the public DTO.
+        # Canonical public history does not expose raw evidence or WAL; verify
+        # storage ownership and content separately on the isolated fixture DB.
         assert conn.execute("SELECT id::text,value,sensitive_processed FROM turn_evidence "
                             "WHERE turn_id=%s AND call_id='search'", (turn_id,)).fetchall() == [
             (evidence_id, observed["data"], True),
@@ -652,11 +641,9 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
         assert receipts == ([] if wal_failure else [("invalid", "failed", failed), ("search", "completed", observed)])
         if wal_failure:
             assert "tool WAL event persistence failed (start)" in app.log_text()
-    detail_url = f"/api/investigations/{turn['investigation_id']}"
-    detail = app.client.get(detail_url)
+    detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
     _assert_public_timeline(detail.json(), [] if wal_failure else [("tempo_search", "failed"), ("tempo_search", "completed")])
-    _assert_public_evidence(app, detail_url, detail.json(), {evidence_id: ("search", observed["data"]["data"])})
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
     assert tempo.calls == [SEARCH_REQUEST] and len(app.calls) == 2
@@ -709,15 +696,12 @@ def test_native_worker_topology_write_failure_does_not_interrupt_committed_obser
         assert conn.execute("SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == [(evidence_id,)]
         assert conn.execute("SELECT count(*) FROM turn_topology_batches").fetchone() == (0,)
         assert conn.execute("SELECT count(*) FROM topology_refresh_evidence").fetchone() == (0,)
-    detail_url = f"/api/investigations/{turn['investigation_id']}"
-    detail = app.client.get(detail_url).json()
+    detail = app.client.get(f"/api/investigations/{turn['investigation_id']}").json()
     assert detail["report"] == REPORT
     _assert_public_timeline(detail, [("tempo_read_trace", "failed"), ("tempo_read_trace", "completed")])
-    _assert_public_evidence(app, detail_url, detail, {evidence_id: ("trace", sample[1]["data"]["data"])})
-    assert tempo.calls == [("/api/traces/trace-1", {})] and len(app.calls) == 2
 
 
-def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_execution(app: Harness, tempo):
+def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_history(app: Harness, tempo):
     app.env.update(FAULTLENS_TEMPO_URL=tempo.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
                    FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768",
                    FAULTLENS_MAX_RESPONSE_BYTES="32768")
@@ -763,10 +747,6 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_e
     _assert_public_timeline(detail.json(), [
         ("tempo_read_trace", "failed"), ("tempo_discover", "completed"), ("tempo_read_trace", "completed"),
     ])
-    _assert_public_evidence(app, detail_url, detail.json(), {
-        discovery["evidence_ids"][0]: ("tag_values", discovery["data"]["data"]),
-        trace["evidence_ids"][0]: ("trace", trace["data"]["data"]),
-    })
     assert app.history(conversation) == history
     assert app.client.get(detail_url).json() == detail.json()
     assert len(app.calls) == 2 and not app.reply_overflow

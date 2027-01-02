@@ -42,10 +42,7 @@ class PostgresConversationRepository:
                 SELECT m.id,m.role,m.content
                 FROM messages m LEFT JOIN canonical_report_retirements retired
                   ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
-                WHERE m.conversation_id=%s AND retired.report_id IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
-                      AND s.turn_id IS NOT NULL AND s.status<>'included'
-                ) ORDER BY m.seq
+                WHERE m.conversation_id=%s AND retired.report_id IS NULL ORDER BY m.seq
             """, (self.conversation_id,)).fetchall()
             # Compacted prose is indivisible. Ignore only summaries with known
             # retired inputs and reconstruct from the safe formal history above.
