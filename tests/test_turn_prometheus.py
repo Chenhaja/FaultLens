@@ -88,7 +88,7 @@ def _claimed(pool, complete, *, conversation_id=None, worker_run_id=None, topolo
     defaults = dict(
         dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(),
         sensitive_fields=("private_field",), sensitive_patterns=(), model_name="fixture-model", thinking="disabled",
-        max_output_tokens=128, max_input_tokens=8192, token_reserve=0,
+        max_output_tokens=128, max_context=65_536, max_input_tokens=8192, token_reserve=0,
         token_counter=SimpleNamespace(estimate=lambda _: 100),
         prometheus_url=None, prometheus_username=None, prometheus_password=None, prometheus_bearer_token=None,
         prometheus_timeout=1, prometheus_max_response=2048, prometheus_max_points=10,

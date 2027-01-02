@@ -250,6 +250,31 @@ def test_tool_execution_failure_is_failed_turn_not_investigation_transition() ->
     assert result.error_code == "turn_execution_failed"
 
 
+def test_partial_tool_batch_keeps_successful_sibling_messages_before_failing_turn() -> None:
+    async def model(messages, tools):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
+            {"id": "failed-call", "function": {"name": "lookup", "arguments": "{}"}},
+            {"id": "successful-call", "function": {"name": "lookup", "arguments": "{}"}},
+        ]}}]}
+
+    async def execute(call):
+        if call["id"] == "failed-call":
+            raise RuntimeError("fixture failure")
+        return {"status": "success", "value": "independent result"}
+
+    messages: list[dict[str, object]] = []
+    result = asyncio.run(react_loop(AgentRunInput(
+        messages, model, tools=[{"name": "lookup"}], execute_tool=execute,
+    )))
+
+    assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "turn_execution_failed"
+    tool_messages = [item for item in messages if item.get("role") == "tool"]
+    assert [item["tool_call_id"] for item in tool_messages] == ["failed-call", "successful-call"]
+    assert '"error_code": "tool_execution_failed"' in str(tool_messages[0]["content"])
+    assert '"value": "independent result"' in str(tool_messages[1]["content"])
+
+
 @pytest.mark.parametrize("control_only", [False, True], ids=["investigation", "control-only"])
 def test_assistant_prose_converges_with_tools_closed_on_thirtieth_model_turn(control_only: bool) -> None:
     requests = []

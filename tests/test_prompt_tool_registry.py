@@ -197,10 +197,10 @@ def test_active_toolset_is_built_from_flow_configuration_and_checked_against_reg
     assert "describe_case" not in active.tool_names
 
 
-def test_worker_registry_aggregates_real_declarations_with_callable_entries():
-    from faultlens.worker import _worker_tool_registry
+def test_default_registry_aggregates_real_declarations_with_callable_entries():
+    from faultlens.tool_registry import build_default_registry
 
-    registry = _worker_tool_registry()
+    registry = build_default_registry()
     assert registry.names() == frozenset({
         "ask_user", "submit_service_mapping", "submit_report",
         "prometheus_discover", "prometheus_query", "prometheus_read_evidence",

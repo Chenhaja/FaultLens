@@ -13,11 +13,12 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.evidence_request import (
-    EvidenceRef, TemporaryEvidence, project_available_evidence, project_temporary_evidence,
+    EvidenceRef, TemporaryEvidence, project_available_evidence, project_evidence_request,
 )
 from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
 from faultlens.context.supplement_request import supplement_message
 from faultlens.conversations import read_context_message
+from faultlens.investigations import TURN_PROGRESS_PENDING, record_turn_progress as persist_turn_progress
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
 from faultlens.model import ModelFailure, complete
@@ -194,7 +195,7 @@ def assemble_claimed_turn(
         async def send() -> dict[str, Any]:
             # Fit optional redacted data after leaving SQL admission, just like
             # transport. Only the local claim/availability check fences task creation.
-            view = project_temporary_evidence(settings, request, tools, pending)
+            view = project_evidence_request(settings, request, tools, pending)
             view = preparer.project_historical_topology(view, tools)
             return await complete(settings, project_conversation_dialogue(settings, view, tools), tools=tools)
 
@@ -310,6 +311,10 @@ def assemble_claimed_turn(
         "prometheus_query" in observation_tools or loki_stats_admitted or tempo_search_admitted or tempo_trace_admitted
     )
 
+    def record_progress(tool_name: str, result: Any = TURN_PROGRESS_PENDING) -> None:
+        if isinstance(pool, ConnectionPool):
+            persist_turn_progress(pool, turn_uuid, attempt_id, worker_run_id, tool_name, result)
+
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
@@ -324,6 +329,7 @@ def assemble_claimed_turn(
         publish_validated=publish_validated,
         bind_tool_context=bind_tool_context,
         tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
+        record_turn_progress=record_progress,
         worker_run_id=str(worker_run_id),
         recovery_count=recovery_count,
         tool_execution_mode=capability.execution_mode,

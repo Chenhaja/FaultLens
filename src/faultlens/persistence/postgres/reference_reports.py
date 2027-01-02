@@ -89,7 +89,7 @@ CANONICAL_REPORT_JOIN = """
 
 def selectable_reports(conn: Any, reference_ids: list[UUID] | None = None) -> list[dict[str, Any]]:
     """Project the legacy structured report or canonical formal report text."""
-    return conn.execute(f"""
+    rows = conn.execute(f"""
         SELECT i.id,i.status,COALESCE(r.id,canonical.report_id) AS report_id,
                COALESCE(r.content,to_jsonb(canonical.report)) AS report
         FROM investigations i
@@ -99,3 +99,4 @@ def selectable_reports(conn: Any, reference_ids: list[UUID] | None = None) -> li
         WHERE (%s::uuid[] IS NULL OR i.id=ANY(%s)) AND (r.id IS NOT NULL OR canonical.report IS NOT NULL)
         ORDER BY COALESCE(r.created_at,canonical.created_at) DESC,i.id
     """, (reference_ids, reference_ids)).fetchall()
+    return [dict(row) for row in rows]

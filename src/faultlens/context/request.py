@@ -32,6 +32,7 @@ class PreparedConversation:
     tools: list[dict[str, Any]]
     summary: dict[str, Any] | None
     sensitive_processed: bool
+    has_historical_topology: bool = False
 
 
 class ConversationContextPreparer(Protocol):
@@ -105,7 +106,8 @@ class ConversationContextPreparerAdapter:
                 view = enriched
                 input_count += mapping_count
         self._topology, topology_count = await self._read_historical_topology()
-        return PreparedConversation(view, tools, summary, input_count + topology_count > 0)
+        return PreparedConversation(view, tools, summary, input_count + topology_count > 0,
+                                    has_historical_topology=bool(self._topology))
 
     def _with_service_mappings(
         self, view: list[dict[str, Any]], mappings: list[dict[str, Any]], tools: list[dict[str, Any]],
@@ -145,9 +147,14 @@ def project_conversation_dialogue(
 
 def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
     payload = build_request_payload(settings, project_conversation_dialogue(settings, messages, tools), tools)
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    return (len(encoded) <= settings.max_context
-            and settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens)
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return (len(encoded) <= settings.max_context
+                and settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens)
+    except (ValueError, RecursionError):
+        # Optional projections must not replace the model adapter's request
+        # validation or turn a protocol failure into an uncaught exception.
+        return False
 
 
 def _project_historical_topology(

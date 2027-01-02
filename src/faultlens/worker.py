@@ -13,16 +13,14 @@ from psycopg import Error as PostgresError
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
 from faultlens.config import Settings
 from faultlens.db import create_pool
-from faultlens.harness import run_turn
+from faultlens.harness import ClaimedTurnInput, run_claimed_attempt
 from faultlens.logging import configure_logging
-from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.turn_gate import (
     claim_queued_turn, read_owned_turn, settle_turn_cancel, settle_turn_failure,
 )
 from faultlens.queue import create_conversation_queue
-from faultlens.react_loop import AgentRunStatus
 from faultlens.realtime import save_fragment
-from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.safety import SensitivePolicy
 from faultlens.supervisor import register_worker
 from faultlens.tool_registry import build_default_registry as _worker_tool_registry
 from faultlens.topology_refresh_background import BackgroundTopologyRefresh
@@ -83,48 +81,48 @@ async def run() -> None:
         attempt_id = uuid4()
         try:
             turn = claim_queued_turn(pool, turn_id, job_id, attempt_id, worker_run_id)
-            if turn is None:
-                return
-            conversation_id = turn["conversation_id"]
+        except Exception:
+            logger.exception("会话任务认领发生非预期错误",
+                             extra={"event": "turn_failed", "error_code": "internal_error", **context})
+            # The claim commit response may have been lost. Settle only if
+            # this exact claim actually took ownership; never touch an unowned job.
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "internal_error")
+            raise
+        if turn is None:
+            return
 
-            logger.info("会话处理开始", extra={"event": "turn_started", **context})
+        def current_status() -> str | None:
+            with pool.connection() as conn:
+                current = owned(conn, turn_id, attempt_id)
+            return current["status"] if current is not None else None
+
+        def assemble() -> ClaimedTurnInput:
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
-            result = await run_turn(assemble_claimed_turn(
+            return assemble_claimed_turn(
                 pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
-                conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
+                conversation_id=turn["conversation_id"], turn_id=turn_id, attempt_id=attempt_id,
                 worker_run_id=worker_run_id,
                 complete=complete_conversation, owned=owned, settle_cancel=settle_cancel,
                 recovery_count=turn["recovery_count"], recovering=turn["recovering"],
                 topology_refresh=topology_refresh,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
-            ))
-            if result.status is AgentRunStatus.FAILED and result.error_code in {
-                "turn_execution_failed", "turn_recovery_owner_lost",
-            }:
-                with pool.connection() as conn:
-                    current = owned(conn, turn_id, attempt_id)
-                if current is None or current["status"] == "cancelling":
-                    settle_cancel(turn_id, attempt_id)
-                    return
-                if result.error_code == "turn_recovery_owner_lost" and current["status"] == "running":
-                    settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, result.error_code)
-            log_turn_outcome(turn_id, attempt_id, started, context, error_code=result.error_code)
-        except ModelFailure as exc:
-            if exc.code == "context_cancelled":
-                settle_cancel(turn_id, attempt_id)
-                return
-            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, exc.code)
-            log_turn_outcome(turn_id, attempt_id, started, context, error_code=exc.code)
-        except SensitiveFailure:
-            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "sensitive_processing_failed")
-            log_turn_outcome(turn_id, attempt_id, started, context, error_code="sensitive_processing_failed")
+            )
+
+        logger.info("会话处理开始", extra={"event": "turn_started", **context})
+        try:
+            report_outcome, error_code = await run_claimed_attempt(
+                assemble, current_status=current_status,
+                settle_cancel=lambda: settle_cancel(turn_id, attempt_id),
+                settle_failure=lambda code: settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, code),
+            )
         except Exception:
             logger.exception(
                 "会话处理发生非预期错误",
                 extra={"event": "turn_failed", "error_code": "internal_error", **context},
             )
-            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "internal_error")
             raise
+        if report_outcome:
+            log_turn_outcome(turn_id, attempt_id, started, context, error_code=error_code)
 
     queue, _ = create_conversation_queue(settings, execute)
     try:

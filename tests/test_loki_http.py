@@ -4,13 +4,11 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
-import time
 from typing import Any
 
 import pytest
 
-from legacy_handoff_fixture import seed_legacy_independent_job
-from test_conversation_http import Harness
+from test_conversation_http import Harness, app  # noqa: F401
 
 
 class LokiFixture:
@@ -67,63 +65,63 @@ class LokiFixture:
 
 
 @pytest.mark.parametrize("mixed_content", [False, True])
-def test_agent_loki_logs_and_stats_persist_history_without_requery(tmp_path: Any, mixed_content: bool) -> None:
-    app = Harness(tmp_path)
+def test_conversation_loki_observation_replays_its_assistant_message_and_reads_saved_snapshots(
+    app: Harness, mixed_content: bool,
+) -> None:
     fixture = LokiFixture()
     try:
-        app.env["FAULTLENS_LOKI_URL"] = fixture.url
-        app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
-        app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
-        app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
-        app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
-        def report_reply(body: dict[str, Any]) -> dict[str, Any]:
-            evidence_ids = [
-                evidence_id
-                for message in body["messages"]
-                if message.get("role") == "tool"
-                for evidence_id in json.loads(message["content"]).get("evidence_ids", [])
-            ]
-            report = {"coverage": "Loki 日志与统计", "certainty": "inconclusive", "conclusion": "日志快照支持超时现象", "evidence": evidence_ids, "alternatives": ["仍有其他原因"], "gaps": ["时间范围有限"], "recommendations": ["继续观察"], "risks": ["快照不代表全量日志"], "recovery_status": "未验证"}
-            return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]}
-
-        app.replies = [
-            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "logs", "type": "function", "function": {"name": "loki_query_logs", "arguments": json.dumps({"query": "{app=\\\"api\\\"}", "start": "2023-11-14T22:12:00+00:00", "end": "2023-11-14T22:13:00+00:00", "limit": 10})}}]}}]},
-            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "stats", "type": "function", "function": {"name": "loki_query_stats", "arguments": json.dumps({"query": "{app=\\\"api\\\"}", "start": "2023-11-14T22:12:00+00:00", "end": "2023-11-14T22:13:00+00:00"})}}]}}]},
-            report_reply,
-        ]
+        app.env.update(FAULTLENS_LOKI_URL=fixture.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
+                       FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768",
+                       FAULTLENS_MAX_RESPONSE_BYTES="32768")
+        arguments = {"query": '{app="api"}', "start": "2023-11-14T22:12:00+00:00",
+                     "end": "2023-11-14T22:13:00+00:00"}
         explanation = "先查询有界日志；这不是正式报告。" if mixed_content else None
-        app.replies[0]["choices"][0]["message"]["content"] = explanation
+        report = "日志快照支持超时现象。"
+        app.replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": explanation,
+             "tool_calls": [{"id": name, "type": "function", "function": {"name": f"loki_query_{name}",
+                            "arguments": json.dumps(args)}} for name, args in
+                            [("logs", {**arguments, "limit": 10}), ("stats", arguments)]]}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
+        ]
         app.start(worker=True)
+        app.wait_for_worker_startup(timeout=30)
         capabilities = app.client.get("/api/loki")
-        assert capabilities.status_code == 200
-        assert capabilities.json()["configured"] is True
+        assert capabilities.status_code == 200 and capabilities.json()["configured"] is True
         assert capabilities.json()["bounds"]["max_entries"] == 1000
         assert "password" not in capabilities.text and "token" not in capabilities.text
-        investigation_id = seed_legacy_independent_job(app, "查看日志")
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
-            if detail["status"] in {"completed_inconclusive", "failed"}:
-                break
-            time.sleep(0.05)
-        assert detail["status"] == "completed_inconclusive", json.dumps(detail, ensure_ascii=False) + "\\n" + app.log_text()
-        assert len(fixture.calls) == 2
-        assert len(app.calls) == 3
-        assert not app.reply_overflow
-        replayed = next(message for message in app.calls[1]["body"]["messages"] if message.get("tool_calls"))
-        assert replayed["content"] == explanation
-        assert replayed["tool_calls"][0]["id"] == "logs"
-        assert replayed["tool_calls"][0]["function"]["name"] == "loki_query_logs"
-        assert detail["report"]["conclusion"] == "日志快照支持超时现象"
-        assert app.client.get(f"/api/investigations/{investigation_id}").json()["report"] == detail["report"]
-        evidence = app.client.get(f"/api/investigations/{investigation_id}/evidence").json()["evidence"]
-        assert len(evidence) == 2
-        assert set(detail["report"]["evidence"]) == {item["id"] for item in evidence}
-        assert {item["source"] for item in evidence} == {"loki"}
-        snapshots = {item["target"]: app.client.get(f"/api/investigations/{investigation_id}/evidence/{item['id']}").json() for item in evidence}
-        assert snapshots["logs"]["value"]["data"]["result"] == [{"stream": {"app": "api"}, "values": [["1700000000000000000", "timeout"]]}]
-        assert snapshots["stats"]["value"]["data"] == {"streams": 1, "entries": 1, "bytes": 7}
-        assert len(fixture.calls) == 2
+        conversation = app.create()
+        submission = app.send(conversation, "查看日志和索引统计")
+        assert submission.status_code == 202, submission.text
+        history = app.history(conversation, "handed_off")
+        turn, = history["turns"]
+        assert turn["id"] == submission.json()["id"] and turn["result_type"] == "report"
+        assert len(app.calls) == 2 and not app.reply_overflow
+        messages = app.calls[1]["body"]["messages"]
+        replayed, = [message for message in messages if message.get("tool_calls")]
+        assert replayed.get("content") == explanation
+        assert [call["id"] for call in replayed["tool_calls"]] == ["logs", "stats"]
+        results = {message["tool_call_id"]: json.loads(message["content"]) for message in messages
+                   if message["role"] == "tool"}
+        url = f"/api/investigations/{turn['investigation_id']}"
+        detail = app.client.get(url).json()
+        assert detail["report"] == report
+        cards = {item["target"]: item for item in detail["evidence"]}
+        assert set(cards) == {"logs", "stats"}
+        snapshots = {}
+        for target, card in cards.items():
+            assert (card["id"], card["source"], card["available"]) == (results[target]["evidence_ids"][0], "loki", True)
+            snapshot = app.client.get(f"{url}/evidence/{card['id']}")
+            assert snapshot.status_code == 200
+            snapshots[target] = snapshot.json()["value"]["data"]
+        assert snapshots["logs"]["result"] == [
+            {"stream": {"app": "api"}, "values": [["1700000000000000000", "timeout"]]},
+        ]
+        assert snapshots["stats"] == {"streams": 1, "entries": 1, "bytes": 7}
+        assert app.client.get(url).json() == detail and app.history(conversation) == history
+        assert sorted(path.split("?", 1)[0] for path in fixture.calls) == [
+            "/loki/api/v1/index/stats", "/loki/api/v1/query_range",
+        ]
+        assert len(app.calls) == 2
     finally:
         fixture.close()
-        app.close()

@@ -2,10 +2,16 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import asyncio
+from contextlib import contextmanager
+from threading import Event
+
 import pytest
 from fastapi import HTTPException
 
 from faultlens import conversations, investigations
+from faultlens.harness.cancellation import call_until_stopped
+from faultlens.model import ModelFailure
 
 
 class Result:
@@ -45,6 +51,47 @@ class Pool:
 
     def connection(self):
         return self.conn
+
+
+class _Gate:
+    def __init__(self, started: Event, release: Event, cancel: Event):
+        self.started, self.release, self.cancel = started, release, cancel
+
+    @contextmanager
+    def admit_model(self):
+        yield True
+
+    @contextmanager
+    def watch(self):
+        yield "cancelling" if self.cancel.is_set() else "running"
+
+
+def test_cancellation_joins_admitted_sync_observation_before_settling():
+    asyncio.run(_test_cancellation_joins_admitted_sync_observation_before_settling())
+
+
+async def _test_cancellation_joins_admitted_sync_observation_before_settling():
+    started, release, cancel_event = Event(), Event(), Event()
+    settled = []
+
+    async def observation():
+        started.set()
+        await asyncio.to_thread(release.wait, 5)
+        return "late-audit-payload"
+
+    async def cancel():
+        assert started.wait(2)
+        release.set()
+
+    task = asyncio.create_task(call_until_stopped(
+        _Gate(started, release, cancel_event), observation, lambda: settled.append(True), join_on_cancel=True,
+    ))
+    await asyncio.sleep(0.06)
+    cancel_event.set()
+    with pytest.raises(ModelFailure, match="context_cancelled"):
+        await task
+    assert settled == [True]
+
 
 
 def test_cancel_turn_without_active_turn_is_not_an_investigation_operation():

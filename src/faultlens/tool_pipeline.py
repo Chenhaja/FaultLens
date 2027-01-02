@@ -175,6 +175,96 @@ class ToolBatchIdentity:
 AfterBatch = Callable[[ToolBatchIdentity, PipelineResult], None]
 
 
+class ToolHookAction(str, Enum):
+    """The only active decision a per-call hook may make."""
+
+    INTERCEPT = "intercept"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolHookDecision:
+    """A hook's explicit, safe result for one call.
+
+    ``None`` from a hook means observe and continue.  An intercept is a
+    deliberate tool result and therefore remains distinguishable from a hook
+    exception (which is a pipeline failure) and from a tool business error
+    (which is the tool's own returned result).
+    """
+
+    action: ToolHookAction
+    result: Any = None
+    state: CallState = CallState.COMPLETED
+
+    @classmethod
+    def intercept(cls, result: Any, *, state: CallState = CallState.COMPLETED) -> "ToolHookDecision":
+        if state not in {CallState.COMPLETED, CallState.FAILED, CallState.UNKNOWN}:
+            raise ValueError("hook intercept must be terminal")
+        return cls(ToolHookAction.INTERCEPT, result, state)
+
+
+HookDecision = ToolHookDecision
+ToolHook = Callable[[ToolCall], Awaitable[ToolHookDecision | None] | ToolHookDecision | None]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallHooks:
+    """Optional per-call lifecycle hooks owned by the pipeline boundary."""
+
+    before: ToolHook | None = None
+    after: ToolHook | None = None
+
+
+async def _hook_decision(hook: ToolHook | None, call: ToolCall) -> ToolHookDecision | None:
+    if hook is None:
+        return None
+    decision = hook(call)
+    if inspect.isawaitable(decision):
+        decision = await decision
+    if decision is not None and not isinstance(decision, ToolHookDecision):
+        raise TypeError("tool hook must return ToolHookDecision or None")
+    return decision
+
+
+def _apply_hook_decision(call: ToolCall, decision: ToolHookDecision) -> None:
+    call.result = copy.deepcopy(decision.result)
+    call.state = decision.state
+
+
+async def _run_before_hook(hooks: ToolCallHooks | None, call: ToolCall) -> bool:
+    if hooks is None or hooks.before is None:
+        return False
+    try:
+        decision = await _hook_decision(hooks.before, call)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        call.state = CallState.FAILED
+        call.result = {"status": "failed", "error_code": "hook_failed"}
+        return True
+    if decision is not None:
+        _apply_hook_decision(call, decision)
+        return True
+    return False
+
+
+async def _run_after_hook(hooks: ToolCallHooks | None, call: ToolCall) -> None:
+    if hooks is None or hooks.after is None:
+        return
+    try:
+        decision = await _hook_decision(hooks.after, call)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # After hooks are observers by default: a telemetry/instrumentation
+        # failure cannot erase an already obtained domain result.
+        logger.warning("tool after-hook failed", extra={
+            "event": "tool_after_hook_failed", "call_id": call.call_id, "tool_name": call.name,
+        })
+        return
+    if decision is not None:
+        _apply_hook_decision(call, decision)
+
+
 def notify_after_batch(callback: AfterBatch | None, identity: ToolBatchIdentity, batch: PipelineResult) -> None:
     """Notify a synchronous, nonblocking observer of accepted ordered results.
 
@@ -529,6 +619,7 @@ async def execute_batch(
     calls: Sequence[ToolCall], executor: Executor, *, concurrency_limit: int = 4,
     runner: Runner | None = None,
     context_factory: ToolContextFactory | None = None,
+    hooks: ToolCallHooks | Callable[[ToolCall], ToolCallHooks | None] | None = None,
     wal: WalRecorder | None = None,
     wal_identity: ToolWalIdentity | None = None,
     registry: ToolRegistry | None = None,
@@ -554,24 +645,28 @@ async def execute_batch(
 
     async def run(call: ToolCall, index: int) -> None:
         try:
+            call_hooks = hooks(call) if callable(hooks) and not isinstance(hooks, ToolCallHooks) else hooks
             async with semaphore:
                 call.identity = _wal_call_identity(wal_identity, call, index) if wal_identity is not None else None
                 await _call_wal(wal, ToolWalEventKind.RUNNING, wal_identity, call)
-                if context_factory is not None:
-                    context = context_factory(call)
-                    call.context = await context if inspect.isawaitable(context) else context
-                if runner is not None:
-                    await runner(call)
-                    if call.state is CallState.RUNNING:
+                intercepted = await _run_before_hook(call_hooks, call)
+                if not intercepted:
+                    if context_factory is not None:
+                        context = context_factory(call)
+                        call.context = await context if inspect.isawaitable(context) else context
+                    if runner is not None:
+                        await runner(call)
+                        if call.state is CallState.RUNNING:
+                            call.state = CallState.COMPLETED
+                    elif registry is not None and toolset is not None:
+                        await execute_call(
+                            call, registry, toolset, executor,
+                        )
+                    else:
+                        call.state = CallState.RUNNING
+                        call.result = await executor(call)
                         call.state = CallState.COMPLETED
-                elif registry is not None and toolset is not None:
-                    await execute_call(
-                        call, registry, toolset, executor,
-                    )
-                else:
-                    call.state = CallState.RUNNING
-                    call.result = await executor(call)
-                    call.state = CallState.COMPLETED
+                await _run_after_hook(call_hooks, call)
         except asyncio.CancelledError:
             call.state = CallState.UNKNOWN
             await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)

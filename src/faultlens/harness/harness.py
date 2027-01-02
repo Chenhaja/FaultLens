@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import logging
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
@@ -25,6 +26,13 @@ from faultlens.tool_registry import ExecutionMode
 
 from .cancellation import ModelExecutionGate, call_until_stopped
 from .supplements import SupplementWindow
+
+
+_NO_PROGRESS_RESULT = object()
+_JOIN_ON_CANCEL_TOOLS = frozenset({
+    "prometheus_discover", "prometheus_query", "loki_discover", "loki_query_logs", "loki_query_stats",
+    "tempo_discover", "tempo_search", "tempo_read_trace",
+})
 
 
 DeliverResult = Callable[[list[dict[str, Any]], AgentRunResult], Awaitable[None]]
@@ -78,6 +86,7 @@ class ClaimedTurnInput:
     check_recovered_material: Callable[[RecoverySnapshot], bool] | None = None
     check_recovery_model_admission: Callable[[RecoverySnapshot], None] | None = None
     bind_after_batch: Callable[[UUID | None], AfterBatch] | None = None
+    record_turn_progress: Callable[[str, Any], None] | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
     supplements: TurnSupplements | None = None
     prepare_supplement_message: Callable[[str], tuple[dict[str, Any], int]] | None = None
@@ -142,6 +151,9 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
     messages = prepared.messages if prepared is not None else []
     sensitive_processed = prepared is not None and prepared.sensitive_processed
+    # Historical topology is a request-only overlay with separate retention.
+    # This bounded proof cannot establish which overlay the model already saw.
+    has_historical_topology = prepared is not None and prepared.has_historical_topology
 
     async def prepared_response(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *,
                                 model_turn: int | None = None, final_round: bool = False) -> dict[str, Any]:
@@ -180,7 +192,10 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
 
     async def execute_tool(call: dict[str, Any]) -> Any:
         nonlocal sensitive_processed
-        result = await call_until_stopped(turn.gate, lambda: turn.execute_tool(call), turn.settle_cancel)
+        result = await call_until_stopped(
+            turn.gate, lambda: turn.execute_tool(call), turn.settle_cancel,
+            join_on_cancel=call.get("name") in _JOIN_ON_CANCEL_TOOLS,
+        )
         if result is None:
             raise ModelFailure("context_cancelled")
         value, count = result
@@ -217,12 +232,31 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
     def check_recovery(snapshot: RecoverySnapshot) -> bool:
         nonlocal sensitive_processed, accepted_snapshot
         frontier = snapshot.frontier
-        if (prepared is None or frontier is None or frontier.messages[:-1] != prepared.messages
+        if (prepared is None or has_historical_topology or frontier is None
+                or frontier.messages[:frontier.turn_start] != prepared.messages
                 or (turn.check_recovered_material is not None and not turn.check_recovered_material(snapshot))):
             return False
         sensitive_processed = sensitive_processed or frontier.sensitive_processed
         accepted_snapshot = snapshot
         return True
+
+    def record_progress(tool_name: str, result: Any) -> None:
+        if turn.record_turn_progress is None:
+            return
+        try:
+            turn.record_turn_progress(tool_name, result)
+        except Exception:
+            logging.getLogger(__name__).warning("turn progress persistence failed", extra={
+                "event": "turn_progress_persistence_failed", "turn_id": turn.turn_id,
+            })
+
+    def progress_batch(_model_turn: int, calls: list[ToolCall]) -> None:
+        for call in calls:
+            record_progress(call.name, _NO_PROGRESS_RESULT)
+
+    def progress_after_batch(_model_turn: int, calls: list[ToolCall]) -> None:
+        for call in calls:
+            record_progress(call.name, call.result)
 
     return TurnInput(
         run=AgentRunInput(
@@ -233,7 +267,9 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             recovery_count=turn.recovery_count,
             tool_context_factory=tool_context, tool_wal=turn.tool_wal,
             execution_mode=turn.tool_execution_mode, tool_concurrency=turn.tool_concurrency,
-            before_tool_batch=record_frontier if frontier is not None else None,
+            before_tool_batch=record_frontier if frontier is not None and not has_historical_topology else None,
+            before_tool_progress=progress_batch if turn.record_turn_progress is not None else None,
+            after_tool_progress=progress_after_batch if turn.record_turn_progress is not None else None,
             non_investigative_tools=turn.non_investigative_tools,
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
@@ -243,6 +279,44 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         check_recovery=check_recovery if recovering else None,
         replay_read_only=dict.fromkeys(turn.replay_read_only or (), resume_observation) if recovering else None,
     )
+
+
+async def run_claimed_attempt(
+    assemble: Callable[[], ClaimedTurnInput], *,
+    current_status: Callable[[], str | None],
+    settle_cancel: Callable[[], None],
+    settle_failure: Callable[[str], None],
+) -> tuple[bool, str | None]:
+    """Coordinate fallback settlement for one owned production attempt.
+
+    The durable delivery interface owns formal results. The supplied fenced
+    settlement callbacks handle attempts that cannot reach normal delivery.
+    Return whether to observe the durable outcome and the safe log code.
+    """
+    try:
+        result = await run_turn(assemble())
+        if result.status is AgentRunStatus.FAILED and result.error_code in {
+            "turn_execution_failed", "turn_recovery_owner_lost",
+        }:
+            status = current_status()
+            if status is None or status == "cancelling":
+                settle_cancel()
+                return False, None
+            if result.error_code == "turn_recovery_owner_lost" and status == "running":
+                settle_failure(result.error_code)
+        return True, result.error_code
+    except ModelFailure as exc:
+        if exc.code == "context_cancelled":
+            settle_cancel()
+            return False, None
+        settle_failure(exc.code)
+        return True, exc.code
+    except SensitiveFailure:
+        settle_failure("sensitive_processing_failed")
+        return True, "sensitive_processing_failed"
+    except Exception:
+        settle_failure("internal_error")
+        raise
 
 
 async def run_turn(turn: TurnInput | ClaimedTurnInput) -> AgentRunResult:

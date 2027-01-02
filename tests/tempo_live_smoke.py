@@ -1,9 +1,9 @@
 """Explicitly opt-in, GET-only Tempo smoke; never collected by the default suite.
 
 Run with pytest against this file and FAULTLENS_RUN_TEMPO_SSH_SMOKE=1.
-Uses the native legacy Worker with a pre-cutover job fixture, historical HTTP reads,
+Uses the Conversation Turn Worker, authenticated investigation history reads,
 a stub model, and real PostgreSQL.
-At most five remote GETs; no remote writes, tunnels, retries, or paid model calls.
+At most five remote GETs; no remote writes, tunnels, repeat SSH requests, or paid model calls.
 Persistent results: <repository root>/.scratch/tempo-smoke-summary.json.
 """
 from __future__ import annotations
@@ -25,7 +25,6 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness
 
 
@@ -142,20 +141,19 @@ def test_real_tempo_persisted_snapshot(tmp_path: Path) -> None:
             allowed.add(f"/api/traces/{trace_id}")
         return tool("tempo_read_trace", {"trace_id": trace_id}, "trace")
 
-    def read_selected_trace(body: dict[str, Any]) -> dict[str, Any]:
-        result = last_tool(body)["data"]
-        if "batches" in result["data"]:
+    def after_search_or_trace(body: dict[str, Any]) -> dict[str, Any]:
+        last_message = next(message for message in reversed(body["messages"]) if message["role"] == "tool")
+        if last_message["tool_call_id"] == "trace":
             return report_from_trace(body)
-        return read_trace(result)
+        return read_trace(last_tool(body)["data"])
+
+    report_text = "A bounded trace snapshot was acquired; no root cause, recovery, or microservice coverage claim."
 
     def report_from_trace(body: dict[str, Any]) -> dict[str, Any]:
-        result = last_tool(body)
-        assert result["data"]["data"]["batches"]
-        evidence_ids = [item for message in body["messages"] if message.get("role") == "tool" for item in json.loads(message["content"]).get("evidence_ids", [])]
-        return tool("submit_report", {"coverage": "One real Tempo trace only", "certainty": "inconclusive", "conclusion": "Read a bounded trace snapshot; no root cause or recovery claim", "evidence": evidence_ids, "alternatives": ["Other request paths not sampled"], "gaps": ["Single trace cannot validate microservices"], "recommendations": ["Review snapshot and compatibility results"], "risks": ["One trace is not representative"], "recovery_status": "Not verified"}, "report")
-
-    def report(body: dict[str, Any]) -> dict[str, Any]:
-        return report_from_trace(body)
+        # A large retained trace may be represented by a card in the model
+        # request. Validate the full span payload through the saved HTTP read.
+        assert len(last_tool(body)["evidence_ids"]) == 1
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report_text}}]}
 
     try:
         build = httpx.get(url + "/api/status/buildinfo", timeout=30, trust_env=False)
@@ -165,24 +163,36 @@ def test_real_tempo_persisted_snapshot(tmp_path: Path) -> None:
         summary["build"] = {key: info.get(key) for key in ("version", "revision")}
         app = Harness(tmp_path)
         app.env.update(FAULTLENS_TEMPO_URL=url, FAULTLENS_TEMPO_TIMEOUT_SECONDS="30", FAULTLENS_MAX_INPUT_TOKENS="16384", FAULTLENS_MODEL_CONTEXT_TOKENS="16544", FAULTLENS_MAX_CONTEXT_BYTES="65536", FAULTLENS_MAX_RESPONSE_BYTES="65536")
-        app.replies = [tool("tempo_discover", {"operation": "tags"}, "tags"), values, search, read_selected_trace, report]
+        app.replies = [tool("tempo_discover", {"operation": "tags"}, "tags"), values, search,
+                       after_search_or_trace, report_from_trace]
         app.start(worker=True)
-        investigation_id = seed_legacy_independent_job(
-            app, "Read one Tempo trace with metadata and bounded search; do not infer microservice coverage",
+        app.wait_for_worker_startup(timeout=30)
+        conversation = app.create()
+        accepted = app.send(
+            conversation, "Read one Tempo trace with metadata and bounded search; do not infer microservice coverage",
         )
-        summary["investigation_id"] = investigation_id
+        assert accepted.status_code == 202, accepted.text
         deadline = time.monotonic() + 100
-        while time.monotonic() < deadline:
-            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
-            if stopped.is_set() or detail["status"] in {"completed_inconclusive", "failed"}:
+        while True:
+            turn, = app.history(conversation)["turns"]
+            if stopped.is_set() or turn["status"] in {"handed_off", "failed", "cancelled", "succeeded"}:
                 break
+            assert time.monotonic() < deadline, app.log_text()
             threading.Event().wait(0.1)
+        assert turn["id"] == accepted.json()["id"] and turn.get("result_type") == "report", app.log_text()
+        investigation_id = turn["investigation_id"]
+        summary["investigation_id"] = investigation_id
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
         summary["investigation_status"] = detail["status"]
-        assert detail["status"] == "completed_inconclusive", app.log_text()
+        assert detail["status"] == "completed" and detail["report"] == report_text, app.log_text()
         evidence = app.client.get(f"/api/investigations/{investigation_id}/evidence").json()["evidence"]
         summary["evidence"] = [{key: item.get(key) for key in ("id", "source", "target", "completeness", "status")} for item in evidence]
-        trace_evidence = next(item for item in evidence if item["target"] == "trace:" + summary["selected_trace_id"])
+        trace_evidence = next(item for item in evidence if item["target"] == "trace")
         search_evidence = next(item for item in evidence if item["target"] == "search")
+        final_tool_results = [json.loads(message["content"]) for message in app.calls[-1]["body"]["messages"]
+                              if message.get("role") == "tool"]
+        observed_ids = {item for result in final_tool_results for item in result.get("evidence_ids", [])}
+        assert {trace_evidence["id"], search_evidence["id"]} <= observed_ids
         before = len(calls)
         # Disable the relay before readback: stored evidence must not re-query Tempo.
         stopped.set()
@@ -194,8 +204,8 @@ def test_real_tempo_persisted_snapshot(tmp_path: Path) -> None:
         search_snapshot = app.client.get(f"/api/investigations/{investigation_id}/evidence/{search_evidence['id']}")
         assert search_snapshot.status_code == 200
         assert search_snapshot.json()["value"]["data"]["traces"][0]["traceID"] == summary["selected_trace_id"]
-        summary.update(snapshot_readback=True, search_snapshot_readback=True, snapshot_completeness=value.get("completeness"), span_count=len(spans), span_ids=[span.get("spanId") for span in spans], parent_span_ids=[span.get("parentSpanId") for span in spans], report_references_snapshot=trace_evidence["id"] in detail["report"]["evidence"], readback_remote_requests=len(calls) - before)
-        assert spans and summary["report_references_snapshot"] and len(calls) == before
+        summary.update(snapshot_readback=True, search_snapshot_readback=True, snapshot_completeness=snapshot.json()["completeness"], span_count=len(spans), span_ids=[span.get("spanId") for span in spans], parent_span_ids=[span.get("parentSpanId") for span in spans], report_turn_links_snapshot=True, readback_remote_requests=len(calls) - before)
+        assert spans and len(calls) == before
         expected_model_calls = 4 if summary.get("tag_discovery_empty") else 5
         assert len(app.calls) == expected_model_calls and not app.reply_overflow
         assert 4 <= len(calls) <= 5 and all(item["status"] == 200 for item in calls)

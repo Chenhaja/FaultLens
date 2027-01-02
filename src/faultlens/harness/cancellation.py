@@ -20,6 +20,8 @@ async def call_until_stopped(
     gate: ModelExecutionGate,
     call: Callable[[], Coroutine[Any, Any, T]],
     settle_cancel: Callable[[], None],
+    *,
+    join_on_cancel: bool = False,
 ) -> T | None:
     calling: asyncio.Task[T] | None = None
     try:
@@ -32,6 +34,23 @@ async def call_until_stopped(
             done, _ = await asyncio.wait({calling}, timeout=0.05)
             with gate.watch() as status:
                 if status == "cancelling":
+                    if join_on_cancel:
+                        # A synchronous observation may already be running in
+                        # an executor thread. Cancelling its asyncio wrapper
+                        # does not stop that work; join it before settling the
+                        # Turn so an admitted late result can be audited.
+                        try:
+                            try:
+                                await calling
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception:
+                                # Cancellation owns the domain outcome even when
+                                # the joined adapter reports a late I/O error.
+                                pass
+                        finally:
+                            settle_cancel()
+                        raise ModelFailure("context_cancelled")
                     calling.cancel()
                     with suppress(asyncio.CancelledError):
                         await calling

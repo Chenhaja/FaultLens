@@ -1,8 +1,11 @@
 ---
-status: accepted
+status: superseded
+superseded_by: 0007
 ---
 
 # 使用 PostgreSQL 队列与 LangGraph 检查点分层执行调查
+
+> 历史决策。后续生产执行、恢复和 WAL 合同见 [ADR 0007](0007-session-and-turn-execution.md)。本文保留旧实现和验证依据，不作为新路径的实施要求。
 
 调查是长链路后台任务，需要持久化排队、有限并发、取消、分类重试和 Worker 中断后的有限恢复，因此 API 与 Worker 在同一 Python 工程内分进程运行。首期选择 LangGraph Python 库维护调查检查点、Procrastinate 提供 PostgreSQL 任务队列、PostgreSQL 保存业务记录和有界证据，而不自建通用执行引擎；此选择已确认，指定版本组合的局部可行性已有实测，完整产品可靠性仍须验收。
 
@@ -42,6 +45,9 @@ status: accepted
 - Tool WAL 是工具恢复依据，不是工具执行成功门禁，也不声称覆盖所有执行窗口。checkpoint 保存会话/Turn 交付材料；恢复时读取 checkpoint，再结合 WAL 与工具领域记录判断。探测无法确认时不重复发出，返回未知结果说明；只读查询按集成规则有限重查。
 - Harness 在 ReAct Loop 返回后调用一个面向结果的持久化交付接口。接口按 `none/report/handoff/failed` 处理 Turn、Investigation、`investigation_turns` 和 `active_investigation_id`。在一个交付事务中有业务必要性的写入必须整体成功或回滚；事务提交后事件发布失败不回滚已提交数据。持久化组件不管理 Harness 内存状态、执行控制流或能力装配。
 - 取消采用条件更新和执行权围栏：单独取消 Turn 不改变 Investigation；显式取消 Investigation 可同时取消当前 Turn，但两类状态分别记录。取消后的 Investigation 不接受新 Turn，迟到结果可以保留在 Turn 历史但不能恢复或完成该 Investigation。
+- 生产 Worker 只消费会话 Turn，不加载旧 LangGraph 调查执行器。旧调查的报告、问题、证据和历史回执保留读取；不再接收绑定旧问题的回答或重新排队。切换时先按受监督退出合同确认旧执行者已退出；未完成旧调查明确结算，不尝试重做。RCAEval 仍在隔离数据库使用独立 Worker 和报告合同。
+
+本轮生产工具迁移覆盖 Tempo、Prometheus 和 Loki。TCP/TLS 与 HTTP health 的生产接入及对应的生产恢复场景暂缓，不作为本轮交付门槛；保留既有历史读取和审批记录，这不代表新生产 Tool Set 支持主动探测。上述其他恢复规则仍适用。
 
 本节不宣称上述重构已运行验收；验收以 Issue #64 的测试决议为准。
 

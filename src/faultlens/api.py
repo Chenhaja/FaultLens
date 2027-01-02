@@ -27,7 +27,7 @@ from starlette.responses import Response
 from faultlens.config import Settings
 from faultlens.db import create_pool
 from faultlens.investigation_view import canonical_evidence_detail, canonical_evidence_listing, canonical_investigation_detail
-from faultlens.queue import create_queue
+from faultlens.queue import create_conversation_queue
 from faultlens import conversations
 from faultlens import investigations, refresh as topology_refresh
 from faultlens import tcp_handshake, tcp_tls, http_health
@@ -98,14 +98,6 @@ class InvestigationInput(BaseModel):
     question: str
     submission_id: UUID = Field(strict=False)
     reference_ids: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=20)
-
-
-class InvestigationAnswerInput(BaseModel):
-    """接收必须明确关联当前待回答问题的用户回答。"""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    question_id: str = Field(min_length=1, max_length=64)
-    answer: str
 
 
 class SubmissionInput(BaseModel):
@@ -215,7 +207,7 @@ def create_app() -> FastAPI:
     configure_logging()
     settings = Settings.load()
     policy = SensitivePolicy(settings)
-    queue, task, investigation_task = create_queue(settings)
+    queue, task = create_conversation_queue(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -398,19 +390,10 @@ def create_app() -> FastAPI:
         )
         return canonical if canonical is not None else investigations.detail(pool, investigation_id)
 
-    @app.post("/api/investigations/{investigation_id}/answer", status_code=202)
-    def answer_investigation(investigation_id: UUID, body: InvestigationAnswerInput, request: Request) -> dict[str, object]:
-        """绑定当前稳定问题身份保存回答并原子唤醒调查。"""
-        if not body.answer.strip() or "\x00" in body.answer:
-            raise HTTPException(422, "回答为空或包含不可保存字符")
-        try:
-            encoded = body.answer.encode("utf-8")
-            safe_answer, _ = policy.process(body.answer)
-        except (UnicodeError, SensitiveFailure):
-            raise HTTPException(422, "回答无法按部署规则安全处理") from None
-        if len(encoded) > settings.max_input:
-            raise HTTPException(413, "回答超过限额")
-        return investigations.answer_question(request.app.state.pool, investigation_task, investigation_id, body.question_id, safe_answer)
+    @app.post("/api/investigations/{investigation_id}/answer", status_code=410)
+    def retired_investigation_answer(investigation_id: UUID) -> None:
+        """Reject old execution requests without creating or rescheduling work."""
+        raise HTTPException(410, "旧调查已停止执行。请在会话中发送普通消息继续排查。")
 
     @app.post("/api/investigations/{investigation_id}/cancel", status_code=202)
     def cancel_investigation(investigation_id: UUID, request: Request) -> dict[str, object]:
@@ -648,7 +631,7 @@ def create_app() -> FastAPI:
         return conversations.submit(
             request.app.state.pool, task, conversation_id, content, body.submission_id,
             hashlib.sha256(fingerprint_input.encode("utf-8")).hexdigest(), count > 0,
-            body.reference_ids, investigation_task, body.investigation_id, body.question_id,
+            body.reference_ids, body.investigation_id, body.question_id,
             supplement_turn_id=body.supplement_turn_id,
         )
 

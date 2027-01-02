@@ -15,7 +15,6 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 
-from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, ROOT, app
 from test_realtime_http import read_changes
 
@@ -43,14 +42,6 @@ def supervised(app: Harness, child_code: str) -> subprocess.Popen[bytes]:
     """
     app.spawn("supervisor", ["-c", "from faultlens.supervisor import supervise; import sys; raise SystemExit(supervise([sys.executable, '-s', '-c', " + repr(child_code) + "]))"])
     return app.processes[-1]
-
-
-def investigation_job_id(app: Harness, investigation_id: str) -> int:
-    """读取业务记录保存的原生 job identity。"""
-    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        row = conn.execute("SELECT job_id FROM investigations WHERE id=%s", (investigation_id,)).fetchone()
-    assert row is not None
-    return int(row[0])
 
 
 def queue_jobs(app: Harness, queue_name: str = "conversations", job_id: int | None = None) -> list[dict[str, Any]]:
@@ -108,254 +99,6 @@ def test_supervisor_persists_unsigned_windows_exit_code_and_reconciles(app: Harn
     assert row is not None
     assert row[0] is not None and row[0] != 0
     assert row[1] is True
-
-
-def test_cancelled_queued_investigation_survives_supervisor_exit_without_model_call(app: Harness) -> None:
-    """取消仍可运行的 todo 调查后，监督恢复不得重新准入或调用模型。"""
-    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
-    app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
-    app.start()
-    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
-    crash = '''
-import os
-from procrastinate.manager import JobManager
-from faultlens import worker
-async def crash_before_fetch(self, *args, **kwargs):
-    """在受监督 Worker 首次取任务前故障退出。"""
-    os._exit(82)
-JobManager.fetch_job = crash_before_fetch
-worker.main()
-'''
-    assert supervised(app, crash).wait(timeout=20) == 82, app.log_text()
-    before = app.client.get(f"/api/investigations/{investigation_id}").json()
-    assert before["status"] == "queued", before
-    job_id = investigation_job_id(app, investigation_id)
-    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
-    cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
-    assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelled", cancelled.text
-    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
-    replacement = supervised(app, ONCE + "\nworker.main()\n")
-    assert replacement.wait(timeout=20) == 0, app.log_text()
-    final = app.client.get(f"/api/investigations/{investigation_id}").json()
-    jobs = queue_jobs(app, job_id=job_id)
-    assert final["status"] == "cancelled", final
-    assert len(app.calls) == 0, app.calls
-    assert len(jobs) == 1 and jobs[0]["status"] == "succeeded"
-
-
-def test_cancel_queued_investigation_while_supervised_child_waits_before_fetch(app: Harness) -> None:
-    """API 取消发生在 Worker 首次 fetch 前，退出证明后不复活调查。"""
-    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
-    app.env["FAULTLENS_TEST_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
-    app.start()
-    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
-    ready, release = app.tmp / "cancel-fetch-ready", app.tmp / "cancel-fetch-release"
-    child = '''
-import os, time
-from pathlib import Path
-from faultlens import worker
-from procrastinate.manager import JobManager
-async def barrier(self, *args, **kwargs):
-    """在首次原生任务领取前保持 Worker 存活。"""
-    Path(READY).touch()
-    while not Path(RELEASE).exists():
-        time.sleep(0.02)
-    os._exit(83)
-JobManager.fetch_job = barrier
-worker.main()
-'''.replace("READY", repr(str(ready))).replace("RELEASE", repr(str(release)))
-    job_id = investigation_job_id(app, investigation_id)
-    process = supervised(app, child)
-    try:
-        wait_marker(ready)
-        assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
-        cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")
-        assert cancelled.status_code == 202 and cancelled.json()["status"] == "cancelled", cancelled.text
-        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "cancelled"
-    finally:
-        release.touch()
-    assert process.wait(timeout=20) == 83, app.log_text()
-    assert [job["status"] for job in queue_jobs(app, job_id=job_id)] == ["todo"]
-    replacement = supervised(app, ONCE + "\nworker.main()\n")
-    assert replacement.wait(timeout=20) == 0, app.log_text()
-    final = app.client.get(f"/api/investigations/{investigation_id}").json()
-    jobs = queue_jobs(app, job_id=job_id)
-    assert final["status"] == "cancelled", final
-    assert len(app.calls) == 0, app.calls
-    assert len(jobs) == 1 and jobs[0]["status"] == "succeeded", jobs
-
-
-def test_confirmed_worker_exit_resumes_investigation_and_reuses_committed_tool_result(app: Harness) -> None:
-    """真实 PG/原生队列确认 Worker 退出后，接回调查并复用已提交工具材料。"""
-    from test_prometheus_http import PrometheusFixture
-
-    fixture = PrometheusFixture()
-    app.env["FAULTLENS_PROMETHEUS_URL"] = fixture.url
-    app.env["FAULTLENS_TOKENIZER_PATH"] = "D:/Repo/FaultLens/.local/deepseek-v41"
-    app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "8192"
-    app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "8320"
-    app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "32768"
-    app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "32768"
-    app.replies = [
-        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "recover-query", "type": "function", "function": {"name": "prometheus_query", "arguments": json.dumps({"query": "up", "mode": "instant"})},
-        }]}}]},
-        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "recovered-report", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps({
-                "coverage": "已保存的 Prometheus 即时查询", "certainty": "inconclusive", "conclusion": "无法仅凭单次快照确定原因", "evidence": [],
-                "alternatives": ["其他原因未知"], "gaps": ["缺少趋势证据"], "recommendations": ["补充时间范围查询"],
-                "risks": ["单次快照不证明根因"], "recovery_status": "未验证",
-            })},
-        }]}}]},
-    ]
-    try:
-        app.start()
-        investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
-        crash = '''
-import os
-from faultlens import worker
-original = worker.investigations.execute_prometheus_tool
-def save_then_crash(*args, **kwargs):
-    result = original(*args, **kwargs)
-    if args[3] == "prometheus_query":
-        os._exit(91)
-    return result
-worker.investigations.execute_prometheus_tool = save_then_crash
-worker.main()
-'''
-        process = supervised(app, crash)
-        assert process.wait(timeout=30) == 91, app.log_text()
-        recovering = app.client.get(f"/api/investigations/{investigation_id}").json()
-        assert recovering["status"] == "recovering"
-        assert len(recovering["evidence"]) == 1
-        assert len(fixture.calls) == 1
-        replacement = supervised(app, ONCE + "\nworker.main()\n")
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            detail = app.client.get(f"/api/investigations/{investigation_id}").json()
-            if detail["status"] in {"completed_inconclusive", "failed"}:
-                break
-            threading.Event().wait(0.05)
-        assert replacement.wait(timeout=20) == 0, app.log_text()
-        assert detail["status"] == "completed_inconclusive", json.dumps(detail)
-        assert len(detail["evidence"]) == 1
-        assert len([call for call in detail["tool_calls"] if call["tool_name"] == "prometheus_query"]) == 1
-        assert len(fixture.calls) == 1, "recovery must reuse the committed observation, not query again"
-        assert len(app.calls) == 2, "the pending tool call resumes without regenerating the tool decision"
-    finally:
-        fixture.close()
-
-
-def seed_legacy_queued_handoff(app: Harness, conversation: str, question: str) -> str:
-    """Prepare the durable state left by a legacy handoff, without a model or Worker."""
-    from procrastinate.jobs import Status
-
-    from faultlens.db import create_pool
-    from faultlens.investigations import handoff
-    from faultlens.queue import create_queue
-
-    accepted = app.send(conversation, question)
-    assert accepted.status_code == 202, accepted.text
-    turn_id = UUID(accepted.json()["id"])
-    run_id, attempt_id = uuid4(), uuid4()
-    settings = SimpleNamespace(dsn=app.env["FAULTLENS_DATABASE_DSN"])
-    queue, _, investigation_task = create_queue(settings)
-    with create_pool(settings) as pool:
-        # Only seed the predecessor's ownership; the real handoff writes all
-        # Investigation links, the active pointer and the new native job.
-        with pool.connection() as conn:
-            conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (run_id,))
-            turn = conn.execute(
-                "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
-                "WHERE id=%s AND status='queued' RETURNING job_id",
-                (attempt_id, run_id, turn_id),
-            ).fetchone()
-            assert turn is not None
-        # Store the old assistant request as history, not as a new model reply.
-        call_id = "legacy-handoff-fixture"
-        scope = "用户背景"
-        context = [
-            {"id": accepted.json()["user_message_id"], "role": "user", "content": question},
-            {"role": "assistant", "content": None, "tool_calls": [{
-                "id": call_id, "type": "function", "function": {
-                    "name": "create_investigation", "arguments": json.dumps({"question": question, "scope": scope}),
-                },
-            }]},
-        ]
-        receipt = handoff(
-            pool, investigation_task, UUID(conversation), turn_id, attempt_id, run_id,
-            call_id, question, scope, context, False,
-        )
-
-        async def finish_source_job() -> None:
-            async with queue.open_async():
-                await queue.job_manager.finish_job_by_id_async(turn["job_id"], Status.SUCCEEDED, delete_job=False)
-
-        asyncio.run(finish_source_job(), loop_factory=asyncio.SelectorEventLoop)
-        # The predecessor is already cleanly settled in the fixture. The two
-        # faulted executions below still require actual supervisor exit proof.
-        with pool.connection() as conn:
-            conn.execute(
-                "UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=0,reconciled_at=clock_timestamp() WHERE id=%s",
-                (run_id,),
-            )
-    assert receipt["status"] == "queued"
-    investigation_id = str(receipt["investigation_id"])
-    assert app.history(conversation, "handed_off")["turns"][0]["investigation_id"] == investigation_id
-    assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "queued"
-    assert not app.calls
-    return investigation_id
-
-
-def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement(app: Harness) -> None:
-    """真实进程退出两次后，未保存响应的补充不能永久待纳入或伪造纳入。"""
-    first_request = threading.Event()
-    second_request = threading.Event()
-    release_first = threading.Event()
-    release_second = threading.Event()
-    def model_response(started: threading.Event, release: threading.Event) -> dict[str, Any]:
-        started.set()
-        release.wait(20)
-        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "未可靠保存的响应"}}]}
-    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768", FAULTLENS_MODEL_TIMEOUT_SECONDS="25")
-    app.replies = [
-        lambda body: model_response(first_request, release_first),
-        lambda body: model_response(second_request, release_second),
-    ]
-    def crashable(marker: Path) -> subprocess.Popen[bytes]:
-        return supervised(app, "import os, threading, time\nfrom pathlib import Path\nfrom faultlens import worker\ndef fault():\n    while not Path(" + repr(str(marker)) + ").exists():\n        time.sleep(0.02)\n    os._exit(92)\nthreading.Thread(target=fault, daemon=True).start()\nworker.main()\n")
-    try:
-        app.start()
-        conversation = app.create()
-        investigation_id = seed_legacy_queued_handoff(app, conversation, "为何服务慢？")
-        marker_one = app.tmp / "exit-first"
-        first = crashable(marker_one)
-        assert first_request.wait(10)
-        assert app.send(conversation, "尚未纳入的用户背景").status_code == 202
-        marker_one.touch()
-        assert first.wait(timeout=15) == 92, app.log_text()
-        release_first.set()
-        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "recovering"
-        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
-        marker_two = app.tmp / "exit-second"
-        second = crashable(marker_two)
-        assert second_request.wait(15), app.log_text()
-        assert any(item.get("content") == "尚未纳入的用户背景" for item in app.calls[-1]["body"]["messages"])
-        assert app.history(conversation)["supplements"][0]["status"] == "pending_supplement"
-        marker_two.touch()
-        assert second.wait(timeout=15) == 92, app.log_text()
-        release_second.set()
-        assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "failed"
-        receipt = app.history(conversation)["supplements"][0]
-        assert receipt["status"] == "not_included"
-        assert receipt["status_reason"] == "execution_interrupted"
-        assert receipt["inclusion_model_round"] is None
-        # Exactly the initial investigation request and its one recovery; the
-        # pre-existing handoff is history, not a third request.
-        assert len(app.calls) == 2 and not app.reply_overflow
-    finally:
-        release_first.set()
-        release_second.set()
 
 
 @pytest.mark.parametrize(("crash_window", "invalid_sibling", "later_same_query"), [
@@ -1752,3 +1495,123 @@ asyncio.run(prune())
         supervisor.wait(timeout=20)
     done = app.history(conversation, "succeeded")
     assert len(done["messages"]) == 2 and len(app.calls) == 1
+
+
+def test_supervised_replacement_continues_second_passive_batch_without_prior_wal(app: Harness) -> None:
+    from test_prometheus_http import PrometheusFixture, configure_conversation_metric, conversation_metric_reply
+
+    upstream = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, upstream)
+        early_question, early_answer = "What service is this?", "This is the API service."
+        question, report = "Inspect its metrics.", "The metrics inspection is complete."
+
+        def reply(content):
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+
+        first = conversation_metric_reply(call_id="observation")
+        # The production tokenizer requires distinct protocol IDs across a request.
+        # Keep the same arguments in round 2 to prove this is a new acquisition.
+        second = conversation_metric_reply(call_id="observation-again")
+        second_calls = second["choices"][0]["message"]["tool_calls"]
+        second_calls.extend(conversation_metric_reply(query="scrape_duration_seconds", call_id="unfinished")
+                            ["choices"][0]["message"]["tool_calls"])
+        app.replies = [reply(early_answer), first, second, reply(report)]
+        bounded = ONCE + '''
+import os
+from faultlens import bootstrap
+from faultlens.prometheus import PrometheusAdapter
+
+# Exact external call budgets; do not retry against the stub after a regression.
+def limit(operation, remaining):
+    def invoke(*args, **kwargs):
+        nonlocal remaining
+        if remaining == 0:
+            os._exit(76)
+        remaining -= 1
+        return operation(*args, **kwargs)
+    return invoke
+bootstrap.complete = limit(bootstrap.complete, MODEL_LIMIT)
+PrometheusAdapter._request = limit(PrometheusAdapter._request, OBSERVATION_LIMIT)
+'''
+        crash = bounded.replace("MODEL_LIMIT", "2").replace("OBSERVATION_LIMIT", "2") + '''
+from faultlens.tool_pipeline import ToolWalEventKind
+from faultlens.tool_registry import ExecutionMode
+
+assemble = worker.assemble_claimed_turn
+def serial_turn(**kwargs):
+    turn = assemble(**kwargs)
+    turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
+    return turn
+worker.assemble_claimed_turn = serial_turn
+
+wal = bootstrap.record_tool_wal
+def crash_at_end(pool, event, *, attempt_id):
+    if event.identity.model_turn == 1:
+        return
+    if event.kind is ToolWalEventKind.END:
+        os._exit(74)
+    return wal(pool, event, attempt_id=attempt_id)
+bootstrap.record_tool_wal = crash_at_end
+worker.main()
+'''
+        app.start()
+        conversation = app.create()
+        response = app.send(conversation, early_question)
+        assert response.status_code == 202, response.text
+        early_turn = response.json()["id"]
+        one_model = bounded.replace("MODEL_LIMIT", "1")
+        assert supervised(app, one_model.replace("OBSERVATION_LIMIT", "0") + "\nworker.main()\n").wait(25) == 0, app.log_text()
+        assert app.history(conversation)["turns"][-1]["status"] == "succeeded"
+        response = app.send(conversation, question)
+        assert response.status_code == 202, response.text
+        turn_id = response.json()["id"]
+        queued, = (job for job in queue_jobs(app) if job["status"] == "todo")
+
+        assert supervised(app, crash).wait(25) == 74, app.log_text()
+        first_queries = ["/api/v1/query?query=up"] * 2
+        assert upstream.calls == first_queries and len(app.calls) == 3
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            checkpoint, = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (early_turn,)).fetchone()
+            assert checkpoint[-2:] == [{"role": "user", "content": early_question},
+                                       {"role": "assistant", "content": early_answer}]
+            retained = dict(conn.execute(
+                "SELECT model_turn,id::text FROM turn_evidence WHERE turn_id=%s", (turn_id,),
+            ).fetchall())
+            assert set(retained) == {1, 2}
+            assert conn.execute(
+                "SELECT model_turn,call_id,status FROM investigation_tool_calls WHERE turn_id=%s ORDER BY call_index",
+                (turn_id,),
+            ).fetchall() == [(2, "observation-again", "running"), (2, "unfinished", "pending")]
+            dead, = conn.execute("SELECT id FROM worker_runs WHERE exit_code=74 AND reconciled_at IS NOT NULL").fetchone()
+        candidate = app.history(conversation)["turns"][-1]
+        assert (candidate["id"], candidate["status"]) == (turn_id, "queued"), (candidate, app.log_text())
+        assert queue_jobs(app, job_id=queued["id"]) == [queued]
+
+        upstream.payload = {"status": "success", "data": {"result": [{"value": [1700000001, "2"]}]}}
+        assert supervised(app, one_model.replace("OBSERVATION_LIMIT", "1") + "\nworker.main()\n").wait(25) == 0, app.log_text()
+        delivered = app.history(conversation)
+        assert [(t["id"], t["status"]) for t in delivered["turns"]] == [(early_turn, "succeeded"), (turn_id, "handed_off")]
+        assert [m["content"] for m in delivered["messages"]] == [early_question, early_answer, question, report]
+        assert queue_jobs(app, job_id=queued["id"]) == [{**queued, "status": "succeeded"}]
+        assert len(app.calls) == 4 and not app.reply_overflow
+        assert upstream.calls == [*first_queries, "/api/v1/query?query=scrape_duration_seconds"]
+        resumed = app.calls[-1]["body"]["messages"]
+        assert resumed[:len(checkpoint)] == checkpoint
+        assert [m["tool_calls"] for m in resumed if m.get("tool_calls")] == [first["choices"][0]["message"]["tool_calls"], second_calls]
+        records = [(m["tool_call_id"], json.loads(m["content"])) for m in resumed if m["role"] == "tool"]
+        assert [call for call, _ in records] == ["observation", "observation-again", "unfinished"]
+        for model_turn, (_, saved) in enumerate(records[:2], start=1):
+            assert saved["evidence_ids"] == [retained[model_turn]] and "recovery_observation" not in saved
+            assert saved["data"]["data"]["result"][0]["value"] == [1700000000, "1"]
+        fresh = records[-1][1]
+        assert fresh["recovery_observation"] == "new" and fresh["data"]["data"]["result"][0]["value"] == [1700000001, "2"]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            owner = conn.execute(
+                "SELECT worker_run_id,recovered_run_id,recovery_count,model_turn,recovery_frontier,job_id FROM turns WHERE id=%s",
+                (turn_id,),
+            ).fetchone()
+            assert owner is not None and owner[0] != dead and owner[1:] == (dead, 1, 3, None, queued["id"])
+            assert conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (early_turn,)).fetchone() == (checkpoint,)
+    finally:
+        upstream.close()

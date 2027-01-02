@@ -4,6 +4,8 @@ status: accepted
 
 # 以共享业务模块组织 API、Worker 与受控工具执行
 
+> 后续生产路径的 Session、Turn、持久化职责和逐工具 SSE 进度见 [ADR 0007](0007-session-and-turn-execution.md)。首期框架选择及 PostgreSQL 游标轮询仍沿用；旧 LangGraph 执行合同不再适用。
+
 首期采用 FastAPI＋Uvicorn、Procrastinate 原生 Worker、LangGraph 独立持久化 task，以及 React＋TypeScript＋Vite 客户端单页应用。API 与单个 Worker 在同一 Python 工程中分进程运行，共用一套 PostgreSQL，各自建立连接池；前端构建为静态文件，首期可由 FastAPI 托管，本地开发使用 Vite 代理后端。FastAPI 是唯一业务后端，不增加 Next.js 或 Node 业务服务，不用 FastAPI BackgroundTasks 承载调查。
 
 本决议补充 ADR 0002 的执行架构和 ADR 0004 的业务合同，不替代它们。依据为[首期 API 与 Worker 采用什么框架和核心模块边界的最终决议](https://github.com/Chenhaja/FaultLens/issues/15#issuecomment-7411070272)。这是已批准设计，尚无完整产品实现或新增运行验证。

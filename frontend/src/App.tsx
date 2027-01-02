@@ -168,8 +168,6 @@ export default function App() {
   const [httpPath, setHttpPath] = useState('/');
   const [httpParameters, setHttpParameters] = useState('');
   const [httpSafetyConfirmed, setHttpSafetyConfirmed] = useState(false);
-  const [waitingAnswer, setWaitingAnswer] = useState('');
-  const waitingQuestionIdentity = useRef<string | null>(null);
   const [referenceCandidates, setReferenceCandidates] = useState<ReferenceCandidate[]>([]);
   const [referenceIds, setReferenceIds] = useState<string[]>([]);
   const [conversation, setConversation] = useState<Conversation | null>(null);
@@ -293,16 +291,6 @@ export default function App() {
   }, [investigationId, reload]);
 
   useEffect(() => {
-    if (investigation === null) return;
-    const identity = `${investigationId}:${investigation.waiting_question?.id ?? ''}`;
-    if (waitingQuestionIdentity.current !== identity) {
-      waitingQuestionIdentity.current = identity;
-      setWaitingAnswer('');
-    }
-  }, [investigationId, investigation?.waiting_question?.id]);
-
-  useEffect(() => {
-    setWaitingAnswer('');
     setTcpHost('');
     setTcpPort('');
     setTcpTls(false);
@@ -510,23 +498,6 @@ export default function App() {
     setError('');
   }
 
-  async function answerWaitingQuestion(event: FormEvent) {
-    event.preventDefault();
-    const question = investigation?.waiting_question;
-    if (!investigationId || investigation?.id !== investigationId || investigation.status !== 'waiting_user' || !question || busy || !waitingAnswer.trim()) return;
-    const id = investigationId;
-    setBusy(true); setError('');
-    try {
-      await request(`/api/investigations/${encodeURIComponent(id)}/answer`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question_id: question.id, answer: waitingAnswer }),
-      });
-      if (initialInvestigation() === id) { setWaitingAnswer(''); setReload(current => current + 1); }
-    } catch (cause) {
-      if (initialInvestigation() === id) setError(cause instanceof Error ? cause.message : '回答未确认，请重新读取当前问题。');
-    } finally { setBusy(false); }
-  }
-
   async function approveTcpTls(event: FormEvent) {
     event.preventDefault();
     if (!investigationId || busy || !tcpHost.trim() || !tcpPort) return;
@@ -612,12 +583,9 @@ export default function App() {
     setError('');
     try {
       const previous = pending.current[id];
-      const waiting = conversation?.active_investigation;
       const metadata = previous?.metadata ?? {
         reference_ids: referenceIds.slice(),
-        association: supplementTurnId !== null ? { supplement_turn_id: supplementTurnId }
-          : waiting?.status === 'waiting_user' && waiting.waiting_question
-            ? { investigation_id: waiting.id, question_id: waiting.waiting_question.id } : null,
+        association: supplementTurnId !== null ? { supplement_turn_id: supplementTurnId } : null,
       };
       const association = associationPayload(metadata.association);
       const digest = await contentDigest(`${submitted}\\0${metadata.reference_ids.slice().sort().join(',')}\\0${JSON.stringify(association)}`);
@@ -640,7 +608,7 @@ export default function App() {
       setReferenceIds([]);
       if (generation === viewGeneration.current && refresh.current?.id === id) await refresh.current.read();
     } catch (cause) {
-      if (cause instanceof RequestError && [400, 409, 422].includes(cause.status)) {
+      if (cause instanceof RequestError && [400, 409, 410, 422].includes(cause.status)) {
         delete pending.current[id];
         sessionStorage.setItem(pendingKey, JSON.stringify(pending.current));
       }
@@ -738,16 +706,11 @@ export default function App() {
           {investigation.display_name && <h2>{investigation.display_name}</h2>}
           <p className="status">调查状态：{investigationStatusLabel(investigation)}</p>
           {investigation.related_investigations?.map(parent => <p key={parent.referenced_investigation_id}>关联的历史调查报告：<button type="button" onClick={() => openInvestigation(parent.referenced_investigation_id)}>{parent.referenced_investigation_id}</button></p>)}
-          {investigation.status === 'waiting_user' && investigation.waiting_question && <section aria-label="调查等待回答">
-            <h2>调查等待回答</h2>
+          {investigation.waiting_question && <section aria-label="历史调查问题">
+            <h2>历史调查问题</h2>
             <p>{investigation.waiting_question.question}</p>
             <p>所缺信息的意义：{investigation.waiting_question.missing_information_significance}</p>
-            <p>批准目标不会自动回答问题；回答也不能代替 TCP/TLS 专项授权。</p>
-            <form onSubmit={event => void answerWaitingQuestion(event)}>
-              <label htmlFor="waiting-answer">回答当前调查问题</label>
-              <textarea id="waiting-answer" value={waitingAnswer} disabled={busy} onChange={event => setWaitingAnswer(event.target.value)} />
-              <button type="submit" disabled={busy || !waitingAnswer.trim()}>提交回答并继续调查</button>
-            </form>
+            <p>旧调查不再续跑。请在会话中发送普通消息继续排查。</p>
           </section>}
           {legacyDetailId && <section aria-label="TCP/TLS 授权与检查">
             <h2>TCP/TLS 授权与检查</h2>
@@ -835,7 +798,7 @@ export default function App() {
         </article>}
         {selected && !loading && conversation?.messages.length === 0 && <section className="welcome"><h2>有什么可以帮助你？</h2><p>会话内容会发送至部署者批准的模型。请勿输入凭证或未经批准的敏感信息。</p></section>}
         {loading && <p className="status" role="status">正在读取会话…</p>}
-        {conversation?.active_investigation?.status === 'waiting_user' && conversation.active_investigation.waiting_question && <section aria-label="调查等待用户"><h2>{conversation.active_investigation.waiting_question.question}</h2><p>{conversation.active_investigation.waiting_question.missing_information_significance}</p><p>请在普通消息框回答；等待期间不调用模型或工具。</p></section>}
+        {conversation?.active_investigation?.waiting_question && <section aria-label="历史调查问题"><h2>{conversation.active_investigation.waiting_question.question}</h2><p>{conversation.active_investigation.waiting_question.missing_information_significance}</p><p>旧调查不再续跑。发送普通消息会开启新一轮。</p></section>}
         {conversation?.messages.map(message => <article className={`message ${message.role}`} key={message.id}>
           <span className="speaker">{message.role === 'user' ? '你' : 'FaultLens'}</span>
           <div className="message-content" data-testid={message.role === 'assistant' ? 'assistant-message' : undefined}>{message.content}</div>
@@ -888,10 +851,9 @@ export default function App() {
             </span>
           </header>
           <p className="inspector-id">调查 ID：<code>{inspectorInvestigation.id}</code></p>
-          {inspectorInvestigation.status === 'waiting_user' && inspectorInvestigation.waiting_question && <section className="inspector-section" aria-label="等待补充信息">
-            <h3>等待补充信息</h3><p>{inspectorInvestigation.waiting_question.question}</p>
+          {inspectorInvestigation.waiting_question && <section className="inspector-section" aria-label="历史调查问题">
+            <h3>历史调查问题</h3><p>{inspectorInvestigation.waiting_question.question}</p>
             <small>{inspectorInvestigation.waiting_question.missing_information_significance}</small>
-            <p>请在左侧会话输入框回答，答案会绑定到当前调查。</p>
           </section>}
           {!inspectorInvestigation.turns && ['queued', 'running', 'recovering', 'cancelling'].includes(inspectorInvestigation.status) && <section className="inspector-section">
             <h3>调查进度</h3><p>后台正在处理本次调查，新的状态会自动更新。</p>
