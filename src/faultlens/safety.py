@@ -32,7 +32,15 @@ class SensitivePolicy:
             settings: 已校验的连接凭证与敏感处理规则。
         """
         database_password = str(conninfo_to_dict(settings.dsn).get("password", ""))
-        self.secrets = sorted({value for value in (settings.auth_password, settings.model_key, database_password, *settings.sensitive_secrets) if value}, key=len, reverse=True)
+        # Source credentials must not survive an upstream echo in observation
+        # data or a model response. Username can legitimately be a label.
+        source_secrets = (getattr(settings, "prometheus_password", None),
+                          getattr(settings, "prometheus_bearer_token", None),
+                          getattr(settings, "tempo_password", None),
+                          getattr(settings, "tempo_bearer_token", None))
+        self.secrets = sorted({value for value in (settings.auth_password, settings.model_key, database_password,
+                                                   *source_secrets, *settings.sensitive_secrets) if value},
+                              key=len, reverse=True)
         self.fields = {value.casefold() for value in settings.sensitive_fields}
         self.patterns = [re.compile(pattern) for pattern in settings.sensitive_patterns]
         self.field_pattern = re.compile(r'(?i)(?<![\w])(?:' + "|".join(re.escape(value) for value in self.fields) + r''')["']?\s*[:=]\s*[^\r\n]*''') if self.fields else None

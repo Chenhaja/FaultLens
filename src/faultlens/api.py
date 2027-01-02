@@ -26,6 +26,7 @@ from starlette.responses import Response
 
 from faultlens.config import Settings
 from faultlens.db import create_pool
+from faultlens.investigation_view import canonical_investigation_detail
 from faultlens.queue import create_queue
 from faultlens import conversations
 from faultlens import investigations, refresh as topology_refresh
@@ -337,7 +338,9 @@ def create_app() -> FastAPI:
     @app.get("/api/investigations/{investigation_id}")
     def investigation_detail(investigation_id: UUID, request: Request) -> dict[str, object]:
         """读取调查状态及唯一正式报告。"""
-        return investigations.detail(request.app.state.pool, investigation_id)
+        pool = request.app.state.pool
+        canonical = canonical_investigation_detail(pool, investigation_id)
+        return canonical if canonical is not None else investigations.detail(pool, investigation_id)
 
     @app.post("/api/investigations/{investigation_id}/answer", status_code=202)
     def answer_investigation(investigation_id: UUID, body: InvestigationAnswerInput, request: Request) -> dict[str, object]:

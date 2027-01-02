@@ -1,6 +1,7 @@
 """Bounded adapter for the Tempo HTTP API; returned trace content is untrusted."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 import json
 import math
@@ -15,9 +16,10 @@ import httpx
 class TempoFailure(RuntimeError):
     """A Tempo call failed or returned an unsupported response."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
         super().__init__(code)
         self.code = code
+        self.retryable = retryable
 
 
 class TempoAdapter:
@@ -36,6 +38,7 @@ class TempoAdapter:
         allow_egress: bool = True,
         allow_insecure_monitoring_http: bool = False,
         transport: httpx.BaseTransport | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> None:
         parts = urlsplit(base_url)
         if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password
@@ -56,6 +59,7 @@ class TempoAdapter:
         self.headers = {"Authorization": "Bearer " + bearer_token} if bearer_token else {}
         self.allow_egress = allow_egress
         self.transport = transport
+        self.admit = admit
 
     def _request(self, endpoint: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         if not self.allow_egress:
@@ -63,6 +67,9 @@ class TempoAdapter:
         started = time.monotonic()
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds, transport=self.transport) as client:
+                # The short Turn admission transaction exits before network I/O.
+                if self.admit is not None:
+                    self.admit()
                 with client.stream("GET", self.base_url + endpoint, params=params, headers=self.headers, auth=self.auth) as response:
                     partial_response = response.status_code == 206
                     if response.status_code in {401, 403}:
@@ -83,11 +90,13 @@ class TempoAdapter:
         except TempoFailure:
             raise
         except httpx.TimeoutException as exc:
-            raise TempoFailure("tempo_timeout") from exc
+            raise TempoFailure("tempo_timeout", retryable=isinstance(exc, (httpx.ConnectTimeout, httpx.ReadTimeout))) from exc
         except httpx.HTTPStatusError as exc:
             raise TempoFailure("tempo_unavailable") from exc
         except (httpx.HTTPError, TimeoutError) as exc:
-            raise TempoFailure("tempo_http_error") from exc
+            raise TempoFailure("tempo_http_error", retryable=isinstance(
+                exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError),
+            )) from exc
         try:
             payload = json.loads(body)
         except (ValueError, UnicodeError) as exc:

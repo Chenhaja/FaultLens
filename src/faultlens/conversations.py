@@ -10,6 +10,11 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from procrastinate.tasks import Task
 
+from faultlens.investigation_view import canonical_turn_results
+from faultlens.persistence.postgres.reference_reports import (
+    CANONICAL_REPORT_JOIN, lock_report_reference_submission, selectable_reports,
+)
+from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.realtime import cursor, scope_snapshot
 
 
@@ -33,11 +38,16 @@ def read_context_message(pool: ConnectionPool[Any], conversation_id: UUID, messa
         raise ValueError("invalid message offset")
     with pool.connection() as conn:
         row = conn.execute(
-            "SELECT role,content FROM messages WHERE id=%s AND conversation_id=%s",
+            "SELECT m.role,CASE WHEN retired.report_id IS NULL THEN m.content END AS content,retired.reason "
+            "FROM messages m LEFT JOIN canonical_report_retirements retired "
+            "ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id "
+            "WHERE m.id=%s AND m.conversation_id=%s",
             (message_id, conversation_id),
         ).fetchone()
     if row is None:
         return {"message_id": str(message_id), "status": "unavailable"}
+    if row["reason"] is not None:
+        return {"message_id": str(message_id), "status": "unavailable", "report_unavailable_reason": row["reason"]}
     content = row["content"]
     end = min(len(content), offset + 1024)
     return {"message_id": str(message_id), "source": row["role"], "content": content[offset:end],
@@ -66,13 +76,40 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     with pool.connection() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         scope = scope_snapshot(conn, conversation_id)
-        messages = conn.execute("SELECT id,role,content,seq,investigation_id FROM messages WHERE conversation_id=%s ORDER BY seq", (conversation_id,)).fetchall()
+        messages = conn.execute("""
+            SELECT m.id,m.role,m.seq,m.investigation_id,CASE retired.reason
+                       WHEN 'expired' THEN '历史报告超过保留期限，正文不可回查。'
+                       WHEN 'capacity' THEN '历史报告超过保留容量，正文不可回查。'
+                       ELSE m.content END AS content
+            FROM messages m LEFT JOIN canonical_report_retirements retired
+              ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
+            WHERE m.conversation_id=%s ORDER BY m.seq
+        """, (conversation_id,)).fetchall()
         turns = conn.execute("SELECT t.id,t.status,t.user_message_id,t.assistant_message_id,t.error_code,t.error_message,t.attempt_id,t.attempt_number,t.submission_id,t.investigation_id,t.rationale,t.observation,t.next_step,t.user_visible,r.id AS report_id FROM turns t JOIN messages m ON m.id=t.user_message_id LEFT JOIN investigation_reports r ON r.investigation_id=t.investigation_id WHERE t.conversation_id=%s ORDER BY m.seq,t.attempt_number", (conversation_id,)).fetchall()
         supplements = conn.execute("SELECT s.submission_id,s.user_message_id,s.investigation_id,s.fingerprint,s.status,s.inclusion_model_round,s.status_reason FROM investigation_supplements s WHERE s.conversation_id=%s ORDER BY s.created_at,s.submission_id", (conversation_id,)).fetchall()
         for supplement in supplements:
             if supplement["status"] in {"pending", "in_flight"}:
                 supplement["status"] = "pending_supplement"
-        references = conn.execute("SELECT r.message_id,r.investigation_id,i.status,COALESCE(rep.id,retired.id) AS report_id,rep.content AS report,retired.reason AS report_unavailable_reason,(SELECT jsonb_agg(evidence ORDER BY evidence->>'id') FROM (SELECT jsonb_build_object('id',e.id,'available',true,'unavailable_reason',NULL) AS evidence FROM investigation_evidence e WHERE e.investigation_id=i.id UNION ALL SELECT jsonb_build_object('id',retired_evidence.id,'available',false,'unavailable_reason',retired_evidence.reason) AS evidence FROM investigation_evidence_retired retired_evidence WHERE retired_evidence.investigation_id=i.id) snapshots) AS evidence FROM message_investigation_references r JOIN investigations i ON i.id=r.investigation_id LEFT JOIN investigation_reports rep ON rep.investigation_id=i.id LEFT JOIN investigation_reports_retired retired ON retired.investigation_id=i.id WHERE r.conversation_id=%s ORDER BY r.message_id,r.investigation_id", (conversation_id,)).fetchall()
+        references = conn.execute(f"""
+            SELECT r.message_id,r.investigation_id,i.status,
+                   COALESCE(rep.id,retired.id,canonical.report_id) AS report_id,
+                   COALESCE(rep.content,to_jsonb(canonical.report)) AS report,
+                   COALESCE(retired.reason,canonical.unavailable_reason) AS report_unavailable_reason,
+                   CASE WHEN canonical.report_id IS NULL THEN (
+                       SELECT jsonb_agg(evidence ORDER BY evidence->>'id') FROM (
+                           SELECT jsonb_build_object('id',e.id,'available',true,'unavailable_reason',NULL) AS evidence
+                           FROM investigation_evidence e WHERE e.investigation_id=i.id
+                           UNION ALL
+                           SELECT jsonb_build_object('id',e.id,'available',false,'unavailable_reason',e.reason) AS evidence
+                           FROM investigation_evidence_retired e WHERE e.investigation_id=i.id
+                       ) snapshots
+                   ) END AS evidence
+            FROM message_investigation_references r JOIN investigations i ON i.id=r.investigation_id
+            LEFT JOIN investigation_reports rep ON rep.investigation_id=i.id
+            LEFT JOIN investigation_reports_retired retired ON retired.investigation_id=i.id
+            {CANONICAL_REPORT_JOIN}
+            WHERE r.conversation_id=%s ORDER BY r.message_id,r.investigation_id
+        """, (conversation_id,)).fetchall()
         reference_map: dict[str, list[dict[str, Any]]] = {}
         for reference in references:
             reference_map.setdefault(str(reference["message_id"]), []).append({"investigation_id": str(reference["investigation_id"]), "status": reference["status"], "report_id": str(reference["report_id"]), "report": reference["report"], "report_unavailable_reason": reference["report_unavailable_reason"], "evidence": reference["evidence"] or []})
@@ -80,14 +117,23 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             message["references"] = reference_map.get(str(message["id"]), [])
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
+        canonical_results = {result["id"]: result for result in canonical_turn_results(conn, conversation_id)}
         for turn in turns:
             turn["can_retry"] = turn["status"] == "failed" and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
+            if (result := canonical_results.get(turn["id"])) is not None:
+                # The formal assistant body is already in messages. Keep one
+                # canonical copy and expose the association for continuations.
+                turn["investigation_id"] = result["investigation_id"]
+                turn["result_type"] = result["result_type"]
+                if result["retired_report_id"] is not None:
+                    turn["report_id"] = result["retired_report_id"]
+                    turn["report_unavailable_reason"] = result["report_unavailable_reason"]
         active_investigation = conn.execute("SELECT id,status,waiting_question FROM investigations WHERE id=(SELECT active_investigation_id FROM conversations WHERE id=%s)", (conversation_id,)).fetchone()
         return {"id": conversation_id, "messages": messages, "turns": turns, "supplements": supplements, "active_investigation": active_investigation, "cursor": cursor(scope)}
 
 
 def eligible_reference_ids(conn: Any, reference_ids: list[UUID]) -> set[UUID]:
-    """Return requested references that satisfy the selector's report/status policy."""
+    """Return eligible legacy references for independent investigation submission."""
     if not reference_ids:
         return set()
     rows = conn.execute("SELECT i.id FROM investigations i JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id = ANY(%s) AND i.status IN ('completed_conclusive','completed_inconclusive')", (reference_ids,)).fetchall()
@@ -97,8 +143,7 @@ def eligible_reference_ids(conn: Any, reference_ids: list[UUID]) -> set[UUID]:
 def eligible_references(pool: ConnectionPool[Any]) -> dict[str, Any]:
     """列出仅有已交付报告的可引用调查。"""
     with pool.connection() as conn:
-        rows = conn.execute("SELECT i.id,i.status,r.id AS report_id,r.content AS report FROM investigations i JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.status IN ('completed_conclusive','completed_inconclusive') ORDER BY r.created_at DESC,i.id").fetchall()
-        return {"investigations": rows}
+        return {"investigations": selectable_reports(conn)}
 
 
 def _accepted(turn: Any) -> dict[str, Any]:
@@ -139,24 +184,7 @@ def cancel_turn(pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID)
         ).fetchone()
         if row is None:
             raise HTTPException(404, "处理轮次不存在")
-        if row["status"] == "queued":
-            updated = conn.execute(
-                "UPDATE turns SET status='cancelled' WHERE id=%s AND conversation_id=%s "
-                "AND status='queued' AND attempt_id IS NULL AND worker_run_id IS NULL "
-                "RETURNING id,status,investigation_id,attempt_id,worker_run_id",
-                (turn_id, conversation_id),
-            ).fetchone()
-            if updated is not None:
-                row = updated
-        elif row["status"] == "running":
-            updated = conn.execute(
-                "UPDATE turns SET status='cancelling' WHERE id=%s AND conversation_id=%s "
-                "AND status='running' RETURNING id,status,investigation_id,attempt_id,worker_run_id",
-                (turn_id, conversation_id),
-            ).fetchone()
-            if updated is not None:
-                row = updated
-        return dict(row)
+        return dict(request_turn_cancel(conn, conversation_id, row))
 
 
 def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
@@ -176,17 +204,16 @@ def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     with pool.connection() as conn:
         if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone() is None:
             raise HTTPException(404, "会话不存在")
-        turn = conn.execute("SELECT t.id,t.status,t.investigation_id FROM turns t JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,)).fetchone()
+        turn = conn.execute(
+            "SELECT t.id,t.status,t.investigation_id,t.attempt_id,t.worker_run_id FROM turns t "
+            "JOIN messages m ON m.id=t.user_message_id WHERE t.conversation_id=%s "
+            "ORDER BY m.seq DESC,t.attempt_number DESC LIMIT 1 FOR UPDATE OF t", (conversation_id,),
+        ).fetchone()
         if turn is None:
             return {"id": None, "status": None}
-        if turn["status"] in {"queued", "running"}:
-            status = "cancelled" if turn["status"] == "queued" else "cancelling"
-            conn.execute("UPDATE turns SET status=%s WHERE id=%s", (status, turn["id"]))
-            turn["status"] = status
-        # A handed-off Turn is historical.  Cancelling the conversation
-        # operation must never implicitly cancel its Investigation; callers
-        # use the Investigation endpoint for that independent operation.
-        return dict(turn)
+        # A handed-off Turn is historical, not the Investigation's execution.
+        turn = request_turn_cancel(conn, conversation_id, turn)
+        return {key: turn[key] for key in ("id", "status", "investigation_id")}
 
 
 def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, turn_id: UUID, submission_id: UUID) -> dict[str, Any]:
@@ -288,13 +315,17 @@ def submit(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id
                     conn.execute("UPDATE investigations SET model_context=%s,waiting_question=NULL,job_id=%s,status='queued' WHERE id=%s", (Jsonb(context), resume_job, investigation["id"]))
                 return {"status": "pending_supplement", "user_message_id": message_id, "investigation_id": investigation["id"]}
             _check_gate(conn, conversation_id)
+            refs = list(dict.fromkeys(reference_ids or []))
+            if refs:
+                # Before message/Turn writes take this conversation's change
+                # scope lock, synchronize with canonical retirement fan-out.
+                lock_report_reference_submission(conn)
+                if {report["id"] for report in selectable_reports(conn, refs)} != set(refs):
+                    raise HTTPException(422, "仅可引用已有正式报告的已完成调查")
             conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user',%s,%s)", (message_id, conversation_id, content, row["next_seq"]))
             conn.execute("UPDATE conversations SET next_seq=next_seq+1 WHERE id=%s", (conversation_id,))
-            for investigation_id in dict.fromkeys(reference_ids or []):
-                eligible = conn.execute("SELECT i.id FROM investigations i JOIN investigation_reports r ON r.investigation_id=i.id WHERE i.id=%s AND i.status IN ('completed_conclusive','completed_inconclusive')", (investigation_id,)).fetchone()
-                if eligible is None:
-                    raise HTTPException(422, "仅可引用已有正式报告的已完成调查")
-                conn.execute("INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) VALUES (%s,%s,%s)", (message_id, conversation_id, investigation_id))
+            for referenced_id in refs:
+                conn.execute("INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) VALUES (%s,%s,%s)", (message_id, conversation_id, referenced_id))
             job_id = task.configure(connection=conn).defer(turn_id=str(turn_id))
             conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status,sensitive_processed,submission_id,submission_fingerprint) VALUES (%s,%s,%s,%s,'queued',%s,%s,%s)", (turn_id, conversation_id, message_id, job_id, sensitive_processed, submission_id, fingerprint))
     return {"id": turn_id, "status": "queued", "user_message_id": message_id}

@@ -39,7 +39,7 @@ def trace_payload(callee: str = "database") -> dict[str, Any]:
 def save_evidence(conn: Any, payload: dict[str, Any], *, completeness: str = "complete", target: str = "trace:trace-1") -> Any:
     investigation, call, evidence = uuid4(), uuid4(), uuid4()
     job = conn.execute("INSERT INTO procrastinate_jobs(queue_name,task_name,args) VALUES ('test','test','{}') RETURNING id").fetchone()["id"]
-    conn.execute("INSERT INTO investigations(id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,'test',%s,'running','[]')", (investigation, uuid4(), job))
+    conn.execute("INSERT INTO investigations(id,turn_id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,'test',%s,'running','[]')", (investigation, investigation, uuid4(), job))
     conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) VALUES (%s,%s,'trace','tempo_read_trace','{}','succeeded','{}')", (call, investigation))
     conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,completeness,value) VALUES (%s,%s,%s,'tempo',%s,%s,%s)", (evidence, investigation, call, target, completeness, Jsonb(payload)))
     return evidence

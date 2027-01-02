@@ -1,6 +1,8 @@
 """受控 Prometheus HTTP API adapter；URL 与凭证只来自部署配置。"""
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -35,6 +37,7 @@ class PrometheusAdapter:
         allow_egress: bool = True,
         allow_insecure_monitoring_http: bool = False,
         transport: httpx.BaseTransport | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> None:
         parts = urlsplit(base_url)
         if (
@@ -60,13 +63,18 @@ class PrometheusAdapter:
         self.headers = {"Authorization": "Bearer " + bearer_token} if bearer_token else {}
         self.allow_egress = allow_egress
         self.transport = transport
+        self.admit = admit
 
     def _request(self, endpoint: str, params: dict[str, str] | list[tuple[str, str]]) -> dict[str, Any]:
         if not self.allow_egress:
             raise PrometheusFailure("egress_denied")
-        started = time.monotonic()
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds, transport=self.transport) as client:
+                # Called in the dispatch thread, after local validation. The
+                # short authorization transaction must exit before HTTP starts.
+                if self.admit is not None:
+                    self.admit()
+                started = time.monotonic()
                 with client.stream("GET", self.base_url + "/api/v1/" + endpoint, params=cast(Any, params), headers={**self.headers, "Accept-Encoding": "identity"}, auth=self.auth) as response:
                     response.raise_for_status()
                     if response.headers.get("content-encoding", "identity") != "identity":
@@ -158,3 +166,45 @@ class PrometheusAdapter:
         if not math.isfinite(value) or value <= 0:
             raise PrometheusFailure("invalid_range")
         return format(value, "g") + "s"
+
+
+@dataclass(frozen=True, slots=True)
+class PrometheusQuery:
+    query: str
+    mode: str
+    start: datetime | None
+    end: datetime | None
+    step: timedelta | None = None
+
+    @classmethod
+    def parse(cls, arguments: dict[str, Any]) -> PrometheusQuery:
+        def timestamp(value: Any) -> datetime | None:
+            if value is None:
+                return None
+            if not isinstance(value, str) or len(value) > 64:
+                raise ValueError("时间参数无效")
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError("时间参数必须带时区")
+            return parsed
+
+        query, mode = arguments.get("query"), arguments.get("mode")
+        if not isinstance(query, str) or mode not in ("instant", "range"):
+            raise ValueError("Prometheus 查询参数无效")
+        if mode == "instant":
+            at = timestamp(arguments.get("at"))
+            return cls(query, mode, at, at)
+        start, end = timestamp(arguments.get("start")), timestamp(arguments.get("end"))
+        step = arguments.get("step_seconds")
+        if start is None or end is None or type(step) not in (int, float):
+            raise ValueError("区间查询参数无效")
+        try:
+            return cls(query, mode, start, end, timedelta(seconds=float(step)))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("区间查询参数无效") from exc
+
+    def execute(self, adapter: PrometheusAdapter) -> dict[str, Any]:
+        if self.mode == "instant":
+            return adapter.query(self.query, at=self.start)
+        assert self.start is not None and self.end is not None and self.step is not None
+        return adapter.query_range(self.query, self.start, self.end, self.step)

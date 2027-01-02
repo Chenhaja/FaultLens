@@ -1,14 +1,16 @@
 """真实产品边界上的本机退出证明与普通会话中断恢复。"""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -249,6 +251,67 @@ worker.main()
         fixture.close()
 
 
+def seed_legacy_queued_handoff(app: Harness, conversation: str, question: str) -> str:
+    """Prepare the durable state left by a legacy handoff, without a model or Worker."""
+    from procrastinate.jobs import Status
+
+    from faultlens.db import create_pool
+    from faultlens.investigations import handoff
+    from faultlens.queue import create_queue
+
+    accepted = app.send(conversation, question)
+    assert accepted.status_code == 202, accepted.text
+    turn_id = UUID(accepted.json()["id"])
+    run_id, attempt_id = uuid4(), uuid4()
+    settings = SimpleNamespace(dsn=app.env["FAULTLENS_DATABASE_DSN"])
+    queue, _, investigation_task = create_queue(settings)
+    with create_pool(settings) as pool:
+        # Only seed the predecessor's ownership; the real handoff writes all
+        # Investigation links, the active pointer and the new native job.
+        with pool.connection() as conn:
+            conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (run_id,))
+            turn = conn.execute(
+                "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
+                "WHERE id=%s AND status='queued' RETURNING job_id",
+                (attempt_id, run_id, turn_id),
+            ).fetchone()
+            assert turn is not None
+        # Store the old assistant request as history, not as a new model reply.
+        call_id = "legacy-handoff-fixture"
+        scope = "用户背景"
+        context = [
+            {"id": accepted.json()["user_message_id"], "role": "user", "content": question},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": call_id, "type": "function", "function": {
+                    "name": "create_investigation", "arguments": json.dumps({"question": question, "scope": scope}),
+                },
+            }]},
+        ]
+        receipt = handoff(
+            pool, investigation_task, UUID(conversation), turn_id, attempt_id, run_id,
+            call_id, question, scope, context, False,
+        )
+
+        async def finish_source_job() -> None:
+            async with queue.open_async():
+                await queue.job_manager.finish_job_by_id_async(turn["job_id"], Status.SUCCEEDED, delete_job=False)
+
+        asyncio.run(finish_source_job(), loop_factory=asyncio.SelectorEventLoop)
+        # The predecessor is already cleanly settled in the fixture. The two
+        # faulted executions below still require actual supervisor exit proof.
+        with pool.connection() as conn:
+            conn.execute(
+                "UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=0,reconciled_at=clock_timestamp() WHERE id=%s",
+                (run_id,),
+            )
+    assert receipt["status"] == "queued"
+    investigation_id = str(receipt["investigation_id"])
+    assert app.history(conversation, "handed_off")["turns"][0]["investigation_id"] == investigation_id
+    assert app.client.get(f"/api/investigations/{investigation_id}").json()["status"] == "queued"
+    assert not app.calls
+    return investigation_id
+
+
 def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement(app: Harness) -> None:
     """真实进程退出两次后，未保存响应的补充不能永久待纳入或伪造纳入。"""
     first_request = threading.Event()
@@ -261,7 +324,6 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "未可靠保存的响应"}}]}
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="8192", FAULTLENS_MODEL_CONTEXT_TOKENS="8320", FAULTLENS_MAX_CONTEXT_BYTES="32768", FAULTLENS_MAX_RESPONSE_BYTES="32768", FAULTLENS_MODEL_TIMEOUT_SECONDS="25")
     app.replies = [
-        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "create-crash-receipt", "type": "function", "function": {"name": "create_investigation", "arguments": json.dumps({"question": "为何服务慢？", "scope": "用户背景"})}}]}}]},
         lambda body: model_response(first_request, release_first),
         lambda body: model_response(second_request, release_second),
     ]
@@ -270,10 +332,9 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
     try:
         app.start()
         conversation = app.create()
-        assert app.send(conversation, "为何服务慢？").status_code == 202
+        investigation_id = seed_legacy_queued_handoff(app, conversation, "为何服务慢？")
         marker_one = app.tmp / "exit-first"
         first = crashable(marker_one)
-        investigation_id = app.history(conversation, "handed_off")["turns"][0]["investigation_id"]
         assert first_request.wait(10)
         assert app.send(conversation, "尚未纳入的用户背景").status_code == 202
         marker_one.touch()
@@ -294,7 +355,9 @@ def test_recovery_exhaustion_leaves_explicit_non_inclusion_for_frozen_supplement
         assert receipt["status"] == "not_included"
         assert receipt["status_reason"] == "execution_interrupted"
         assert receipt["inclusion_model_round"] is None
-        assert len(app.calls) == 3 and not app.reply_overflow
+        # Exactly the initial investigation request and its one recovery; the
+        # pre-existing handoff is history, not a third request.
+        assert len(app.calls) == 2 and not app.reply_overflow
     finally:
         release_first.set()
         release_second.set()

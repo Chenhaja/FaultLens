@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
 
+from faultlens.conversations import history
 from faultlens.harness import TurnInput, recover_turn
-from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn
+from faultlens.investigation_view import investigation_view
+from faultlens.investigations import cancel
+from faultlens.persistence.postgres.conversation_repository import (
+    PostgresConversationRepository, deliver_turn, running_investigation_context,
+)
 from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
-from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryFrontier
+from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryCall, RecoveryFrontier, ToolReceipt
 from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
 )
@@ -77,36 +82,65 @@ def _event(pool, claim, model_turn, call, kind, result=None):
     ))
 
 
+class _FixtureDomainReceiptStore:
+    """Independent tool-domain commit/read adapter, not production evidence or WAL."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        with pool.connection() as conn:
+            conn.execute("CREATE TABLE fixture_tool_receipts (receipt jsonb NOT NULL)")
+
+    def commit(self, receipt):
+        with self.pool.connection() as conn:
+            conn.execute("INSERT INTO fixture_tool_receipts VALUES (%s)", (Jsonb(asdict(receipt)),))
+
+    def load(self):
+        with self.pool.connection() as conn:
+            rows = conn.execute("SELECT receipt FROM fixture_tool_receipts").fetchall()
+        receipts = []
+        for row in rows:
+            receipt = row["receipt"]
+            receipts.append(ToolReceipt(RecoveryCall(**receipt["call"]), receipt["state"], receipt["result"]))
+        return tuple(receipts)
+
+
 class _FixtureRecoverySource:
     """Test-only independent frontier proof; PostgreSQL supplies no such proof today."""
 
-    def __init__(self, postgres, model_turn, messages, turn_start=0):
+    def __init__(self, postgres, model_turn, messages, turn_start=0, *, domain=None):
         self.postgres = postgres
         self.model_turn = model_turn
         self.messages = messages
         self.turn_start = turn_start
+        self.domain = domain
         self.loads = 0
 
     async def load(self):
         self.loads += 1
         snapshot = await self.postgres.load()
-        return replace(snapshot, frontier=RecoveryFrontier(
-            snapshot.claim, self.model_turn, self.messages, self.turn_start,
-        ))
+        receipts = await asyncio.to_thread(self.domain.load) if self.domain is not None else snapshot.domain_receipts
+        return replace(
+            snapshot,
+            frontier=RecoveryFrontier(snapshot.claim, self.model_turn, self.messages, self.turn_start),
+            domain_receipts=receipts,
+        )
 
     def admit(self, claim):
         return self.postgres.admit(claim)
 
 
-def _recover(pool, claim, model, *, fixture_proof=None, **kwargs):
+def _recover(pool, claim, model, *, fixture_proof=None, domain=None, selected_investigation_id=None, **kwargs):
     conversation, turn, _, worker = map(str, claim)
     repository = PostgresConversationRepository(pool, *claim)
     recovery = PostgresTurnRecovery(pool, *claim)
     if fixture_proof is not None:
-        recovery = _FixtureRecoverySource(recovery, *fixture_proof)
+        recovery = _FixtureRecoverySource(recovery, *fixture_proof, domain=domain)
 
     async def deliver(messages, result):
-        await repository.deliver(messages, result, summary=None, sensitive_processed=False)
+        await repository.deliver(
+            messages, result, summary=None, sensitive_processed=False,
+            selected_investigation_id=selected_investigation_id,
+        )
 
     input_ = TurnInput(AgentRunInput([], model, conversation_id=conversation), deliver, turn_id=turn, worker_run_id=worker)
     result = asyncio.run(recover_turn(input_, recovery, **kwargs))
@@ -148,6 +182,159 @@ def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncerta
     assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
     history = asyncio.run(PostgresConversationRepository(delivery_db, *replacement).load())
     assert history.messages[-1]["content"] == "Continued"
+
+
+def test_recovery_reuses_domain_result_committed_before_missing_wal_end(delivery_db):
+    saved, fresh = _request("saved"), _request("fresh")  # Equal arguments, different logical calls.
+    messages = [{"role": "user", "content": "Inspect the service"}, _assistant(saved, fresh)]
+    original = _claimed_turn(delivery_db, messages)
+    _start(delivery_db, original, 1, saved, fresh)
+    _event(delivery_db, original, 1, saved, ToolWalEventKind.RUNNING)
+    sample = {
+        "status": "success", "samples": [[10, 0], [20, 1]],
+        "evidence": {"ref": "synthetic-snapshot", "limits": ["bounded window"]},
+    }
+    domain = _FixtureDomainReceiptStore(delivery_db)
+    domain.commit(ToolReceipt(
+        RecoveryCall(str(original[0]), str(original[1]), 1, "saved", "prometheus_query", {"query": "up"}),
+        "completed", sample,
+    ))
+    # The receipt survives independently of WAL End and of the old Worker claim.
+    replacement = _replace_owner(delivery_db, original)
+    rereads = []
+    model_inputs = []
+
+    async def reread(call):
+        rereads.append(call.call_id)
+        return {"status": "success", "samples": [[30, 0]]}
+
+    async def model(messages, tools):
+        model_inputs.append([
+            (message["tool_call_id"], json.loads(message["content"]))
+            for message in messages if message["role"] == "tool"
+        ])
+        return _response()
+
+    result, input_ = _recover(
+        delivery_db, replacement, model, fixture_proof=(1, messages), domain=domain,
+        replay_read_only={"prometheus_query": reread},
+    )
+
+    assert rereads == ["fresh"]
+    assert model_inputs == [[
+        ("saved", sample), ("fresh", {"status": "success", "samples": [[30, 0]], "recovery_observation": "new"}),
+    ]]
+    assert input_.run.execution_generation == (str(original[1]), 1)
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+    delivered = history(delivery_db, original[0])
+    assert [turn["id"] for turn in delivered["turns"]] == [original[1]]
+    assert delivered["messages"][-1]["content"] == "Continued"
+
+
+@pytest.mark.parametrize("conflict", [
+    "wal-result", "checkpoint-result", "duplicate-receipt", "arguments", "tool-name",
+    "call-id", "conversation", "turn", "later-model-turn",
+])
+def test_recovery_refuses_conflicting_domain_receipts_without_a_reread_or_model_call(delivery_db, conflict):
+    pending, call = _request("pending"), _request("subject")
+    messages = [{"role": "user", "content": "Inspect the service"}, _assistant(call, pending)]
+    original = _claimed_turn(delivery_db, messages)
+    _start(delivery_db, original, 1, call, pending)
+    _event(delivery_db, original, 1, call, ToolWalEventKind.RUNNING)
+    logical_call = RecoveryCall(str(original[0]), str(original[1]), 1, "subject", "prometheus_query", {"query": "up"})
+    other_result = {"status": "success", "samples": [[10, 0]]}
+    frontier_messages = messages
+    domain = _FixtureDomainReceiptStore(delivery_db)
+    if conflict == "wal-result":
+        _event(delivery_db, original, 1, call, ToolWalEventKind.END, other_result)
+    elif conflict == "checkpoint-result":
+        frontier_messages = [*messages, {
+            "role": "tool", "tool_call_id": "subject", "content": json.dumps(other_result),
+        }]
+    elif conflict == "duplicate-receipt":
+        domain.commit(ToolReceipt(logical_call, "completed", other_result))
+    else:
+        mismatch = {
+            "arguments": {"arguments": {"query": "down"}}, "tool-name": {"tool_name": "loki_query_logs"},
+            "call-id": {"call_id": "different"}, "conversation": {"conversation_id": str(uuid4())},
+            "turn": {"turn_id": str(uuid4())}, "later-model-turn": {"model_turn": 2},
+        }[conflict]
+        logical_call = replace(logical_call, **mismatch)
+    domain.commit(ToolReceipt(logical_call, "completed", {"status": "success", "samples": [[10, 1]]}))
+    replacement = _replace_owner(delivery_db, original)
+    before = history(delivery_db, original[0])
+
+    async def forbidden(*args):
+        pytest.fail("a conflicting receipt allowed a reread or a model call")
+
+    result, _ = _recover(
+        delivery_db, replacement, forbidden, fixture_proof=(1, frontier_messages), domain=domain,
+        replay_read_only={"prometheus_query": forbidden},
+    )
+
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "turn_recovery_unproven"
+    after = history(delivery_db, original[0])
+    assert after["messages"] == before["messages"]
+    assert [turn["id"] for turn in after["turns"]] == [original[1]]
+    failed = after["turns"][0]
+    assert failed["status"] == "failed" and failed["error_code"] == "turn_recovery_unproven"
+    assert failed["assistant_message_id"] is None and failed["investigation_id"] is None
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "cancelled"])
+def test_recovered_report_cannot_change_a_terminal_selected_investigation(delivery_db, terminal_status):
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more evidence"),
+    )
+    selected = running_investigation_context(delivery_db, conversation)
+    assert selected is not None and selected == investigation
+
+    # The recovery caller carries the earlier selection, not a fresh selection
+    # at delivery time. Terminalize it without creating two active Turns.
+    if terminal_status == "completed":
+        _, _, final_turn = _seed_turn(delivery_db, conversation)
+        assert deliver_turn(
+            delivery_db, conversation, final_turn, [],
+            AgentRunResult(AgentRunStatus.REPORT, report="Original report"),
+            selected_investigation_id=selected,
+        ) == selected
+    else:
+        assert cancel(delivery_db, selected)["status"] == "cancelled"
+    terminal_view = investigation_view(delivery_db, selected)
+    assert terminal_view["status"] == terminal_status
+    assert terminal_view["report"] == ("Original report" if terminal_status == "completed" else None)
+
+    call = _request("query")
+    messages = [{"role": "user", "content": "why is the service down?"}, _assistant(call)]
+    original = _claimed_turn(delivery_db, messages, conversation_id=conversation)
+    saved = {"status": "success", "sample": 41}
+    _start(delivery_db, original, 1, call)
+    _event(delivery_db, original, 1, call, ToolWalEventKind.END, saved)
+    replacement = _replace_owner(delivery_db, original)
+    before = history(delivery_db, conversation)
+
+    async def model(messages, tools):
+        assert messages[-1]["tool_call_id"] == "query"
+        assert json.loads(messages[-1]["content"]) == saved
+        return _response()
+
+    result, _ = _recover(
+        delivery_db, replacement, model, fixture_proof=(1, messages), selected_investigation_id=selected,
+    )
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+
+    # A report was produced, but ordinary Turn delivery must reject it.
+    after = history(delivery_db, conversation)
+    assert after["messages"] == before["messages"]
+    assert after["active_investigation"] == before["active_investigation"]
+    assert len(after["turns"]) == len(before["turns"])
+    recovered = after["turns"][-1]
+    assert recovered["id"] == original[1]
+    assert recovered["status"] == "failed" and recovered["error_code"] == "investigation_context_stale"
+    assert recovered["investigation_id"] is None and recovered["assistant_message_id"] is None
+    assert investigation_view(delivery_db, selected) == terminal_view
 
 
 @pytest.mark.parametrize("missing_start", ["all", "interior", "trailing"])

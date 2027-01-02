@@ -11,6 +11,7 @@ from psycopg_pool import ConnectionPool
 
 from faultlens.investigation_title import investigation_display_name
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory, RunningInvestigationContext
+from faultlens.persistence.postgres.reference_reports import CANONICAL_REPORT_JOIN
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 
 
@@ -34,22 +35,38 @@ class PostgresConversationRepository:
                 "ORDER BY e.observed_at DESC NULLS LAST,e.id LIMIT 20",
                 (self.conversation_id, running["id"]),
             ).fetchall() if running is not None else []
-            rows = conn.execute(
-                "SELECT id,role,content FROM messages WHERE conversation_id=%s ORDER BY seq",
-                (self.conversation_id,),
-            ).fetchall()
-            summary = conn.execute(
-                "SELECT context_summary FROM conversations WHERE id=%s", (self.conversation_id,),
-            ).fetchone()
+            # The public timeline keeps the formal identity. Omit the retired
+            # report from model input so a rebuilt summary cannot acquire it
+            # as a source again. Other dialogue is unchanged, even if equal.
+            rows = conn.execute("""
+                SELECT m.id,m.role,m.content
+                FROM messages m LEFT JOIN canonical_report_retirements retired
+                  ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
+                WHERE m.conversation_id=%s AND retired.report_id IS NULL ORDER BY m.seq
+            """, (self.conversation_id,)).fetchall()
+            # Compacted prose is indivisible. Ignore only summaries with known
+            # retired inputs and reconstruct from the safe formal history above.
+            summary = conn.execute("""
+                SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM canonical_report_retirements retired WHERE retired.conversation_id=c.id
+                    AND ((c.context_summary->'source_message_ids') ? retired.report_id::text
+                         OR c.context_summary->>'retired_through_message_id'=retired.report_id::text)
+                ) THEN NULL ELSE c.context_summary END AS context_summary
+                FROM conversations c WHERE c.id=%s
+            """, (self.conversation_id,)).fetchone()
             if summary is None:
                 raise RuntimeError("处理所属会话缺失")
-            referenced = conn.execute(
-                "SELECT m.id AS message_id,i.id AS investigation_id,i.status,r.id AS report_id,r.content AS report "
-                "FROM turns t JOIN message_investigation_references x ON x.message_id=t.user_message_id "
-                "JOIN messages m ON m.id=x.message_id JOIN investigations i ON i.id=x.investigation_id "
-                "JOIN investigation_reports r ON r.investigation_id=i.id WHERE t.id=%s ORDER BY x.investigation_id",
-                (self.turn_id,),
-            ).fetchall()
+            referenced = conn.execute(f"""
+                SELECT x.message_id,i.id AS investigation_id,i.status,COALESCE(r.id,canonical.report_id) AS report_id,
+                       COALESCE(r.content,to_jsonb(canonical.report)) AS report
+                FROM turns t JOIN message_investigation_references x
+                  ON x.message_id=t.user_message_id AND x.conversation_id=t.conversation_id
+                JOIN investigations i ON i.id=x.investigation_id
+                LEFT JOIN investigation_reports r ON r.investigation_id=i.id
+                {CANONICAL_REPORT_JOIN}
+                WHERE t.id=%s AND t.conversation_id=%s AND (r.id IS NOT NULL OR canonical.report IS NOT NULL)
+                ORDER BY x.investigation_id
+            """, (self.turn_id, self.conversation_id)).fetchall()
         return ConversationHistory(
             [{"id": str(row["id"]), "role": row["role"], "content": row["content"]} for row in rows],
             summary["context_summary"],
