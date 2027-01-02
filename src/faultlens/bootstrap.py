@@ -284,6 +284,7 @@ def assemble_claimed_turn(
             messages, tools, render_summary=render_session_summary,
             check=lambda candidate, schemas: check_request(settings, archive_view(candidate, schemas), schemas),
             summarize=lambda prompt: preparer.summarize_session(prompt, summarize),
+            tool_tokens=settings.token_counter.count_tool_body,
         )
 
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:

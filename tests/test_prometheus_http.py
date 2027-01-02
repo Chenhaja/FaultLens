@@ -720,11 +720,91 @@ def test_context_compaction_keeps_parallel_tool_pairing_and_does_not_restore_bod
         fixture.close()
 
 
+@pytest.mark.parametrize("outcome", ["safe-notice", "rejected-stale"])
+def test_only_delivered_turn_adopts_context_compaction(app: Harness, outcome: str) -> None:
+    from test_recovery_http import ONCE, supervised
+
+    removed = "[此工具调用的输出已被移除，以便适应上下文窗口。如果仍然需要该输出，请重新调用此工具。]"
+    fixture = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, fixture)
+        fixture.payload = {"status": "success", "data": {"resultType": "vector", "result": [
+            {"metric": {"job": "api", "instance": f"synthetic-node-{index:04d}"}, "value": [1700000000, "1"]}
+            for index in range(115)
+        ]}, "warnings": [], "infos": []}
+        app.start()
+        conversation = app.create()
+        opening = "Start investigation with one retained observation."
+        assert app.send(conversation, opening).status_code == 202
+        # Open an Investigation by ending with a question after one observation.
+        question = {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{"id": "scope", "type": "function", "function": {
+                "name": "ask_user", "arguments": json.dumps({"question": "Which instance?",
+                                                            "missing_information_significance": "Sets the scope."}),
+            }}],
+        }}]}
+        app.replies = [conversation_metric_reply(query="old_metric"), question]
+        assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
+        first = app.history(conversation, "handed_off")
+        investigation = first["active_investigation"]["id"]
+        assert "synthetic-node-0000" in app.calls[-1]["body"]["messages"][-1]["content"]
+
+        app.env.update(FAULTLENS_MAX_INPUT_TOKENS="6000", FAULTLENS_MODEL_CONTEXT_TOKENS="6128",
+                       FAULTLENS_MAX_CONTEXT_BYTES="1048576")
+        current = "Compare the observations with this new sample."
+        assert app.send(conversation, current).status_code == 202
+
+        def finish(_):
+            if outcome == "rejected-stale":
+                # Change only display selection while the claimed Turn is in
+                # its final model call; leave the Turn and its claim untouched.
+                with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+                    conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s", (investigation,))
+                return app.reply
+            return {"choices": [{"finish_reason": "length", "message": {
+                "role": "assistant", "content": "Undeliverable fragment",
+            }}]}
+
+        app.replies = [conversation_metric_reply(query="new_metric", call_id="new"), finish]
+        if outcome == "safe-notice":
+            app.replies.append(finish)
+        assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
+        failed = app.history(conversation, "failed")
+        turn = failed["turns"][-1]
+        request = app.calls[3]["body"]["messages"]
+        old_result = next(item for item in request if item["role"] == "tool" and item["tool_call_id"] == "history-1-1")
+        assert old_result["content"] == removed
+        if outcome == "safe-notice":
+            assert turn["assistant_message_id"] == failed["messages"][-1]["id"]
+            assert turn["error_code"] == "invalid_model_response"
+        else:
+            assert turn["error_code"] == "investigation_context_stale" and turn["assistant_message_id"] is None
+
+        app.env.update(FAULTLENS_MAX_INPUT_TOKENS="12000", FAULTLENS_MODEL_CONTEXT_TOKENS="12128")
+        app.replies = [app.reply]
+        assert app.send(conversation, "Continue from durable history.").status_code == 202
+        assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
+        after = app.history(conversation, "succeeded")
+        members = app.calls[-1]["body"]["messages"]
+        old_result = next(item for item in members if item["role"] == "tool" and item["tool_call_id"] == "history-1-1")
+        if outcome == "safe-notice":
+            assert old_result["content"] == removed
+            assert any(item["role"] == "assistant" and item["content"] == failed["messages"][-1]["content"] for item in members)
+        else:
+            assert "synthetic-node-0000" in old_result["content"]
+            assert not any(item["content"] == current for item in members)
+            assert any(item["content"] == current for item in after["messages"])
+        assert len(app.calls) == (6 if outcome == "safe-notice" else 5)
+        assert len(fixture.calls) == 2 and not app.reply_overflow
+    finally:
+        fixture.close()
+
+
 def test_large_series_discovery_is_bounded_without_an_original_readback(app: Harness) -> None:
     from faultlens.tokens import load_tokenizer
 
     configure_budget = {
-        "FAULTLENS_MAX_INPUT_TOKENS": "9216", "FAULTLENS_MODEL_CONTEXT_TOKENS": "9344",
+        "FAULTLENS_MAX_INPUT_TOKENS": "10000", "FAULTLENS_MODEL_CONTEXT_TOKENS": "10128",
         "FAULTLENS_MAX_CONTEXT_BYTES": "1048576", "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
     }
     fixture = PrometheusFixture()
@@ -759,6 +839,6 @@ def test_large_series_discovery_is_bounded_without_an_original_readback(app: Har
         assert result["status"] == "success" and result["truncated"] is True
         assert result["truncation_reason"] == "tool_result_token_limit" and "evidence_ids" not in result
         assert counter.count_tool_body(body) <= 8_000
-        assert counter.estimate(request) + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= 9216
+        assert counter.estimate(request) + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= 10000
     finally:
         fixture.close()

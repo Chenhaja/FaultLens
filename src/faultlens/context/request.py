@@ -1,13 +1,13 @@
 """Model-visible request preparation for the existing conversation path."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from typing import Any, Awaitable, Callable, Protocol
 
 from faultlens.config import Settings
 from faultlens.context.manager import prepare_context, protocol_messages
-from faultlens.context.session_compaction import SessionCompaction, SessionSummary
+from faultlens.context.session_compaction import FINAL_STEP, SessionCompaction, SessionSummary
 from faultlens.context.turn_trajectory import scrub_replayed_history
 from faultlens.model import ModelFailure, build_request_payload, validate_response
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory, ConversationSnapshot
@@ -132,14 +132,12 @@ class ConversationContextPreparerAdapter:
         if self.archive_tool_history:
             safe_messages, summary = messages, None
             saved = history.saved_summary
-            if saved and saved.get("kind") == "session_compaction_v1":
-                # Reapply current policy to the stored derived prose, not to
-                # private positions or source digests used for validation.
-                if saved_summary := saved.get("summary"):
-                    safe_content, count = self.policy.process(saved_summary["content"])
-                    saved = {**saved, "summary": {**saved_summary, "content": safe_content}}
-                    input_count += count
             compaction = SessionCompaction.load(saved, messages, trusted=history.trust_compaction)
+            if compaction.summary is not None:
+                # Reapply policy to derived prose, not private coordinates or digest.
+                safe_content, count = self.policy.process(compaction.summary.content)
+                compaction.summary = replace(compaction.summary, content=safe_content)
+                input_count += count
         else:
             safe_messages, summary = await prepare_context(
                 messages, settings=self.settings, generate=summarize_context,
@@ -202,7 +200,7 @@ def render_session_summary(messages: list[dict[str, Any]], summary: SessionSumma
     index = next(i for i, message in enumerate(messages) if message["role"] != "system")
     envelope = json.loads(messages[index]["content"])
     items = [*envelope["items"], runtime_item("conversation_summary", "context_compaction", {
-        "content": summary.content, "through": [summary.through_turn, -1],
+        "content": summary.content, "through": [summary.through_turn, FINAL_STEP],
     })]
     return [*messages[:index], request_context_message(items), *messages[index + 1:]]
 

@@ -171,6 +171,82 @@ def test_harness_keeps_only_an_unpersisted_result_not_an_explicitly_rejected_res
     assert logged.count("turn_delivery_persistence_failed") == int(persistence_fails)
 
 
+def test_idle_worker_session_rehydrates_after_another_worker_compacts(delivery_db):
+    import os
+
+    from faultlens.model import build_request_payload
+    from faultlens.prompt import REQUEST_CONTEXT_TYPE
+    from faultlens.tokens import load_tokenizer
+
+    tokenizer = os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH")
+    if not tokenizer:
+        pytest.skip("set FAULTLENS_TEST_TOKENIZER_PATH")
+    counter = load_tokenizer(tokenizer)
+    settings = SimpleNamespace(
+        dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(), sensitive_fields=(),
+        sensitive_patterns=(), model_name="deepseek-flash", thinking="disabled", max_output_tokens=128,
+        max_context=100_000, max_input_tokens=1800, token_reserve=32, token_counter=counter,
+        tempo_url=None, prometheus_url=None, loki_url=None, allow_egress=True,
+    )
+    requests = []
+    summary_calls = []
+
+    async def model(config, messages, *, tools):
+        payload = build_request_payload(config, messages, tools or [])
+        assert counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens
+        requests.append(messages)
+        if not tools:
+            summary_calls.append(messages)
+            text = f"Summary generation {len(summary_calls)}."
+        else:
+            text = "ordinary background detail " * 165
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
+
+    async def run(sessions, content, conversation=None):
+        conversation, _, turn = _seed_turn(delivery_db, conversation, content=content)
+        attempt = uuid4()
+        with delivery_db.connection() as conn:
+            existing = conn.execute("SELECT id FROM worker_runs WHERE exited_at IS NULL").fetchone()
+            if existing is None:
+                worker = uuid4()
+                conn.execute("INSERT INTO worker_runs(id,child_started) VALUES (%s,true)", (worker,))
+            else:
+                worker = existing["id"]
+            job = conn.execute("SELECT job_id FROM turns WHERE id=%s", (turn,)).fetchone()["job_id"]
+        assert claim_queued_turn(delivery_db, str(turn), job, attempt, worker) is not None
+        def owned(conn, turn_id, attempt_id):
+            return conn.execute("SELECT id,status FROM turns WHERE id=%s AND attempt_id=%s AND worker_run_id=%s",
+                                (turn_id, attempt_id, worker)).fetchone()
+        candidate = assemble_claimed_turn(
+            pool=delivery_db, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
+            conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
+            complete=model, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+            display_independent=True, archive_tool_history=True,
+        )
+        assert (await run_turn(candidate, sessions=sessions)).status is AgentRunStatus.NONE
+        return conversation
+
+    async def scenario():
+        worker_a, worker_b = Sessions(), Sessions()
+        conversation = await run(worker_a, "First question")
+        long = "context detail " * 315
+        await run(worker_a, "Second question. " + long, conversation)
+        assert len(summary_calls) == 1
+        await run(worker_b, "Third question. " + long, conversation)
+        assert len(summary_calls) == 2
+        settings.max_input_tokens = 6000
+        await run(worker_a, "Fourth question", conversation)
+
+    asyncio.run(scenario())
+    assert len(summary_calls) == 2 and len(requests) == 6
+    envelope = json.loads(requests[-1][1]["content"])
+    assert envelope["type"] == REQUEST_CONTEXT_TYPE
+    summary, = [item["data"] for item in envelope["items"] if item["kind"] == "conversation_summary"]
+    assert summary["content"] == "Summary generation 2."
+    assert not any(item["content"].startswith(("First question", "Second question.")) for item in requests[-1])
+    assert requests[-1][-1] == {"role": "user", "content": "Fourth question"}
+
+
 def _claimed_turn(registry, pool=None, *, claim=None):
     conversation_id, turn_id, attempt_id, worker_run_id = claim or tuple(uuid4() for _ in range(4))
     settings = SimpleNamespace(

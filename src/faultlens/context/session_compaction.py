@@ -1,7 +1,7 @@
 """Request-only compaction for the native Session path."""
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -11,10 +11,10 @@ from faultlens.model import ModelFailure
 
 
 REMOVED_TOOL_OUTPUT = "[此工具调用的输出已被移除，以便适应上下文窗口。如果仍然需要该输出，请重新调用此工具。]"
-# Mainline positions bracket the nonnegative, archived tool step positions.
+# Reserved mainline coordinates cannot collide with nonnegative tool steps.
 USER_STEP = -2
 FINAL_STEP = -1
-_KIND = "session_compaction_v1"
+SESSION_COMPACTION_KIND = "session_compaction_v1"
 _EMPTY_DIGEST = "0" * 64
 
 Position = tuple[int, int]
@@ -44,13 +44,22 @@ def _masked(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def _material(message: dict[str, Any]) -> dict[str, Any]:
-    return {key: message[key] for key in ("context_position", "id", "role", "content", "tool_calls", "tool_call_id")
-            if key in message}
+    material = {key: message[key] for key in ("context_position", "id", "role", "content", "tool_calls", "tool_call_id")
+                if key in message}
+    position = _position(message.get("context_position"))
+    if position is not None and position[1] == FINAL_STEP:
+        # A dropped COMMIT acknowledgement can leave a provisional UUID only
+        # in the hot Session. The formal Turn/step and prose still agree.
+        material.pop("id", None)
+    return material
 
 
 def _extend_digest(digest: str, members: Messages) -> str:
     for message in members:
-        data = json.dumps(_material(message), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        material = _material(message)
+        if message.get("historical_tool"):
+            material["observation_connection"] = message.get("observation_connection")
+        data = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         digest = sha256((digest + data).encode("utf-8")).hexdigest()
     return digest
 
@@ -71,16 +80,19 @@ class SessionCompaction:
 
     @classmethod
     def load(cls, state: dict[str, Any] | None, history: Messages, *, trusted: bool = False) -> SessionCompaction:
-        if not state or state.get("kind") != _KIND:
+        if not isinstance(state, dict) or state.get("kind") != SESSION_COMPACTION_KIND:
             return cls()
-        removed = {position for value in state["removed"] if (position := _position(value)) is not None}
+        positions = state.get("removed")
+        removed = ({position for value in positions if (position := _position(value)) is not None and position[1] >= 0}
+                   if isinstance(positions, list) else set())
         saved = state.get("summary")
-        if saved is None:
+        if not isinstance(saved, dict):
             return cls(removed)
         through = _position(saved.get("through"))
-        if through is None or through[1] != FINAL_STEP:
+        digest, content = saved.get("source_digest"), saved.get("content")
+        if through is None or through[1] != FINAL_STEP or not isinstance(digest, str) or not isinstance(content, str):
             return cls(removed)
-        summary = SessionSummary(through[0], saved["source_digest"], saved["content"])
+        summary = SessionSummary(through[0], digest, content)
         if not trusted:
             covered = [message for message in history if _covered(message, summary)]
             covered = [_masked(message) if _tool_position(message) in removed else message for message in covered]
@@ -93,7 +105,9 @@ class SessionCompaction:
     def record(self) -> dict[str, Any] | None:
         if not self.removed and self.summary is None:
             return None
-        value: dict[str, Any] = {"kind": _KIND, "removed": [list(position) for position in sorted(self.removed)]}
+        # Positions inside a summarized prefix remain recorded in case a
+        # subsequent cold load cannot prove the summary's sources.
+        value: dict[str, Any] = {"kind": SESSION_COMPACTION_KIND, "removed": [list(position) for position in sorted(self.removed)]}
         if self.summary is not None:
             value["summary"] = {
                 "through": [self.summary.through_turn, FINAL_STEP], "source_digest": self.summary.source_digest,
@@ -107,6 +121,7 @@ class SessionCompaction:
     async def prepare_request(
         self, messages: Messages, tools: list[dict[str, Any]] | None, *, check: CheckRequest,
         render_summary: Callable[[Messages, SessionSummary | None], Messages], summarize: Summarize,
+        tool_tokens: Callable[[str], int],
     ) -> Messages:
         """Fit the exact wire request, without editing ReAct's messages or archive."""
         view = [_masked(message) if _tool_position(message) in self.removed else message
@@ -117,11 +132,16 @@ class SessionCompaction:
         except ModelFailure as exc:
             _require_limit(exc)
 
-        # Keep the largest bodies when there is no pressure. When there is,
-        # work oldest first, preserving envelope/call IDs and result order.
+        # Remove only bodies that save capacity, oldest first. Keep their
+        # envelope, call IDs and result order intact.
+        placeholder_bytes = len(REMOVED_TOOL_OUTPUT.encode("utf-8"))
+        placeholder_tokens = tool_tokens(REMOVED_TOOL_OUTPUT)
         for index, message in enumerate(view):
             position = _tool_position(message)
-            if position is None or len(message["content"].encode("utf-8")) <= len(REMOVED_TOOL_OUTPUT.encode("utf-8")):
+            if position is None or position in self.removed:
+                continue
+            content = message["content"]
+            if len(content.encode("utf-8")) <= placeholder_bytes and tool_tokens(content) <= placeholder_tokens:
                 continue
             view[index] = _masked(message)
             self.removed.add(position)
@@ -156,7 +176,10 @@ class SessionCompaction:
                 if retired is not None:
                     self.summary = retired
                 return request
-        return _checked(render_summary([message for message in view if not _old(message)], None), tools, check)
+        protected = [message for message in remaining if not _old(message)]
+        # A summary that itself cannot fit is not adopted, but old records
+        # should not force an otherwise admissible current request to fail.
+        return _checked(render_summary(protected, None), tools, check)
 
 
 def _checked(messages: Messages, tools: list[dict[str, Any]] | None, check: CheckRequest) -> Messages:
@@ -232,20 +255,20 @@ async def _summarize_prefix(
     return SessionSummary(turn_seq, _extend_digest(previous.source_digest if previous else _EMPTY_DIGEST, material), content)
 
 
-def _trim(messages: Messages):
-    batches: list[set[int]] = []
-    mainline: list[int] = []
+def _trim(messages: Messages) -> Iterator[Messages]:
+    batches: list[list[int]] = []
+    mainline: list[list[int]] = []
     for index, message in enumerate(messages):
         if not _old(message):
             continue
         if message.get("historical_tool"):
             if message.get("tool_calls"):
-                batches.append({index})
+                batches.append([index])
             elif batches:
-                batches[-1].add(index)
+                batches[-1].append(index)
         else:
-            mainline.append(index)
+            mainline.append([index])
     dropped: set[int] = set()
-    for group in (*batches, *({index} for index in mainline)):
+    for group in (*batches, *mainline):
         dropped.update(group)
         yield [message for index, message in enumerate(messages) if index not in dropped]

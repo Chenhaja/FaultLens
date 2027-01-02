@@ -134,13 +134,12 @@ class Sessions:
         assistant = {"id": str(uuid4()), "role": "assistant", "content": body,
                      "seq": session.cursor.message_seq + 1} if body else None
         session.segments.append(replace(current, assistant=assistant, trajectory=trajectory or []))
-        if result.status is not AgentRunStatus.FAILED:
-            if compaction is not None:
-                session.summary = summary
-                session.trust_compaction = True
-                session.segments = _compact_segments(session.segments, current, compaction)
-            elif summary is not None:
-                session.summary = summary
+        if compaction is not None and (body or result.status is not AgentRunStatus.FAILED):
+            session.summary = summary
+            session.trust_compaction = True
+            session.segments = _compact_segments(session.segments, current, compaction)
+        elif compaction is None and summary is not None and result.status is not AgentRunStatus.FAILED:
+            session.summary = summary
         self._entries[conversation_id] = session
         self._entries.move_to_end(conversation_id)
         if len(self._entries) > 64:
