@@ -124,8 +124,9 @@ class PostgresTurnServiceMapping:
                 JOIN messages older ON (older.conversation_id,older.id)=(prior.conversation_id,prior.user_message_id)
                 JOIN messages newer ON (newer.conversation_id,newer.id)=(current.conversation_id,current.user_message_id)
                 JOIN messages assistant ON (assistant.conversation_id,assistant.id)=(prior.conversation_id,prior.assistant_message_id)
+                LEFT JOIN investigation_turns formal ON (formal.conversation_id,formal.turn_id)=(prior.conversation_id,prior.id)
                 WHERE prior.conversation_id=%s AND prior.id=%s AND prior.tool_trajectory IS NOT NULL
-                  AND prior.result_type IN ('report','handoff')
+                  AND COALESCE(prior.result_type, formal.result_type) IN ('report','handoff')
                   AND prior.status IN ('succeeded','handed_off')
                   AND assistant.role='assistant' AND prior.error_code IS NULL
                   AND %s<prior.model_turn AND older.seq<newer.seq
