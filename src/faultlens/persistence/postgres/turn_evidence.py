@@ -19,7 +19,7 @@ _VISIBLE = """
         JOIN turns t ON t.conversation_id=it.conversation_id AND t.id=it.turn_id
         JOIN messages m ON m.conversation_id=t.conversation_id AND m.id=t.assistant_message_id
         WHERE it.conversation_id=e.conversation_id AND it.turn_id=e.turn_id
-          AND it.investigation_id=%s AND it.result_type IN ('report','handoff')
+          AND it.investigation_id=%s AND COALESCE(t.result_type,it.result_type) IN ('report','handoff')
           AND t.status IN ('handed_off','succeeded') AND m.role='assistant'
     ))
 """
@@ -52,13 +52,14 @@ class PostgresTurnEvidence:
         on_dispatch: Callable[[Any], None] | None = None,
     ) -> dict[str, Any] | None:
         with self.claim.active_transaction() as conn:
+            prior_scope = self.claim.prior_evidence_scope(conn)
             lock_turn_evidence_availability(conn)
             admitted = conn.execute(f"""
                 SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired r ON r.id=e.id
                 WHERE e.id=%s AND e.source=%s AND e.connection_id=%s AND {_VISIBLE}
                 FOR SHARE OF e
             """, (evidence_id, source, connection_id, self.claim.conversation_id, self.retention_seconds,
-                  self.claim.turn_id, self.claim.selected_investigation_id)).fetchone()
+                  self.claim.turn_id, prior_scope)).fetchone()
             if admitted is None:
                 return None
             if on_dispatch is not None:

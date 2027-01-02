@@ -122,6 +122,8 @@ async def prepare_context(
         return settings.token_counter.estimate(request) + settings.token_reserve
 
     def compact_model_view(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if preserve_historical_tool_results:
+            return candidate
         view = list(candidate)
         savings: list[tuple[int, int, str]] = []
         threshold = min(1500, max(1, settings.max_input_tokens // 4))

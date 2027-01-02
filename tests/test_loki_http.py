@@ -65,7 +65,7 @@ class LokiFixture:
 
 
 @pytest.mark.parametrize("mixed_content", [False, True])
-def test_conversation_loki_observation_replays_its_assistant_message_and_reads_saved_snapshots(
+def test_conversation_loki_observation_replays_its_assistant_message_without_saved_snapshots(
     app: Harness, mixed_content: bool,
 ) -> None:
     fixture = LokiFixture()
@@ -106,18 +106,12 @@ def test_conversation_loki_observation_replays_its_assistant_message_and_reads_s
         url = f"/api/investigations/{turn['investigation_id']}"
         detail = app.client.get(url).json()
         assert detail["report"] == report
-        cards = {item["target"]: item for item in detail["evidence"]}
-        assert set(cards) == {"logs", "stats"}
-        snapshots = {}
-        for target, card in cards.items():
-            assert (card["id"], card["source"], card["available"]) == (results[target]["evidence_ids"][0], "loki", True)
-            snapshot = app.client.get(f"{url}/evidence/{card['id']}")
-            assert snapshot.status_code == 200
-            snapshots[target] = snapshot.json()["value"]["data"]
-        assert snapshots["logs"]["result"] == [
+        assert detail['evidence'] == [] and app.client.get(f'{url}/evidence').json()['evidence'] == []
+        assert all('evidence_ids' not in result for result in results.values())
+        assert results['logs']['data']['data']['result'] == [
             {"stream": {"app": "api"}, "values": [["1700000000000000000", "timeout"]]},
         ]
-        assert snapshots["stats"] == {"streams": 1, "entries": 1, "bytes": 7}
+        assert results['stats']['data']['data'] == {"streams": 1, "entries": 1, "bytes": 7}
         assert app.client.get(url).json() == detail and app.history(conversation) == history
         assert sorted(path.split("?", 1)[0] for path in fixture.calls) == [
             "/loki/api/v1/index/stats", "/loki/api/v1/query_range",

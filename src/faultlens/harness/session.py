@@ -50,7 +50,7 @@ class Session:
                 # excluded or its original has already appeared in history.
                 history.append({"role": "user", "content": note, "id": f"input-note:{turn.turn_seq}"})
             if turn is not current and include_history_transcript:
-                history.extend(replay_trajectory(turn.turn_seq, turn.trajectory))
+                history.extend(replay_trajectory(turn.turn_seq, turn.trajectory, turn_id=turn.turn_id))
             if turn.assistant is not None:
                 append_legacy_before(turn.assistant["seq"])
                 history.append(turn.assistant)

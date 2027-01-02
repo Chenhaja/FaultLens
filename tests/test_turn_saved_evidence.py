@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from faultlens.harness import run_turn
-from faultlens.investigations import cleanup_evidence
+from faultlens.investigations import cleanup_evidence, cleanup_reports
 from faultlens.persistence.postgres.conversation_repository import deliver_turn
 from faultlens.react_loop import AgentRunResult, AgentRunStatus
 from faultlens.tokens import load_tokenizer
@@ -166,84 +166,120 @@ def test_read_is_scoped_to_owned_or_delivered_selected_turn_and_exact_config(del
     assert requests == 2 and not loki.calls
 
 
-def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Harness, loki):
-    from test_turn_loki_queries import LOGS
+@pytest.mark.parametrize('transcript', [True, False], ids=['replay', 'transcript-off'])
+def test_native_observation_only_replays_bounded_history_and_report_survives_cleanup(app: Harness, loki, transcript):
+    from test_recovery_http import ONCE, supervised
+    from test_turn_loki_queries import LOGS, REPORT
 
     app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_LOKI_TIMEOUT_SECONDS='2',
-                   FAULTLENS_MAX_INPUT_TOKENS='8192', FAULTLENS_MODEL_CONTEXT_TOKENS='8320',
-                   FAULTLENS_MAX_CONTEXT_BYTES='32768', FAULTLENS_MAX_RESPONSE_BYTES='32768')
-    saved_payload = 'synthetic-native-saved-observation'
+                   FAULTLENS_MAX_INPUT_TOKENS='24576', FAULTLENS_MODEL_CONTEXT_TOKENS='24704',
+                   FAULTLENS_MAX_CONTEXT_BYTES='131072', FAULTLENS_MAX_RESPONSE_BYTES='32768')
+    saved_payload = 'synthetic-native-log-observation ' + ' alpha beta gamma delta' * 3_000
     loki.payload = {'status': 'success', 'data': {'resultType': 'streams', 'result': [
-        {'stream': {'app': 'api'}, 'values': [['1700000000000000000', saved_payload]]},
+        {'stream': {'app': 'api', 'private_field': 'fixture-private-value'},
+         'values': [['1700000000000000000', saved_payload]]},
     ]}}
-    app.replies = [_tool_reply(('query', 'loki_query_logs', LOGS)),
-                   _tool_reply(('clarify', 'ask_user', {'question': 'Which region?',
-                                                       'missing_information_significance': 'Determines scope'}))]
+    counter = load_tokenizer(app.env['FAULTLENS_TOKENIZER_PATH'])
+    assert len(counter.tokenizer.encode(saved_payload, add_special_tokens=False).ids) > 8_000
+    app.replies = [_tool_reply(('query', 'loki_query_logs', LOGS)), _report_reply()]
     app.start()
-    app.worker()
-    app.wait_for_worker_startup(timeout=30)
-    conversation = app.create()
-    assert app.send(conversation, 'Inspect saved log evidence before investigating further').status_code == 202
-    first = app.history(conversation, 'handed_off')
+    created = app.client.post('/api/conversations', json={'include_history_transcript': transcript})
+    assert created.status_code == 201
+    conversation = created.json()['id']
+    assert app.send(conversation, 'Inspect the configured log source').status_code == 202
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    first = app.history(conversation)
     investigation = first['active_investigation']['id']
-    _, observation = _observations(app.calls[1]['body']['messages'])[0]
-    identifier, = observation['evidence_ids']
+    report_id = first['messages'][-1]['id']
+    assert first['messages'][-1]['content'] == REPORT
+    assert len(app.calls) == 2 and len(loki.calls) == 1
+    assert 'loki_read_evidence' not in {schema['function']['name'] for schema in app.calls[0]['body']['tools']}
+    observation, = [item for item in app.calls[1]['body']['messages'] if item['role'] == 'tool']
+    content = json.loads(observation['content'])
+    assert content['status'] == 'success' and content['truncated'] is True
+    assert content['truncation_reason'] == 'tool_result_token_limit'
+    assert 'evidence_id' not in observation['content']
+    preview = content['body_preview']['data']['data']['result'][0]
+    assert preview['stream']['private_field'] == '[REDACTED]'
+    assert preview['values'][0][1].startswith('synthetic-native-log-observation')
+    assert saved_payload not in observation['content'] and 'fixture-private-value' not in observation['content']
+    assert len(counter.tokenizer.encode(observation['content'], add_special_tokens=False).ids) <= 8_000
+
+    # Drive the existing maintenance boundary at zero legacy capacity rather
+    # than waiting for its periodic scheduler; observe only HTTP availability.
+    with ConnectionPool(app.env['FAULTLENS_DATABASE_DSN']) as conn_pool:
+        cleanup_evidence(conn_pool, retention_seconds=0, max_bytes=0)
+        cleanup_reports(conn_pool, retention_seconds=0, max_bytes=0)
     endpoint = f'/api/investigations/{investigation}'
-    snapshot_endpoint = f'{endpoint}/evidence/{identifier}'
-    original_detail = app.client.get(endpoint).json()
-    card, = original_detail['evidence']
-    assert (card['id'], card['source'], card['target'], card['available']) == (identifier, 'loki', 'logs', True)
-    assert card['query'] is None and 'value' not in card
-    assert app.client.get(f'{endpoint}/evidence').json()['evidence'] == [card]
-    snapshot = app.client.get(snapshot_endpoint)
-    assert snapshot.status_code == 200
-    assert snapshot.json()['value']['data']['result'][0]['values'] == [['1700000000000000000', saved_payload]]
-    origin_calls = original_detail['tool_calls']
-    assert [(call['tool_name'], call['model_turn'], call['call_index']) for call in origin_calls] == [
-        ('loki_query_logs', 1, 0), ('ask_user', 2, 0),
-    ]
-    assert all(call['result'] == {} for call in origin_calls)
-    assert identifier not in json.dumps(origin_calls) and saved_payload not in json.dumps(original_detail)
-
-    def read_linked(body):
-        scope, = runtime_items(body, 'running_investigation')
-        assert [item['evidence_id'] for item in scope['data']['evidence']] == [identifier]
-        return _tool_reply(('read', 'loki_read_evidence', {'evidence_id': identifier}))
-
-    def retire_after_page(body):
-        assert _observations(body['messages'])[-1][1]['status'] == 'success'
-        assert saved_payload in json.dumps(body)
-        with ConnectionPool(app.env['FAULTLENS_DATABASE_DSN']) as conn_pool:
-            cleanup_evidence(conn_pool, retention_seconds=3600, max_bytes=0)
-        retired_detail = app.client.get(endpoint).json()
-        tombstone, = retired_detail['evidence']
-        assert (tombstone['id'], tombstone['available'], tombstone['unavailable_reason']) == (identifier, False, 'capacity')
-        assert tombstone['source'] is None and tombstone['warnings'] == [] and 'value' not in tombstone
-        assert {**retired_detail, 'evidence': [card]} == original_detail
-        assert app.client.get(f'{endpoint}/evidence').json()['evidence'] == [tombstone]
-        unavailable = app.client.get(snapshot_endpoint)
-        assert unavailable.status_code == 410 and saved_payload not in unavailable.text
-        return _tool_reply(('retired', 'loki_read_evidence', {'evidence_id': identifier}))
-
-    def report_without_retired(body):
-        assert [result['status'] for _, result in _observations(body['messages'])] == ['unavailable', 'unavailable']
-        assert saved_payload not in json.dumps(body)
-        scope, = runtime_items(body, 'running_investigation')
-        assert scope['data']['evidence'] == []
-        return _report_reply()
-
-    app.replies.extend([read_linked, retire_after_page, report_without_retired])
-    assert app.send(conversation, 'The region is EU').status_code == 202
-    final = app.history(conversation, 'succeeded')
-    assert len(final['turns']) == 2 and final['turns'][-1]['investigation_id'] == investigation
     detail = app.client.get(endpoint).json()
-    tombstone, = detail['evidence']
-    assert (tombstone['id'], tombstone['available'], tombstone['unavailable_reason']) == (identifier, False, 'capacity')
-    assert app.client.get(snapshot_endpoint).status_code == 410
-    assert detail['tool_calls'][:2] == origin_calls
-    assert [(call['tool_name'], call['model_turn'], call['call_index']) for call in detail['tool_calls'][2:]] == [
-        ('loki_read_evidence', 1, 0), ('loki_read_evidence', 2, 0),
-    ]
-    assert all(call['result'] == {} for call in detail['tool_calls'])
-    assert saved_payload not in json.dumps(detail) and identifier not in json.dumps(detail['tool_calls'])
-    assert len(loki.calls) == 1 and len(app.calls) == 5 and not app.reply_overflow
+    assert detail['report'] == REPORT and detail['report_available']
+    assert detail['evidence'] == [] and app.client.get(f'{endpoint}/evidence').json()['evidence'] == []
+    assert 'synthetic-native-log-observation' not in json.dumps(detail)
+    selectable = app.client.get('/api/investigations/references').json()['investigations']
+    assert selectable == [{'id': investigation, 'status': 'completed', 'report_id': report_id, 'report': REPORT}]
+
+    app.replies = [app.reply, app.reply]
+    assert app.send(conversation, 'Explain what was known at the time').status_code == 202
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    replay = [item['content'] for item in app.calls[-1]['body']['messages'] if item['role'] == 'tool']
+    assert [json.loads(body) for body in replay] == ([content] if transcript else [])
+    assert app.history(conversation, 'succeeded')['messages'][-1]['content'] == '模型审计回答'
+    target = app.create()
+    assert app.send(target, 'Explain the expressly attached report', reference_ids=[investigation]).status_code == 202
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    referenced, = runtime_items(app.calls[-1]['body'], 'referenced_reports')
+    assert referenced['data'][0]['report'] == REPORT
+    assert not any(item['role'] == 'tool' for item in app.calls[-1]['body']['messages'])
+    assert 'synthetic-native-log-observation' not in json.dumps(app.calls[-1]['body'])
+    assert len(loki.calls) == 1 and len(app.calls) == 4 and not app.reply_overflow
+
+
+@pytest.mark.parametrize('connection', ['same', 'removed', 'changed', 'egress-off'])
+def test_native_history_omits_whole_unavailable_observation_batch(app: Harness, loki, connection):
+    from test_loki_http import LokiFixture
+    from test_recovery_http import ONCE, supervised
+    from test_turn_loki_queries import LOGS, _report_reply
+
+    app.env.update(FAULTLENS_LOKI_URL=loki.url, FAULTLENS_MAX_INPUT_TOKENS='8192',
+                   FAULTLENS_MODEL_CONTEXT_TOKENS='8320', FAULTLENS_MAX_CONTEXT_BYTES='32768')
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation, 'Read observations and a separate local statement')
+    source_id = accepted.json()['user_message_id']
+    arguments = {**LOGS, 'query': '{app="historical-only-query"}'}
+    local = {'message_id': source_id, 'offset': 0}
+    app.replies = [_tool_reply(('observe', 'loki_query_logs', arguments), ('sibling', 'read_context_message', local)),
+                   _tool_reply(('unrelated', 'read_context_message', local)), _report_reply()]
+    assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+    app.history(conversation, 'handed_off')
+    replacement = LokiFixture() if connection == 'changed' else None
+    try:
+        if connection == 'removed':
+            del app.env['FAULTLENS_LOKI_URL']
+        elif replacement is not None:
+            app.env['FAULTLENS_LOKI_URL'] = replacement.url
+        elif connection == 'egress-off':
+            app.env['FAULTLENS_MODEL_ALLOW_EGRESS'] = 'false'
+        assert app.send(conversation, 'Use only currently authorized history').status_code == 202
+        app.replies = [app.reply]
+        assert supervised(app, ONCE + 'worker.main()').wait(timeout=25) == 0, app.log_text()
+        if connection == 'egress-off':
+            assert len(app.calls) == 3
+            assert app.history(conversation, 'failed')['turns'][-1]['error_code'] == 'egress_denied'
+        else:
+            request = app.calls[-1]['body']
+            batches = [item['tool_calls'] for item in request['messages'] if item.get('tool_calls')]
+            assert [[call['function']['name'] for call in batch] for batch in batches] == (
+                [['loki_query_logs', 'read_context_message'], ['read_context_message']]
+                if connection == 'same' else [['read_context_message']]
+            )
+            requested_ids = [call['id'] for batch in batches for call in batch]
+            assert [item['tool_call_id'] for item in request['messages'] if item['role'] == 'tool'] == requested_ids
+            assert ('historical-only-query' in json.dumps(request)) is (connection == 'same')
+            assert 'observation_connection' not in json.dumps(request)
+            assert app.history(conversation, 'succeeded')['messages'][-1]['content'] == '模型审计回答'
+            assert len(app.calls) == 4 and not app.reply_overflow
+        assert len(loki.calls) == 1 and (replacement is None or not replacement.calls)
+    finally:
+        if replacement is not None:
+            replacement.close()

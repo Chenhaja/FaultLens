@@ -12,7 +12,7 @@ from psycopg import Error as PostgresError
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from faultlens.persistence.postgres.turn_gate import observation_selection_matches
+from faultlens.persistence.postgres.turn_gate import lock_live_turn_claim, observation_selection_matches
 from faultlens.tool_pipeline import ToolWalIdentity
 from faultlens.tools.observation import ObservationDenied, ObservationSnapshot, SnapshotWriteFailed
 
@@ -27,7 +27,8 @@ class PostgresTurnObservation:
     turn_id: UUID
     attempt_id: UUID
     worker_run_id: UUID
-    selected_investigation_id: UUID | None
+    selected_investigation_id: UUID | None = None
+    display_independent: bool = False
 
     _thread_state: threading.local = field(default_factory=threading.local, init=False, repr=False, compare=False)
 
@@ -47,43 +48,46 @@ class PostgresTurnObservation:
             yield conn
 
     def check_admission(self, conn: Any) -> None:
-        """Hold the same claim and selection fences through local task admission."""
-        conversation = conn.execute(
-            "SELECT active_investigation_id FROM conversations WHERE id=%s FOR UPDATE",
-            (self.conversation_id,),
-        ).fetchone()
-        if conversation is None:
-            raise ObservationDenied("observation_not_allowed")
-        # Match delivery and cancellation: conversation, Turn/worker, then Investigation.
-        owner = conn.execute(
-            "SELECT t.id FROM turns t JOIN worker_runs w ON w.id=t.worker_run_id "
-            "WHERE t.conversation_id=%s AND t.id=%s AND t.attempt_id=%s AND t.worker_run_id=%s "
-            "AND t.status='running' AND w.exited_at IS NULL AND w.reconciled_at IS NULL "
-            "FOR UPDATE OF t FOR SHARE OF w",
-            (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id),
-        ).fetchone()
-        if owner is None or not observation_selection_matches(
+        """Hold the exact conversation and live Turn claim during admission."""
+        conversation = self._lock_conversation(conn)
+        owner = lock_live_turn_claim(conn, self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id)
+        if owner != "running" or (not self.display_independent and not observation_selection_matches(
             conn, self.conversation_id, conversation["active_investigation_id"], self.selected_investigation_id,
-        ):
+        )):
             raise ObservationDenied("observation_not_allowed")
+
+    def _lock_conversation(self, conn: Any) -> Any:
+        selection = "id" if self.display_independent else "active_investigation_id"
+        row = conn.execute(f"SELECT {selection} FROM conversations WHERE id=%s FOR UPDATE",
+                           (self.conversation_id,)).fetchone()
+        if row is None:
+            raise ObservationDenied("observation_not_allowed")
+        return row
+
+    def prior_evidence_scope(self, conn: Any) -> UUID | None:
+        """Limit only old saved reads/proofs; a mismatch does not revoke the live claim."""
+        selected = self.selected_investigation_id
+        if selected is None or not self.display_independent:
+            return selected  # Legacy admission already checked its selection.
+        # The caller holds the exact live claim and conversation lock. A new
+        # pointer cannot grant access to a different group mid-Turn.
+        row = conn.execute(
+            "SELECT active_investigation_id FROM conversations WHERE id=%s", (self.conversation_id,),
+        ).fetchone()
+        if row is not None and row["active_investigation_id"] == selected and observation_selection_matches(
+            conn, self.conversation_id, selected, selected,
+        ):
+            return selected
+        return None
 
     def check_late_admission(self, conn: Any) -> None:
         """Fence a late synchronous result without reopening analysis admission."""
-        conversation = conn.execute(
-            "SELECT active_investigation_id FROM conversations WHERE id=%s FOR UPDATE",
-            (self.conversation_id,),
-        ).fetchone()
-        if conversation is None:
+        self._lock_conversation(conn)
+        status = lock_live_turn_claim(conn, self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id)
+        if status not in {"running", "cancelling", "cancelled"}:
             raise ObservationDenied("observation_not_allowed")
-        row = conn.execute(
-            "SELECT t.id,t.status,t.attempt_id,t.worker_run_id FROM turns t "
-            "JOIN worker_runs w ON w.id=t.worker_run_id WHERE t.conversation_id=%s AND t.id=%s "
-            "AND t.attempt_id=%s AND t.worker_run_id=%s AND t.status IN ('running','cancelling','cancelled') "
-            "AND w.exited_at IS NULL AND w.reconciled_at IS NULL FOR UPDATE OF t FOR SHARE OF w",
-            (self.conversation_id, self.turn_id, self.attempt_id, self.worker_run_id),
-        ).fetchone()
-        if row is None:
-            raise ObservationDenied("observation_not_allowed")
+        if self.display_independent:
+            return
         if self.selected_investigation_id is None:
             active = conn.execute(
                 "SELECT 1 FROM investigations WHERE conversation_id=%s "
@@ -110,6 +114,18 @@ class PostgresTurnObservation:
                 on_dispatch(conn)
             self._mark_admitted(True)
 
+
+    def accept_live(self, identity: ToolWalIdentity) -> None:
+        """Accept an observation under the live owner without writing a second archive."""
+        try:
+            if (not self._admitted_on_this_thread() or (identity.conversation_id, identity.turn_id, identity.worker_run_id) != (
+                str(self.conversation_id), str(self.turn_id), str(self.worker_run_id),
+            )):
+                raise ObservationDenied("observation_not_allowed")
+            with self.active_transaction():
+                pass
+        finally:
+            self._mark_admitted(False)
 
     def save(self, identity: ToolWalIdentity, snapshot: ObservationSnapshot) -> None:
         if (identity.conversation_id, identity.turn_id, identity.worker_run_id) != (

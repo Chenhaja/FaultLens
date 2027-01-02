@@ -309,7 +309,7 @@ def create_app() -> FastAPI:
         Returns:
             正式消息和处理状态。
         """
-        return conversations.history(request.app.state.pool, conversation_id)
+        return conversations.history(request.app.state.pool, conversation_id, policy)
 
     @app.post("/api/conversations/{conversation_id}/tcp-tls-authorizations", status_code=201)
     def approve_conversation_tcp_tls(

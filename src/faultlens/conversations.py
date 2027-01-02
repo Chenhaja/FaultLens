@@ -14,8 +14,11 @@ from faultlens.investigation_view import canonical_turn_results
 from faultlens.persistence.postgres.reference_reports import (
     CANONICAL_REPORT_JOIN, lock_report_reference_submission, selectable_reports,
 )
+from faultlens.persistence.postgres.tool_progress import PUBLIC_TOOL_STATUS
 from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.realtime import cursor, scope_snapshot
+from faultlens.safety import SensitivePolicy
+from faultlens.tool_pipeline import safe_tool_display_name, safe_tool_input_preview
 
 
 def create_conversation(pool: ConnectionPool[Any], *, include_history_transcript: bool = True) -> dict[str, Any]:
@@ -72,7 +75,7 @@ def list_conversations(pool: ConnectionPool[Any]) -> dict[str, Any]:
     with pool.connection() as conn:
         return {"conversations": conn.execute("SELECT id,created_at FROM conversations ORDER BY created_at,id").fetchall()}
 
-def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
+def history(pool: ConnectionPool[Any], conversation_id: UUID, policy: SensitivePolicy | None = None) -> dict[str, Any]:
     """读取一致快照中的正式消息及安全处理状态。
 
     Args:
@@ -139,13 +142,37 @@ def history(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
         latest_user = next((message["id"] for message in reversed(messages) if message["role"] == "user"), None)
         latest_turn = turns[-1]["id"] if turns else None
         canonical_results = {result["id"]: result for result in canonical_turn_results(conn, conversation_id)}
+        messages_by_id = {message["id"]: message for message in messages}
+        progress_by_turn: dict[UUID, list[dict[str, Any]]] = {}
+        for call in conn.execute(f"""
+            SELECT p.turn_id,p.id,
+                   COALESCE(p.display_name, replace(p.tool_name,'_',' ')) AS display_name,
+                   p.input_preview,{PUBLIC_TOOL_STATUS} AS status
+            FROM tool_progress p JOIN turns t
+              ON t.conversation_id=p.conversation_id AND t.id=p.turn_id AND t.attempt_id=p.attempt_id
+            WHERE p.conversation_id=%s
+            ORDER BY p.turn_id,p.assistant_step_seq,p.call_index
+        """, (conversation_id,)).fetchall():
+            if policy is not None:
+                call["display_name"] = safe_tool_display_name(call["display_name"], policy)
+                call["input_preview"] = safe_tool_input_preview(call["input_preview"], policy)
+            else:
+                call["display_name"] = call["display_name"][:96]
+            progress_by_turn.setdefault(call.pop("turn_id"), []).append(call)
         for turn in turns:
+            turn["tool_progress"] = progress_by_turn.get(turn["id"], [])
             turn["can_retry"] = turn["status"] in {"failed", "interrupted"} and turn["user_message_id"] == latest_user and turn["id"] == latest_turn
             if (result := canonical_results.get(turn["id"])) is not None:
                 # The formal assistant body is already in messages. Keep one
                 # canonical copy and expose the association for continuations.
                 turn["investigation_id"] = result["investigation_id"]
                 turn["result_type"] = result["result_type"]
+                if result["origin"]:
+                    # Keep the origin's historical message DTO. The database
+                    # membership is still exclusively the scoped Turn link.
+                    for key in ("user_message_id", "assistant_message_id"):
+                        if (message := messages_by_id.get(turn[key])) is not None:
+                            message["investigation_id"] = result["investigation_id"]
                 if result["retired_report_id"] is not None:
                     turn["report_id"] = result["retired_report_id"]
                     turn["report_unavailable_reason"] = result["report_unavailable_reason"]
@@ -229,7 +256,18 @@ def cancel_turn(pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID)
         ).fetchone()
         if row is None:
             raise HTTPException(404, "处理轮次不存在")
-        return dict(request_turn_cancel(conn, conversation_id, row))
+        turn = request_turn_cancel(conn, conversation_id, row)
+        return {**turn, "investigation_id": _cancel_view_investigation(conn, conversation_id, turn)}
+
+
+def _cancel_view_investigation(conn: Any, conversation_id: UUID, turn: Any) -> UUID | None:
+    if turn["investigation_id"] is not None or turn["status"] != "handed_off":
+        return turn["investigation_id"]
+    link = conn.execute(
+        "SELECT investigation_id FROM investigation_turns WHERE conversation_id=%s AND turn_id=%s",
+        (conversation_id, turn["id"]),
+    ).fetchone()
+    return link["investigation_id"] if link is not None else None
 
 
 def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
@@ -258,7 +296,8 @@ def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             return {"id": None, "status": None}
         # A handed-off Turn is historical, not the Investigation's execution.
         turn = request_turn_cancel(conn, conversation_id, turn)
-        return {key: turn[key] for key in ("id", "status", "investigation_id")}
+        return {"id": turn["id"], "status": turn["status"],
+                "investigation_id": _cancel_view_investigation(conn, conversation_id, turn)}
 
 
 def retry(pool: ConnectionPool[Any], task: Task[Any, Any, Any], conversation_id: UUID, turn_id: UUID, submission_id: UUID) -> dict[str, Any]:
