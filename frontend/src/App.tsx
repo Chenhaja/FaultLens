@@ -22,7 +22,7 @@ interface Turn {
   user_visible: boolean;
 }
 interface WaitingQuestion { id: string; question: string; missing_information_significance: string }
-interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; can_submit_supplement?: boolean; supplement_turn_id?: string | null; cursor: string }
+interface Conversation { active_investigation?: { id: string; status: string; waiting_question: WaitingQuestion | null } | null; id: string; messages: Message[]; turns: Turn[]; supplements: { user_message_id: string; status: 'pending_supplement' | 'included' | 'not_included'; status_reason: string | null; inclusion_model_round: number | null }[]; cursor: string }
 interface InvestigationReport { coverage: string; certainty: 'conclusive' | 'inconclusive'; conclusion: string; evidence: string[]; alternatives: string[]; gaps: string[]; recommendations: string[]; risks: string[]; recovery_status: string; recovery_judgment?: { criterion_source: string; scope: string; status: 'met' | 'not_met' | 'insufficient'; evidence: string[] } }
 interface InvestigationToolCall { id: string; call_id: string; model_round: number; tool_name: string; status: string; result: Record<string, unknown>; created_at: string; completed_at: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean }
 interface InvestigationResponsiveness { call_id: string; model_round: number; tool_name: string; state: string; rationale: string | null; observation: string | null; next_step: string | null; user_visible: boolean; updated_at: string }
@@ -192,15 +192,12 @@ export default function App() {
   const linkedInvestigationId = selected
     ? conversation?.active_investigation?.id ?? [...(conversation?.turns ?? [])].reverse().find(turn => turn.investigation_id)?.investigation_id ?? null
     : null;
-  const active = (conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false)
-    || (conversation?.supplements.some(receipt => receipt.status === 'pending_supplement') ?? false);
+  const active = conversation?.turns.some(turn => turn.status === 'queued' || turn.status === 'running' || turn.status === 'cancelling') ?? false;
   const currentTurn = [...(conversation?.turns ?? [])].reverse().find(turn => ['queued', 'running', 'cancelling'].includes(turn.status));
-  const supplementTurnId = conversation?.id === selected && conversation?.can_submit_supplement === true
-    && currentTurn?.status === 'running' && currentTurn.id === conversation.supplement_turn_id ? currentTurn.id : null;
+  // Only a saved, unconfirmed historical submission can use the old association.
   const pendingAssociation = pendingSubmission?.metadata?.association;
   const replaysSupplement = pendingAssociation != null && 'supplement_turn_id' in pendingAssociation;
-  const canSend = !!selected && conversation?.id === selected && !loading && !busy
-    && (replaysSupplement || (pendingSubmission ? !active : (supplementTurnId !== null ? referenceIds.length === 0 : !active)));
+  const canSend = !!selected && conversation?.id === selected && !loading && !busy && (!active || replaysSupplement);
   const latestFormalReport = (conversation?.turns ?? []).filter(turn => turn.result_type === 'report').at(-1)?.assistant_message_id;
 
   useEffect(() => {
@@ -585,7 +582,7 @@ export default function App() {
       const previous = pending.current[id];
       const metadata = previous?.metadata ?? {
         reference_ids: referenceIds.slice(),
-        association: supplementTurnId !== null ? { supplement_turn_id: supplementTurnId } : null,
+        association: null,
       };
       const association = associationPayload(metadata.association);
       const digest = await contentDigest(`${submitted}\\0${metadata.reference_ids.slice().sort().join(',')}\\0${JSON.stringify(association)}`);
@@ -831,13 +828,11 @@ export default function App() {
       {!investigationId && <form onSubmit={event => void send(event)} className="composer">
         <label htmlFor="message">消息</label>
         {referenceCandidates.length > 0 && <label htmlFor="investigation-references">引用已完成调查报告（可多选，不会重跑或读取底层材料）</label>}
-        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={pendingSubmission?.metadata?.reference_ids ?? referenceIds} disabled={busy || (active && supplementTurnId === null) || loading || !!pendingSubmission?.metadata} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
+        {referenceCandidates.length > 0 && <select id="investigation-references" multiple value={pendingSubmission?.metadata?.reference_ids ?? referenceIds} disabled={busy || active || loading || !!pendingSubmission?.metadata} onChange={event => setReferenceIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}>{referenceCandidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.status} · {candidate.report_id.slice(0, 8)} · {referenceLabel(candidate.report)}</option>)}</select>}
         <textarea id="message" ref={input} value={draft} disabled={!selected || busy} rows={3}
           placeholder={selected ? '描述你的问题，请勿输入密钥或凭证' : '请先新建或选择会话'}
           onChange={event => { if (selected) setDrafts(current => ({ ...current, [selected]: event.target.value })); }} />
-        <div className="composer-actions"><span>{supplementTurnId !== null && !pendingSubmission
-          ? (referenceIds.length ? '清除报告引用后可发送本轮调查补充' : '可向本轮调查发送补充')
-          : active ? '当前消息仍在处理中' : '完整回答保存后可刷新读取；本页不会自动重发'}</span>
+        <div className="composer-actions"><span>{active ? '当前消息仍在处理中' : '完整回答保存后可刷新读取；本页不会自动重发'}</span>
           {active && <button type="button" disabled={busy || conversation?.turns.some(turn => turn.status === 'cancelling')} onClick={() => void act('cancel')}>取消处理</button>}
           <button type="submit" disabled={!draft.trim() || !canSend}>发送</button>
         </div>

@@ -81,6 +81,7 @@ def run_conversation_handoff(app: Harness, env: dict[str, str], cli: Path, confi
     followup = "从 14:00 开始出现超时。"
     report = "用户反馈 14:00 起出现超时，现有信息不足以确定原因。\n建议核对该时段的队列等待时间。"
     read_call_id = "browser-read-original"
+    release_file = app.tmp / "release-clarification-turn"
 
     def read_original(request: dict[str, Any]) -> dict[str, Any]:
         assert request["messages"][-3:] == [
@@ -94,6 +95,10 @@ def run_conversation_handoff(app: Harness, env: dict[str, str], cli: Path, confi
         response = app.client.get(f"/api/investigations/{investigation_id}")
         response.raise_for_status()
         message_id = response.json()["source_message_id"]
+        deadline = time.monotonic() + 25
+        while not release_file.exists() and time.monotonic() < deadline:
+            threading.Event().wait(0.05)
+        assert release_file.exists(), "Browser did not verify the accepted input before the reply"
         return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
             "id": read_call_id, "type": "function", "function": {"name": "read_context_message", "arguments": json.dumps({
                 "message_id": message_id, "offset": 0,
@@ -112,7 +117,8 @@ def run_conversation_handoff(app: Harness, env: dict[str, str], cli: Path, confi
     ]
     subprocess.run(["node", str(cli), "test", "--config", str(config),
                     "--grep", "自然语言问题可交接调查并阅读正式报告后返回会话$"],
-                   cwd=ROOT / "frontend", env=env, check=True, timeout=120)
+                   cwd=ROOT / "frontend", env=dict(env, FAULTLENS_BROWSER_RELEASE_FILE=str(release_file)),
+                   check=True, timeout=120)
     assert len(app.calls) == calls_before + 3 and not app.reply_overflow, (
         f"会话调查交接与续接应恰好调用模型替身 3 次，实际 {len(app.calls) - calls_before} 次"
     )
@@ -187,6 +193,9 @@ def run() -> None:
             context_only = os.environ.get("FAULTLENS_BROWSER_CONTEXT_ONLY") == "1"
             shared_composer_only = os.environ.get("FAULTLENS_BROWSER_SHARED_COMPOSER_ONLY") == "1"
             app.env["FAULTLENS_MAX_RESPONSE_BYTES"] = "262144"
+            # Handoff browser checks hold a single model response until after refresh.
+            if not context_only:
+                app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "30"
             app.env["FAULTLENS_MAX_INPUT_TOKENS"] = "1800" if context_only else "8192"
             app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"] = "2400" if context_only else "8320"
             app.env["FAULTLENS_MAX_CONTEXT_BYTES"] = "100000" if context_only else "32768"
@@ -236,7 +245,7 @@ def run() -> None:
                 return
             if ui_only:
                 subprocess.run(["node", str(cli), "test", "--config", str(config),
-                                "--grep", "持久纳入回执|历史调查问题|旧问题回答可显式重传|旧版未确认提交|取消调查显示取消进度"],
+                                "--grep", "持久纳入回执|运行中的轮次忽略|旧版补充丢失回执|历史调查问题|旧问题回答可显式重传|旧版未确认提交|取消调查显示取消进度"],
                                cwd=ROOT / "frontend", env=env, check=True, timeout=120)
                 assert not app.calls, "Mocked UI checks must not call the model"
                 return
