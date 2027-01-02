@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app, runtime_items
 
 
@@ -73,9 +74,7 @@ def start(app: Harness, limit: int = 8192) -> None:
 
 
 def create(app: Harness, question: str = "Check TCP only after explicit authorization") -> str:
-    response = app.client.post("/api/investigations", json={"question": question, "submission_id": str(uuid4())})
-    assert response.status_code == 202, response.text
-    return response.json()["id"]
+    return seed_legacy_independent_job(app, question)
 
 
 def drain(app: Harness, code: str = "") -> None:

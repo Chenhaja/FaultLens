@@ -9,12 +9,12 @@ import textwrap
 import threading
 import time
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
 from faultlens import http_health
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 
 
@@ -81,9 +81,7 @@ def test_worker_injects_deployment_credential_only_to_approved_https_target(
     )
     try:
         app.start()
-        created = app.client.post("/api/investigations", json={"question": "Check approved readiness", "submission_id": str(uuid4())})
-        assert created.status_code == 202, created.text
-        investigation_id = created.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "Check approved readiness")
         approved = app.client.post(f"/api/investigations/{investigation_id}/http-health-authorizations", json={
             "purpose": "Verify readiness", "safety_confirmed": True, "method": "GET",
             "scheme": "https", "host": "credential-service.test", "port": port,

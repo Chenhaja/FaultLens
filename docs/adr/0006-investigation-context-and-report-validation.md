@@ -42,4 +42,11 @@ status: accepted
 
 相比每次重放全部原文与工具载荷，分层上下文减少模型输入占用，但摘要可能遗漏细节，因此保留问题锚点、来源引用和按需读取原文的能力。相比程序预先筛选相关背景或生成逐工具摘要，Agent 负责上下文归纳与业务分析，程序只负责输入容量、材料导航和机械一致性。
 
+## Issue #64 当前重构补充（2026-12-28）
+
+- 当前 Turn 的 `messages` 由 Harness 在内存中维护；checkpoint 仅在恢复时读取，Turn 执行前可生成压缩快照。Context Manager 只组织模型可见请求上下文、token 预算、压缩、摘要和引用化，不负责用户 Investigation 时间线、Turn 展示或持久化 Harness 状态。
+- 生产调查不再以 `submit_report` JSON 作为新路径的最终交付协议。第 30 个 `model_turn` 关闭工具并请求正文；`max_output_tokens` 仍是硬限制，报告结构、证据、未知、影响、范围、替代解释、缺口、风险和下一步由 system prompt 软约束。已有结构化报告校验和历史读取可保留兼容，RCAE​​val 继续使用自身合同。
+- 报告结果的最小交付校验只判断模型协议完整、assistant 正文为非空文本、没有在 `tools=[]` 时返回工具调用，以及是否触发一次无工具 handoff 补偿；不恢复 `certainty`、`coverage` 等生产 JSON 字段的机械门禁，不由程序评价诊断语义质量。
+
+本节补充当前重构合同，不代表正文提示词或模型遵循率已验收。
 近期原文窗口大小、模型输入保护阈值、单次读取片段大小及续读游标格式在实施时结合模型窗口和工具规模确定；不提前冻结全部提示词，不建设通用知识库/RAG，也不恢复通用调查总预算。研究依据见[Claude Code 上下文压缩与 FaultLens 调查上下文](../research/claude-code-context-compaction-and-investigation-context.md)；Claude Code 与 Anthropic API 文档只提供参考，不代表 FaultLens 已实现同样机制，或 Claude Code 使用同一内部协议。
