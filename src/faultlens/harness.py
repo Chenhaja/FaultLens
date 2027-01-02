@@ -47,8 +47,13 @@ async def run_turn(turn: TurnInput) -> AgentRunResult:
         turn.run.messages.append({"role": "assistant", "content": result.assistant_content})
     try:
         await turn.deliver(turn.run.messages, result)
-    except Exception:
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_delivery_failed")
+    except Exception as exc:
+        import logging
+        logging.getLogger("faultlens.harness").exception("Turn delivery failed", exc_info=exc)
+        return AgentRunResult(
+            AgentRunStatus.FAILED, error_code="turn_delivery_failed",
+            model_turn=result.model_turn,
+        )
     return result
 
 
@@ -118,6 +123,11 @@ async def recover_turn(
         turn.run.messages.append({"role": "assistant", "content": result.assistant_content})
     try:
         await turn.deliver(turn.run.messages, result)
-    except Exception:
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_delivery_failed")
+    except Exception as exc:
+        import logging
+        logging.getLogger("faultlens.harness").exception("Turn delivery failed", exc_info=exc)
+        return AgentRunResult(
+            AgentRunStatus.FAILED, error_code="turn_delivery_failed",
+            model_turn=result.model_turn,
+        )
     return result

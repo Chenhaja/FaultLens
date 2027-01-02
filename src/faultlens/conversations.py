@@ -122,6 +122,43 @@ def _check_gate(conn: Any, conversation_id: UUID) -> None:
         raise HTTPException(409, "会话已有活动处理")
 
 
+def cancel_turn(pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID) -> dict[str, Any]:
+    """Cancel exactly one current Turn without changing its Investigation.
+
+    The conversation row serializes cancellation against admission.  A queued
+    Turn can be terminal immediately; a running Turn first becomes
+    ``cancelling`` so its worker can stop the local model call and fence any
+    late commit with its attempt and worker identity.
+    """
+    with pool.connection() as conn:
+        if conn.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,)).fetchone() is None:
+            raise HTTPException(404, "会话不存在")
+        row = conn.execute(
+            "SELECT id,status,investigation_id,attempt_id,worker_run_id FROM turns "
+            "WHERE id=%s AND conversation_id=%s FOR UPDATE", (turn_id, conversation_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "处理轮次不存在")
+        if row["status"] == "queued":
+            updated = conn.execute(
+                "UPDATE turns SET status='cancelled' WHERE id=%s AND conversation_id=%s "
+                "AND status='queued' AND attempt_id IS NULL AND worker_run_id IS NULL "
+                "RETURNING id,status,investigation_id,attempt_id,worker_run_id",
+                (turn_id, conversation_id),
+            ).fetchone()
+            if updated is not None:
+                row = updated
+        elif row["status"] == "running":
+            updated = conn.execute(
+                "UPDATE turns SET status='cancelling' WHERE id=%s AND conversation_id=%s "
+                "AND status='running' RETURNING id,status,investigation_id,attempt_id,worker_run_id",
+                (turn_id, conversation_id),
+            ).fetchone()
+            if updated is not None:
+                row = updated
+        return dict(row)
+
+
 def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
     """在共同门禁内接受取消，排队处理直接停止，在途处理等待执行者确认。
 
@@ -146,14 +183,9 @@ def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
             status = "cancelled" if turn["status"] == "queued" else "cancelling"
             conn.execute("UPDATE turns SET status=%s WHERE id=%s", (status, turn["id"]))
             turn["status"] = status
-        elif turn["status"] == "handed_off" and turn["investigation_id"] is not None:
-            investigation = conn.execute("SELECT id,status FROM investigations WHERE id=%s FOR UPDATE", (turn["investigation_id"],)).fetchone()
-            if investigation is not None and investigation["status"] in {"queued", "running"}:
-                status = "cancelled" if investigation["status"] == "queued" else "cancelling"
-                conn.execute("UPDATE investigations SET status=%s WHERE id=%s", (status, investigation["id"]))
-                investigation["status"] = status
-            if investigation is not None:
-                return {"id": turn["id"], "status": investigation["status"], "investigation_id": investigation["id"]}
+        # A handed-off Turn is historical.  Cancelling the conversation
+        # operation must never implicitly cancel its Investigation; callers
+        # use the Investigation endpoint for that independent operation.
         return dict(turn)
 
 
