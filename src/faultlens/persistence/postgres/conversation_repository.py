@@ -101,13 +101,14 @@ class PostgresConversationRepository:
 
 
 def _running_investigation(conn: Any, conversation_id: UUID) -> dict[str, Any] | None:
-    return conn.execute(
+    row = conn.execute(
         "SELECT i.id,i.source_message_id FROM conversations c JOIN investigations i "
         "ON i.id=c.active_investigation_id AND i.conversation_id=c.id "
         "WHERE c.id=%s AND i.status='running' AND i.job_id IS NULL "
         "AND EXISTS (SELECT 1 FROM investigation_turns it WHERE it.conversation_id=c.id "
         "AND it.investigation_id=i.id AND it.turn_id=i.source_turn_id)", (conversation_id,),
     ).fetchone()
+    return dict(row) if row is not None else None
 
 
 def running_investigation_context(pool: ConnectionPool[Any], conversation_id: UUID) -> UUID | None:

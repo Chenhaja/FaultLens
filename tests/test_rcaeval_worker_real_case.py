@@ -76,7 +76,7 @@ def test_worker_reads_frozen_blind_case_and_persists_official_prediction(app: Ha
     app.start()
     investigation_id = seed_legacy_independent_job(app, "请检查匿名开发案例的运行遥测。")
     app.env["FAULTLENS_RCAEVAL_INVESTIGATION"] = investigation_id
-    app.worker()
+    app.worker("from faultlens.rcaeval_worker import main; main()")
 
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:

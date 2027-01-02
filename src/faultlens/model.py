@@ -319,12 +319,18 @@ def _assemble_stream(
         if not done:
             raise _invalid_response("sse_framing")
         if finish in ("length", "max_tokens") and not tool_calls and message.get("role") == "assistant":
-            # The cap may be exhausted before visible prose starts (e.g. on
-            # reasoning). Classify the truncation without returning any text.
-            validate_response({**result, "choices": [{"finish_reason": finish, "message": message}]},
-                              allow_truncated=True)
-            raise _invalid_response("truncated_prose")
-        if finish not in {"stop", "tool_calls"}:
+            # A truncated prose response is only a valid result for callers that
+            # explicitly opted into it.  ReAct callers can then apply their own
+            # convergence/handoff policy to the returned finish reason.
+            if not allow_truncated:
+                # The cap may be exhausted before visible prose starts (e.g. on
+                # reasoning). Classify the truncation without returning any text.
+                validate_response({**result, "choices": [{"finish_reason": finish, "message": message}]},
+                                  allow_truncated=True)
+                raise _invalid_response("truncated_prose")
+        if finish not in {"stop", "tool_calls"} and not (
+            allow_truncated and finish in {"length", "max_tokens"} and not tool_calls
+        ):
             raise _invalid_response("finish_reason")
         if finish == "tool_calls":
             if not tool_calls or sorted(tool_calls) != list(range(len(tool_calls))):

@@ -4,6 +4,8 @@ status: accepted
 
 # 分离持久会话原文与调查模型上下文并限定报告校验职责
 
+> 后续生产会话上下文、压缩和材料留存以 [ADR 0007](0007-session-and-turn-execution.md) 为准；不再使用调查锚点、证据引用卡或执行 checkpoint。本 ADR 的正文最小交付校验及独立评测边界不因这次更新改变。
+
 首期调查默认承接完整会话的语义连续性，不由前置程序筛掉所谓“相关背景”，但不把全部历史工具载荷反复放入模型输入。完整会话原文、完整模型响应、工具执行记录及合规证据快照持续持久保存；模型输入使用调查问题锚点、近期原文、较早历史摘要和材料引用，压缩不改写或替换持久原文。
 
 依据为[调查上下文与报告校验修正如何形成最小执行合同的最终决议](https://github.com/Chenhaja/FaultLens/issues/16#issuecomment-7413745691)，普通会话压缩归属及报告必要内容检查的补充口径见[普通会话执行与模型接入的设计收口](https://github.com/Chenhaja/FaultLens/issues/17#issuecomment-7429980702)。本决议补充 [ADR 0002](0002-durable-investigation-execution.md) 的执行协议与 [ADR 0004](0004-investigation-supplement-boundary.md) 的输入和交付边界，不替代它们，也不代表产品行为或诊断质量已验证。

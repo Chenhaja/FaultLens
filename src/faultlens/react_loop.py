@@ -14,6 +14,7 @@ from faultlens.tool_pipeline import (
     ToolBatchIdentity,
     ToolCall,
     ToolContextFactory,
+    ToolCallHooks,
     ToolWalIdentity,
     ToolWalRecorder,
     encode_tool_result,
@@ -134,6 +135,9 @@ class AgentRunInput:
     execution_mode: Callable[[str], ExecutionMode] | None = None
     tool_concurrency: int = 4
     before_tool_batch: Callable[[int, list[dict[str, Any]]], Awaitable[None]] | None = None
+    tool_hooks: ToolCallHooks | Callable[[ToolCall], ToolCallHooks | None] | None = None
+    before_tool_progress: Callable[[int, list[ToolCall]], None] | None = None
+    after_tool_progress: Callable[[int, list[ToolCall]], None] | None = None
     non_investigative_tools: frozenset[str] = frozenset()
     after_batch: AfterBatch | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
@@ -234,20 +238,27 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                 runtime.messages.append({"content": None, **message, "tool_calls": history_calls})
                 if runtime.before_tool_batch is not None:
                     await runtime.before_tool_batch(model_turn, runtime.messages)
+                if runtime.before_tool_progress is not None:
+                    runtime.before_tool_progress(model_turn, calls)
                 batch = await execute_batch(
                     calls, run_tool, runner=run_tool,
                     concurrency_limit=runtime.tool_concurrency,
                     context_factory=runtime.tool_context_factory,
+                    hooks=runtime.tool_hooks,
                     wal=runtime.tool_wal, wal_identity=identity,
                     assistant_content=message.get("content"),
                 )
-                if any(call.state is CallState.FAILED for call in batch.calls):
-                    return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
+                batch_failed = any(call.state is CallState.FAILED for call in batch.calls)
                 for call in batch.calls:
                     tool_message = {"role": "tool", "tool_call_id": call.call_id, "content": encode_tool_result(call.result)}
                     if runtime.stage_temporary_result is not None and (pending := temporary.pop(call.call_id, None)) is not None:
                         runtime.stage_temporary_result(tool_message, pending)
                     runtime.messages.append(tool_message)
+                notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
+                if runtime.after_tool_progress is not None:
+                    runtime.after_tool_progress(model_turn, list(batch.calls))
+                if batch_failed:
+                    return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
                 handoff = None
                 for call in batch.calls:
                     if call.name == "ask_user":
@@ -264,6 +275,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                         handoff = run_result(AgentRunStatus.HANDOFF, report=question, question_receipt=dict(receipt))
                         break
                 notify_after_batch(runtime.after_batch, ToolBatchIdentity(runtime.conversation_id, runtime.turn_id, model_turn), batch)
+                if runtime.after_tool_progress is not None:
+                    runtime.after_tool_progress(model_turn, list(batch.calls))
                 if handoff is not None:
                     return handoff
                 has_investigation_material |= any(call.name not in runtime.non_investigative_tools for call in batch.calls)

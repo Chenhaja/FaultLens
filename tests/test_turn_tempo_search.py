@@ -371,7 +371,7 @@ def _claimed_search(pool, complete, *, conversation_id=None, worker_id=None, aft
     values = dict(
         dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(),
         sensitive_fields=(), sensitive_patterns=(), model_name="fixture-model", thinking="disabled",
-        max_output_tokens=128, max_input_tokens=8192, token_reserve=0,
+        max_output_tokens=128, max_context=65_536, max_input_tokens=8192, token_reserve=0,
         token_counter=SimpleNamespace(estimate=lambda _: 100),
         tempo_url=None, tempo_username=None, tempo_password=None, tempo_bearer_token=None,
         tempo_timeout=1, tempo_max_response=2048, tempo_max_traces=2,

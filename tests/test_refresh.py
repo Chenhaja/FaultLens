@@ -20,7 +20,6 @@ import psycopg
 from psycopg.rows import dict_row
 import pytest
 
-from faultlens.topology import query_observations
 from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, ROOT
 from test_topology import trace_payload
@@ -350,10 +349,6 @@ def test_scheduled_cli_runs_same_collection_and_emits_visible_result(refresh_app
     assert history[0]["trigger"] == "scheduled" and history[0]["result"] == result
     assert read_rows(app, "investigations") == []
 
-def tool_reply(calls: list[tuple[str, str, dict[str, Any]]]) -> Any:
-    return {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None,
-        "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}} for call_id, name, arguments in calls]}}]}
-
 
 def test_case_parquet_drives_normal_refresh_to_warm_artifact(refresh_app: Any, tmp_path: Any) -> None:
     import pyarrow as pa
@@ -516,160 +511,3 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
                for message in app.calls[-1]["body"]["messages"])
     assert source_id not in json.dumps(app.calls[-1]["body"]["messages"])
     assert artifact["provenance"]["source_case_id"] == source_id
-
-
-def start_gated_worker_refresh(app: Harness) -> tuple[str, threading.Event]:
-    first_reply = app.replies[0]
-    model_ready, release_reply = threading.Event(), threading.Event()
-
-    def wait_for_gate(_: dict[str, Any]) -> Any:
-        model_ready.set()
-        assert release_reply.wait(10)
-        return first_reply
-
-    app.replies[0] = wait_for_gate
-    app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "15"
-    app.start(worker=True)
-    investigation_id = seed_legacy_independent_job(app, "check checkout")
-    assert model_ready.wait(30), app.log_text()
-    return investigation_id, release_reply
-
-
-@pytest.mark.parametrize("callee", ["database", "checkout"], ids=["inter-service", "same-service"])
-def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(refresh_app: Any, callee: str) -> None:
-    app, telemetry = refresh_app
-    telemetry.failed.add("loki")
-    telemetry.callee = callee
-    app.replies = [tool_reply([
-        ("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
-        ("series", "prometheus_discover", {"operation": "series", "match": ['{service_name="checkout"}'], "start": request_body()["start"], "end": request_body()["end"]}),
-        ("logs", "loki_query_logs", {"query": '{service_name="checkout"}', "start": request_body()["start"], "end": request_body()["end"], "limit": 3}),
-    ]), tool_reply([("report", "submit_report", {"coverage": "partial", "certainty": "inconclusive", "conclusion": "Need more evidence", "evidence": [], "alternatives": ["unknown"], "gaps": ["Loki unavailable"], "recommendations": ["review"], "risks": ["sampling"], "recovery_status": "unknown"})])]
-    identifier, release_reply = start_gated_worker_refresh(app)
-    # Delay only this derived write at the database boundary, without holding
-    # the investigation/report lock or replacing any Worker/pipeline code.
-    operation_key = json.dumps([[1, "trace"], [1, "series"], [1, "logs"]])
-    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as gate:
-        gate.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (identifier + ":" + operation_key,))
-        release_reply.set()
-        acquisition_deadline = time.monotonic() + 5
-        while len(telemetry.calls) < 3 and time.monotonic() < acquisition_deadline:
-            threading.Event().wait(.05)
-        assert len(telemetry.calls) == 3, app.log_text()
-        report_deadline = time.monotonic() + 5
-        while time.monotonic() < report_deadline:
-            detail = app.client.get(f"/api/investigations/{identifier}").json()
-            if detail["status"] in {"completed_inconclusive", "failed"}:
-                break
-            threading.Event().wait(.05)
-        assert detail["status"] == "completed_inconclusive", "Derived refresh blocked the next model round or report"
-        assert app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json() == {"refreshes": []}
-        prompt_tools = [item for item in app.calls[1]["body"]["messages"] if item["role"] == "tool"]
-        assert [item["tool_call_id"] for item in prompt_tools] == ["trace", "series", "logs"]
-        results = [json.loads(item["content"]) for item in prompt_tools]
-        assert [result["status"] for result in results] == ["success", "success", "failed"]
-        assert results[2] == {"status": "failed", "error_code": "loki_http_error",
-                              "evidence_ids": [], "requeried": False}
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        history = app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json()["refreshes"]
-        if history:
-            break
-        threading.Event().wait(.05)
-    runs = read_rows(app, "service_mapping_refreshes")
-    assert len(runs) == 1, runs
-    assert runs[0]["trigger"] == "investigation" and runs[0]["status"] == "partial", str(runs[0]) + app.log_text()
-    assert runs[0]["scope"] is None  # Do not invent an environment from the question/query.
-    history = app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json()["refreshes"]
-    assert len(history) == 1 and history[0]["id"] == str(runs[0]["id"])
-    assert history[0]["scope"] is None and history[0]["target"] is None
-    assert app.client.get("/api/topology/refreshes", params={"investigation_id": str(uuid4())}).json() == {"refreshes": []}
-    assert {source["status"] for source in runs[0]["result"]["sources"].values()} == {"succeeded", "failed"}
-    assert "loki_http_error" in {source["error"] for source in runs[0]["result"]["sources"].values()}
-    assert len(telemetry.calls) == 3  # No repeat collection for refresh.
-    assert {call[0] for call in telemetry.calls} == {"/api/traces/trace-1", "/api/v1/series", "/loki/api/v1/query_range"}
-    assert len(read_rows(app, "topology_observations")) == 1
-    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
-        observation, = query_observations(conn, connection_id=telemetry.url, scope=None)
-        assert query_observations(conn, connection_id=telemetry.url, scope="production") == []
-    tempo_snapshot, = (item for item in detail["evidence"] if item["source"] == "tempo")
-    assert tempo_snapshot["target"] == "trace:trace-1"
-    assert str(observation["investigation_id"]) == identifier
-    assert str(observation["evidence_id"]) == tempo_snapshot["id"]
-    assert observation["evidence_available"] is True
-    assert observation["connection_id"] == telemetry.url and observation["scope"] is None
-    assert observation["source"] == "tempo" and observation["trigger"] == "investigation"
-    assert observation["trace_id"] == "trace-1" and observation["absence"] == "unknown"
-    assert "sampled_trace_not_complete_topology" in observation["limitations"]
-    if callee == "checkout":
-        assert observation["edges"] == []
-    else:
-        assert observation["edges"] == [{"caller": "checkout", "callee": callee, "trace_id": "trace-1",
-                                         "caller_span_id": "root", "callee_span_id": "child"}]
-    evidence = read_rows(app, "topology_refresh_evidence")
-    assert {row["source"] for row in evidence} == {"tempo", "prometheus"}
-    assert all(row["investigation_evidence_id"] for row in evidence)
-    assert {row["connection_id"] for row in evidence} == {telemetry.url}
-    assert {str(row["investigation_evidence_id"]) for row in evidence} == {
-        item["id"] for item in detail["evidence"] if item["source"] in {"tempo", "prometheus"}
-    }
-    assert len(app.calls) == 2 and not app.reply_overflow
-
-
-@pytest.mark.parametrize("gate_outcome", ["write_failure", "cancelled", "stale_owner"])
-def test_worker_refresh_is_best_effort_and_rechecks_batch_owner(refresh_app: Any, gate_outcome: str) -> None:
-    app, telemetry = refresh_app
-    next_model, release_model = threading.Event(), threading.Event()
-    failure_text = "SYNTHETIC-REFRESH-ERROR-DO-NOT-LOG"
-
-    def final_reply(_: dict[str, Any]) -> Any:
-        next_model.set()
-        release_model.wait(10)
-        return tool_reply([("report", "submit_report", {
-            "coverage": "trace", "certainty": "inconclusive", "conclusion": "Need more evidence",
-            "evidence": [], "alternatives": ["unknown"], "gaps": ["more samples"], "recommendations": ["review"],
-            "risks": ["sampling"], "recovery_status": "unknown",
-        })])
-
-    app.replies = [tool_reply([("trace", "tempo_read_trace", {"trace_id": "trace-1"})]), final_reply]
-    identifier, release_reply = start_gated_worker_refresh(app)
-    operation_key = json.dumps([[1, "trace"]])
-    try:
-        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as gate:
-            if gate_outcome == "write_failure":
-                # Fail the derived write at the DB boundary, not the committed tool batch.
-                gate.execute(f"""CREATE FUNCTION fail_derived_write() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN RAISE EXCEPTION '{failure_text}'; END $$""")
-                gate.execute("""CREATE TRIGGER fail_derived_write BEFORE INSERT ON service_mapping_refreshes
-                    FOR EACH ROW EXECUTE FUNCTION fail_derived_write()""")
-                gate.commit()
-            gate.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (identifier + ":" + operation_key,))
-            release_reply.set()
-            assert next_model.wait(5), "Derived refresh blocked use of the saved batch"
-            if gate_outcome == "cancelled":
-                response = app.client.post(f"/api/investigations/{identifier}/cancel")
-                assert response.status_code == 202 and response.json()["status"] == "cancelling"
-            elif gate_outcome == "stale_owner":
-                # Inject different current ownership while the old job's derived
-                # write is stopped. Do not change or run the recovery workflow.
-                with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-                    conn.execute("UPDATE investigations SET worker_run_id=NULL WHERE id=%s", (identifier,))
-    finally:
-        release_model.set()
-    if gate_outcome == "write_failure":
-        assert app.independent_detail(identifier)["status"] == "completed_inconclusive"
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        failure_logs = [json.loads(line) for line in app.log_text().splitlines()
-                        if '"background_topology_refresh_failed"' in line]
-        if failure_logs:
-            break
-        threading.Event().wait(.05)
-    assert len(failure_logs) == 1
-    assert {k: failure_logs[0][k] for k in ("investigation_id", "model_round", "error_code")} == {
-        "investigation_id": identifier, "model_round": 1, "error_code": "refresh_failed",
-    }
-    assert failure_text not in app.log_text()
-    assert app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json() == {"refreshes": []}
-    assert read_rows(app, "topology_refresh_evidence") == []
-    assert len(telemetry.calls) == 1 and len(app.calls) == 2 and not app.reply_overflow

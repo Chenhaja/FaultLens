@@ -93,7 +93,7 @@ def refresh_turn_batch(dsn: str, retention: int, batch: TurnTopologyBatch) -> No
     observations: list[tuple[Acquisition, DerivedObservation]] = []
     for acquisition in batch.acquisitions:
         row = rows.get(acquisition.evidence_id)
-        if not _matches(acquisition, row):
+        if row is None or not _matches(acquisition, row):
             continue
         try:
             observation = derive(acquisition, row)
@@ -119,9 +119,14 @@ def refresh_turn_batch(dsn: str, retention: int, batch: TurnTopologyBatch) -> No
         # Refuse a concurrently changed row as well as expired/tombstoned evidence.
         # xmin is an equality check across this one bounded operation, not a durable identity.
         live = _evidence(conn, batch, retention, values=False)
-        observations = [(item, derived) for item, derived in observations
-                        if _matches(item, live.get(item.evidence_id))
-                        and live[item.evidence_id]["revision"] == rows[item.evidence_id]["revision"]]
+        current_observations: list[tuple[Acquisition, DerivedObservation]] = []
+        for item, derived in observations:
+            live_row = live.get(item.evidence_id)
+            original_row = rows.get(item.evidence_id)
+            if (live_row is not None and original_row is not None and _matches(item, live_row)
+                    and live_row["revision"] == original_row["revision"]):
+                current_observations.append((item, derived))
+        observations = current_observations
         if not observations:
             return
         batch_id = conn.execute("""

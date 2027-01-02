@@ -12,6 +12,8 @@ from faultlens.tool_pipeline import (
     CallState,
     ExecutionMode,
     ToolCall,
+    ToolCallHooks,
+    ToolHookDecision,
     ToolWalEventKind,
     ToolWalIdentity,
     execute_batch,
@@ -20,6 +22,64 @@ from faultlens.tool_pipeline import (
     validate_arguments,
 )
 from faultlens.tool_registry import AgentTool, ToolRegistry, ToolSet
+
+
+def test_per_call_hook_can_intercept_without_invoking_executor_and_after_hook_observes():
+    seen = []
+    invoked = []
+
+    async def execute(call):
+        invoked.append(call.call_id)
+        return {"status": "success"}
+
+    def hook_for(call):
+        return ToolCallHooks(
+            before=(lambda current: ToolHookDecision.intercept({"status": "denied", "error_code": "policy"})
+                    if current.call_id == "blocked" else None),
+            after=lambda current: seen.append((current.call_id, current.state, current.result)),
+        )
+
+    result = asyncio.run(execute_batch(
+        [ToolCall("blocked", "lookup", {}), ToolCall("allowed", "lookup", {})], execute, hooks=hook_for,
+    ))
+    assert invoked == ["allowed"]
+    assert result.calls[0].result == {"status": "denied", "error_code": "policy"}
+    assert result.calls[0].state is CallState.COMPLETED
+    assert [item[0] for item in seen] == ["blocked", "allowed"]
+
+
+def test_per_call_hook_failure_is_distinct_and_does_not_run_tool():
+    invoked = []
+
+    async def execute(call):
+        invoked.append(call.call_id)
+        return "unexpected"
+
+    def before(call):
+        raise RuntimeError("private hook detail")
+
+    result = asyncio.run(execute_batch(
+        [ToolCall("call", "lookup", {})], execute, hooks=ToolCallHooks(before=before),
+    ))
+    assert invoked == []
+    assert result.calls[0].state is CallState.FAILED
+    assert result.calls[0].result == {"status": "failed", "error_code": "hook_failed"}
+
+
+def test_after_hook_failure_preserves_tool_result(caplog):
+    async def execute(call):
+        return {"status": "success", "value": 1}
+
+    def after(call):
+        raise RuntimeError("private observer detail")
+
+    result = asyncio.run(execute_batch(
+        [ToolCall("call", "lookup", {})], execute, hooks=ToolCallHooks(after=after),
+    ))
+    assert result.calls[0].result == {"status": "success", "value": 1}
+    assert result.calls[0].state is CallState.COMPLETED
+    assert "private observer detail" not in caplog.text
+    assert "tool after-hook failed" in caplog.text
 
 
 def test_bound_selection_denies_unbound_protected_calls_even_if_registered_and_in_scope():

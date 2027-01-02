@@ -68,7 +68,7 @@ def _claimed_turn(pool, complete, *, conversation_id=None, **overrides):
     values = dict(
         dsn="dbname=fixture", auth_password="", model_key="", sensitive_secrets=(), sensitive_fields=(),
         sensitive_patterns=(), model_name="fixture-model", thinking="disabled", max_output_tokens=128,
-        max_input_tokens=8192, token_reserve=0, token_counter=SimpleNamespace(estimate=lambda _: 100),
+        max_context=65_536, max_input_tokens=8192, token_reserve=0, token_counter=SimpleNamespace(estimate=lambda _: 100),
         tempo_url=None, prometheus_url=None, loki_url=None, loki_username=None, loki_password=None,
         loki_bearer_token=None, loki_timeout=1, loki_max_response=2048, loki_max_entries=2,
         loki_max_points=10, allow_egress=True, allow_insecure_monitoring_http=False,

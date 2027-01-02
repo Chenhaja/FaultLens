@@ -53,6 +53,8 @@ class RecoveryFrontier:
     proof_id: UUID | None = None
     selected_investigation_id: UUID | None = None
     sensitive_processed: bool = False
+    session_turn_id: UUID | None = None
+    prior_batch_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
