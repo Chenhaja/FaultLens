@@ -19,6 +19,7 @@ from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
 from faultlens.persistence.postgres.turn_evidence_retention import lock_turn_evidence_availability
 from faultlens.prometheus import PrometheusQuery
 from faultlens.prompt import request_context_message
+from faultlens.persistence.postgres.turn_gate import observation_selection_matches
 from faultlens.recovery import (
     RecoveryCall, RecoveryClaim, RecoveryFenceLost, RecoveryFrontier, RecoveryRefused, RecoverySnapshot, ToolReceipt,
     encode_result,
@@ -105,24 +106,6 @@ def _observation_batch_tools(messages: list[dict[str, Any]]) -> dict[str, str]:
         _canonical_arguments(args)
         tools[identifier] = name
     return tools
-
-
-def observation_selection_matches(
-    conn: Any, conversation_id: UUID, active_investigation_id: UUID | None, selected_investigation_id: UUID | None,
-) -> bool:
-    """Caller holds the conversation and Turn locks; a terminal pointer is not a selection."""
-    current = conn.execute(
-        "SELECT id,status,job_id,EXISTS (SELECT 1 FROM investigation_turns it "
-        "WHERE it.conversation_id=i.conversation_id AND it.investigation_id=i.id "
-        "AND it.turn_id=i.source_turn_id) AS canonical "
-        "FROM investigations i WHERE conversation_id=%s "
-        "AND status IN ('queued','running','waiting_user','recovering','cancelling') FOR UPDATE OF i",
-        (conversation_id,),
-    ).fetchone()
-    if selected_investigation_id is None:
-        return current is None
-    return (current is not None and current["id"] == active_investigation_id == selected_investigation_id
-            and current["status"] == "running" and current["job_id"] is None and current["canonical"])
 
 
 def observation_receipt(

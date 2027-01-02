@@ -1,10 +1,11 @@
 """Conversation history and Turn delivery interfaces used by the Harness."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import UUID
 
+from faultlens.context.turn_trajectory import TurnTrajectory
 from faultlens.react_loop import AgentRunResult
 
 
@@ -23,9 +24,6 @@ class ConversationHistory:
     saved_summary: dict[str, Any] | None
     referenced_reports: list[dict[str, Any]]
     running_investigation: RunningInvestigationContext | None = None
-    # The existing context read can prove there is no frontier to invalidate
-    # before the first request. Unknown adapters leave the conservative default.
-    recovery_frontier_absent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +48,9 @@ class TurnSegment:
     turn_seq: int
     user: dict[str, Any]
     assistant: dict[str, Any] | None = None
+    input_note: dict[str, Any] | None = None
+    include_user: bool = True
+    trajectory: TurnTrajectory = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,12 +81,16 @@ class ConversationContextSource(Protocol):
 
 
 class TurnSaveError(Exception):
-    """The formal delivery transaction could not be saved."""
+    """The formal save failed, possibly after its fence already rejected delivery."""
+
+    def __init__(self, *, rejected: bool = False) -> None:
+        super().__init__("Turn result could not be saved")
+        self.rejected = rejected
 
 
 class ConversationDelivery(Protocol):
     async def deliver(
         self, messages: list[dict[str, Any]], result: AgentRunResult, *,
         summary: dict[str, Any] | None, sensitive_processed: bool,
-        selected_investigation_id: UUID | None = None,
+        selected_investigation_id: UUID | None = None, trajectory: TurnTrajectory | None = None,
     ) -> SavedTurn | None: ...

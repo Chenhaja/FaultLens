@@ -129,6 +129,21 @@ def test_original_message_readers_do_not_fall_back_to_retired_report_archive(del
     assert read_context_message(delivery_db, uuid4(), report_id) == {"message_id": str(report_id), "status": "unavailable"}
 
 
+def test_original_message_read_does_not_return_report_retired_at_dispatch(delivery_db) -> None:
+    conversation, _, turn = _seed_turn(delivery_db)
+    body = "Private report retired while the read is admitted."
+    deliver_turn(delivery_db, conversation, turn, [], AgentRunResult(AgentRunStatus.REPORT, report=body))
+    report_id = history(delivery_db, conversation)["turns"][0]["assistant_message_id"]
+
+    def retire_after_admission(_conn):
+        # Separate transaction commits at the actual dispatch seam, before the payload read.
+        cleanup_reports(delivery_db, retention_seconds=3600, max_bytes=0)
+
+    assert read_context_message(delivery_db, conversation, report_id, on_dispatch=retire_after_admission) == {
+        "message_id": str(report_id), "status": "unavailable", "report_unavailable_reason": "capacity",
+    }
+
+
 def test_new_turn_inputs_exclude_retired_message_and_its_saved_summary(delivery_db) -> None:
     conversation, _, origin = _seed_turn(delivery_db)
     text = "Body from the original report only"
