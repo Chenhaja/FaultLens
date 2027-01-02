@@ -560,11 +560,7 @@ def test_claimed_timed_series_derives_only_candidates_from_committed_evidence(de
     delivered, = history(delivery_db, UUID(turn.conversation_id))["turns"]
     detail = canonical_investigation_detail(delivery_db, delivered["investigation_id"])
     assert detail["report"] == REPORT["choices"][0]["message"]["content"]
-    assert detail["evidence"] == []
-    call, = detail["tool_calls"]
-    assert isinstance(call["id"], UUID)
-    assert call == {"id": call["id"], "tool_name": "prometheus_discover", "model_turn": 1,
-                    "call_index": 0, "status": "completed", "result": {}}
+    assert detail["evidence"] == detail["tool_calls"] == []
     assert "raw-series-marker" not in json.dumps(detail, default=str)
     assert prometheus.calls == ["/api/v1/series?start=1700000000.000&end=1700000060.000&match%5B%5D=%7Bjob%3D%22api%22%7D"]
     assert mappings == [

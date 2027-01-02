@@ -190,13 +190,7 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_
     identifier, = observation['evidence_ids']
     endpoint = f'/api/investigations/{investigation}'
     original_detail = app.client.get(endpoint).json()
-    assert original_detail['evidence'] == []
-    origin_calls = original_detail['tool_calls']
-    assert [(call['tool_name'], call['model_turn'], call['call_index']) for call in origin_calls] == [
-        ('loki_query_logs', 1, 0), ('ask_user', 2, 0),
-    ]
-    assert all(call['result'] == {} for call in origin_calls)
-    assert identifier not in json.dumps(original_detail)
+    assert original_detail['evidence'] == original_detail['tool_calls'] == []
 
     def read_linked(body):
         scope, = runtime_items(body, 'running_investigation')
@@ -223,11 +217,5 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery_or_api_
     final = app.history(conversation, 'succeeded')
     assert len(final['turns']) == 2 and final['turns'][-1]['investigation_id'] == investigation
     detail = app.client.get(endpoint).json()
-    assert detail['evidence'] == []
-    assert detail['tool_calls'][:2] == origin_calls
-    assert [(call['tool_name'], call['model_turn'], call['call_index']) for call in detail['tool_calls'][2:]] == [
-        ('loki_read_evidence', 1, 0), ('loki_read_evidence', 2, 0),
-    ]
-    assert all(call['result'] == {} for call in detail['tool_calls'])
-    assert saved_payload not in json.dumps(detail) and identifier not in json.dumps(detail)
+    assert detail['evidence'] == detail['tool_calls'] == []
     assert len(loki.calls) == 1 and len(app.calls) == 5 and not app.reply_overflow

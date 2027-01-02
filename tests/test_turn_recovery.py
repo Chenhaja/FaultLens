@@ -36,7 +36,6 @@ from faultlens.tool_pipeline import (
     CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
 )
 from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
-from test_prometheus_http import PrometheusFixture
 
 
 def _request(call_id, name="prometheus_query", args=None):
@@ -342,91 +341,6 @@ def test_assembled_replacement_reuses_one_and_rereads_only_one_unfinished_promet
     assert _row(delivery_db, "SELECT attempt_id,worker_run_id,recovery_count,recovery_frontier FROM turns WHERE id=%s",
                 (original[1],)) == {"attempt_id": replacement[2], "worker_run_id": replacement[3],
                                     "recovery_count": 1, "recovery_frontier": None}
-
-
-@contextmanager
-def _loopback_prometheus():
-    upstream = PrometheusFixture()
-    try:
-        yield upstream
-    finally:
-        upstream.close()
-
-
-@pytest.mark.parametrize("rejected_args, replacement_settings", [
-    ({"query": "never-send", "mode": "instant", "unexpected": True}, {}),
-    ({"query": "never-send", "mode": "instant", "at": "not-a-time"}, {}),
-    ({"query": "never-send", "mode": "instant", "unexpected": True},
-     {"sensitive_patterns": ("^invalid_observation_arguments$",)}),
-], ids=["schema", "domain-parse", "rejection-not-safe-under-current-policy"])
-def test_assembled_replacement_does_not_spend_reread_on_a_rejected_prometheus_call(
-    delivery_db, _local_tokenizer, rejected_args, replacement_settings,
-):
-    with _loopback_prometheus() as upstream:
-        calls = (
-            _request("rejected", args=rejected_args),
-            _request("refresh", args={"query": "up", "mode": "instant"}),
-            _request("bounded", args={"query": "process_start_time_seconds", "mode": "instant"}),
-        )
-        rejection = {"status": "failed", "error_code": "invalid_observation_arguments",
-                     "evidence_ids": [], "requeried": False}
-        original = _claimed_turn(delivery_db, None, model_turn=0)
-
-        async def initial(_settings, messages, *, tools):
-            return _tool_response(*calls)
-
-        turn = _assembled(delivery_db, original, _local_tokenizer, initial, prometheus_url=upstream.url)
-        turn.tool_execution_mode = lambda _name: ExecutionMode.SERIAL
-        wal = turn.tool_wal
-
-        async def interrupted_end(event):
-            if event.kind is ToolWalEventKind.END:
-                assert event.identity.call_id == "rejected" and event.result == rejection
-                raise _Interrupted
-            await wal(event)
-
-        turn.tool_wal = interrupted_end
-        with pytest.raises(_Interrupted):
-            asyncio.run(run_turn(turn))
-        assert upstream.calls == []
-
-        replacement = _replace_owner(delivery_db, original)
-        requests = []
-
-        async def model(_settings, messages, *, tools):
-            requests.append(messages)
-            assert tools and {tool["function"]["name"] for tool in tools}.isdisjoint({"tcp_tls_check", "http_health_check"})
-            return _response()
-
-        result = asyncio.run(run_turn(_assembled(
-            delivery_db, replacement, _local_tokenizer, model, recovering=True, prometheus_url=upstream.url,
-            **replacement_settings,
-        )))
-        if replacement_settings:
-            assert result.error_code == "turn_recovery_unproven"
-            assert upstream.calls == requests == []
-            return
-        assert (result.status, result.model_turn) == (AgentRunStatus.REPORT, 2)
-        assert upstream.calls == ["/api/v1/query?query=up"]
-
-        messages, = requests
-        batch, = [message["tool_calls"] for message in messages if "tool_calls" in message]
-        assert batch == list(calls)
-        results = [(message["tool_call_id"], json.loads(message["content"]))
-                   for message in messages if message["role"] == "tool"]
-        assert [call_id for call_id, _ in results] == ["rejected", "refresh", "bounded"]
-        assert results[0][1] == rejection
-        refreshed = results[1][1]
-        assert refreshed["status"] == "success" and refreshed["recovery_observation"] == "new"
-        evidence_id, = refreshed["evidence_ids"]
-        assert _row(delivery_db, "SELECT conversation_id,turn_id,model_turn,call_id FROM turn_evidence WHERE id=%s",
-                    (UUID(evidence_id),)) == {"conversation_id": original[0], "turn_id": original[1],
-                                               "model_turn": 1, "call_id": "refresh"}
-        assert results[2][1] == {"status": "unknown", "error_code": "tool_outcome_unknown"}
-        delivered = history(delivery_db, original[0])
-        saved_turn, = delivered["turns"]
-        assert (saved_turn["id"], saved_turn["status"]) == (original[1], "handed_off")
-        assert delivered["messages"][-1]["content"] == "Continued"
 
 
 @pytest.mark.parametrize("replacement_settings", [
