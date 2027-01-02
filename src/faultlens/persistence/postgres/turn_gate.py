@@ -10,6 +10,28 @@ from uuid import UUID
 from psycopg_pool import ConnectionPool
 
 
+def request_turn_cancel(conn: Any, conversation_id: UUID, turn: dict[str, Any]) -> dict[str, Any]:
+    """Use the locked Turn's own claim, not an Investigation's execution identity."""
+    if turn["status"] == "queued":
+        updated = conn.execute(
+            "UPDATE turns SET status='cancelled' WHERE id=%s AND conversation_id=%s "
+            "AND status='queued' AND attempt_id IS NULL AND worker_run_id IS NULL "
+            "RETURNING id,status,investigation_id,attempt_id,worker_run_id",
+            (turn["id"], conversation_id),
+        ).fetchone()
+    elif turn["status"] == "running":
+        updated = conn.execute(
+            "UPDATE turns SET status='cancelling' WHERE id=%s AND conversation_id=%s "
+            "AND status='running' AND attempt_id IS NOT DISTINCT FROM %s "
+            "AND worker_run_id IS NOT DISTINCT FROM %s "
+            "RETURNING id,status,investigation_id,attempt_id,worker_run_id",
+            (turn["id"], conversation_id, turn["attempt_id"], turn["worker_run_id"]),
+        ).fetchone()
+    else:
+        return turn
+    return updated if updated is not None else turn
+
+
 @dataclass(slots=True)
 class PostgresTurnGate:
     pool: ConnectionPool[Any]

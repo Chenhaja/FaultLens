@@ -2,21 +2,50 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
 import json
+from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import UUID
 
 from faultlens.model import ModelFailure
-from faultlens.tool_registry import ToolRegistry, ToolSet, validate_tool_call
+from faultlens.tool_pipeline import BoundToolPipeline, CallState, Executor, ToolCall, normalize_tool_result
+from faultlens.tool_registry import CONVERSATION_TOOLSET, ExecutionMode, ToolRegistry
 
 
-@dataclass(frozen=True, slots=True)
 class ConversationTools:
-    registry: ToolRegistry
-    toolset: ToolSet
-    read_message: Callable[[UUID, int], dict[str, Any]]
+    def __init__(
+        self, registry: ToolRegistry, read_message: Callable[[UUID, int], dict[str, Any]],
+        process: Callable[[Any], tuple[Any, int]], observation_tools: Mapping[str, Executor],
+    ) -> None:
+        self._process = process
+        self._observation_tools = frozenset(observation_tools)
+
+        async def ask_user(call: ToolCall) -> Any:
+            return registry.get("ask_user").executor(call.arguments, call.call_id)
+
+        async def read_context_message(call: ToolCall) -> Any:
+            arguments = call.arguments
+            try:
+                source = UUID(arguments["message_id"])
+            except ValueError:
+                return {"message_id": arguments["message_id"], "status": "unavailable"}
+            if not 0 <= arguments["offset"] <= 2**63 - 1:
+                return {"status": "rejected", "error_code": "invalid_message_offset"}
+            return await asyncio.to_thread(read_message, source, arguments["offset"])
+
+        # A protected tool needs an explicit scoped executor, never a binding
+        # to the global declaration's legacy executor or to retained history.
+        self._pipeline = BoundToolPipeline(registry, CONVERSATION_TOOLSET, {
+            **observation_tools,
+            "ask_user": ask_user,
+            "read_context_message": read_context_message,
+        })
+
+    def execution_mode(self, name: str) -> ExecutionMode:
+        return self._pipeline.execution_mode(name)
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return [dict(schema) for schema in self._pipeline.schemas()]
 
     def validate_batch(self, response: dict[str, Any]) -> None:
         choice = response["choices"][0]
@@ -25,28 +54,32 @@ class ConversationTools:
         calls = choice["message"]["tool_calls"]
         for call in calls:
             function = call["function"]
-            name = function["name"]
-            if not self.toolset.contains(name):
+            if not self._pipeline.contains(function["name"]):
                 raise ModelFailure("unsupported_tool_call")
+        for call in calls:
+            function = call["function"]
+            name = function["name"]
             arguments = json.loads(function["arguments"])
+            if name in self._observation_tools:
+                # A bad observation within an admitted batch is a per-call
+                # failure; it must not suppress a sibling's usable evidence.
+                continue
             try:
-                validate_tool_call(self.registry, self.toolset, name, arguments)
+                self._pipeline.validate(name, arguments)
             except ValueError:
                 raise ModelFailure("invalid_tool_arguments") from None
             if name == "ask_user" and (len(calls) != 1 or not all(value.strip() for value in arguments.values())):
                 raise ModelFailure("invalid_tool_arguments")
 
-    async def execute(self, call: dict[str, Any]) -> Any:
-        arguments = call["arguments"]
-        declaration = validate_tool_call(self.registry, self.toolset, call["name"], arguments)
-        if declaration.name == "ask_user":
-            return declaration.executor(arguments, call["id"])
-        if declaration.name == "read_context_message":
-            try:
-                source = UUID(arguments["message_id"])
-            except ValueError:
-                return {"message_id": arguments["message_id"], "status": "unavailable"}
-            if not 0 <= arguments["offset"] <= 2**63 - 1:
-                return {"status": "rejected", "error_code": "invalid_message_offset"}
-            return await asyncio.to_thread(self.read_message, source, arguments["offset"])
-        raise ValueError("unbound conversation tool")
+    async def execute(self, call: dict[str, Any]) -> tuple[Any, int]:
+        prepared = ToolCall(call["id"], call["name"], call["arguments"],
+                            context=call.get("context"), identity=call.get("identity"))
+        admitted = await self._pipeline.execute(prepared)
+        if admitted.state is CallState.FAILED:
+            if admitted.name in self._observation_tools and admitted.result["error_code"] == "invalid_arguments":
+                return {"status": "failed", "error_code": "invalid_observation_arguments",
+                        "evidence_ids": [], "requeried": False}, 0
+            # Keep the existing fail-the-Turn contract for infrastructure errors.
+            raise ModelFailure("turn_execution_failed")
+        safe = admitted.result if admitted.name in self._observation_tools else normalize_tool_result(admitted.result, self._process)
+        return safe.value, safe.redaction_count

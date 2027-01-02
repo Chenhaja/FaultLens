@@ -74,7 +74,7 @@ class ModelFailure(Exception):
             elif key == "parse_reason" and value in {
                 "sse_framing", "sse_json", "chunk_envelope", "finish_reason",
                 "message_structure", "tool_structure", "tool_arguments",
-                "unsupported_delta", "unsafe_text",
+                "unsupported_delta", "unsafe_text", "truncated_prose", "empty_prose",
             }:
                 self.diagnostics[key] = value
 
@@ -111,11 +111,13 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
     calls = message.get("tool_calls")
     if message.get("role") != "assistant":
         raise _invalid_response("message_structure")
+    empty_prose = False
     if choice.get("finish_reason") == "stop":
         if calls:
             raise _invalid_response("tool_structure")
-        if not isinstance(content, str) or not content.strip():
+        if content is not None and not isinstance(content, str):
             raise _invalid_response("message_structure")
+        empty_prose = content is None or not content.strip()
     elif choice.get("finish_reason") == "tool_calls":
         if content is not None and not isinstance(content, str):
             raise _invalid_response("message_structure")
@@ -155,6 +157,8 @@ def validate_response(result: Any, *, allow_truncated: bool = False) -> dict[str
         json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError):
         raise _invalid_response("unsafe_text") from None
+    if empty_prose:
+        raise _invalid_response("empty_prose")
     return result
 
 
@@ -197,7 +201,7 @@ async def complete(settings: Settings, messages: list[dict[str, Any]], *, tools:
     return result
 
 
-def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, Any]:
+def _assemble_stream(raw: bytes, *, allow_truncated: bool = False, tools_allowed: bool = True) -> dict[str, Any]:
     """还原有界 SSE 完整响应，拒绝截断及不支持的增量协议。"""
     result: dict[str, Any] = {}
     message: dict[str, Any] = {}
@@ -242,6 +246,11 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, 
             if not isinstance(choice, dict) or choice.get("index") != 0 or finish is not None:
                 raise ValueError
             delta = choice.get("delta")
+            # Preserve a disabled-tool violation before generic protocol validation can mask it.
+            if not tools_allowed and (choice.get("finish_reason") == "tool_calls" or (
+                isinstance(delta, dict) and (delta.get("tool_calls") or delta.get("function_call"))
+            )):
+                raise ModelFailure("tools_returned_when_disabled")
             if not isinstance(delta, dict):
                 raise ValueError
             for key, value in delta.items():
@@ -285,6 +294,13 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, 
                 finish = choice["finish_reason"]
         if not done:
             raise _invalid_response("sse_framing")
+        if finish in ("length", "max_tokens") and not tool_calls:
+            content = message.get("content")
+            if message.get("role") == "assistant" and isinstance(content, str) and content.strip():
+                # Verify the partial prose, but never return it as a completed answer.
+                validate_response({**result, "choices": [{"finish_reason": finish, "message": message}]},
+                                  allow_truncated=True)
+                raise _invalid_response("truncated_prose")
         if finish not in {"stop", "tool_calls"}:
             raise _invalid_response("finish_reason")
         if finish == "tool_calls":
@@ -299,13 +315,19 @@ def _assemble_stream(raw: bytes, *, allow_truncated: bool = False) -> dict[str, 
         raise _invalid_response(reason) from None
 
 
+def build_request_payload(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the exact request shape used for budgeting and transport."""
+    payload = {"model": settings.model_name, "messages": messages, "tools": tools, "stream": True, "thinking": {"type": settings.thinking}, "max_tokens": settings.max_output_tokens}
+    if tools:
+        payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+    return payload
+
+
 async def _request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, tool_choice: str | dict[str, Any] | None = None, response_limit: int | None = None, response_capture_path: Path | None = None, allow_truncated: bool = False) -> dict[str, Any]:
     """执行一次受本地 token、字节限额和总 deadline 保护的外部 HTTP 调用。"""
     if not settings.allow_egress:
         raise ModelFailure("egress_denied")
-    payload = {"model": settings.model_name, "messages": messages, "tools": tools, "stream": True, "thinking": {"type": settings.thinking}, "max_tokens": settings.max_output_tokens}
-    if tools:
-        payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+    payload = build_request_payload(settings, messages, tools, tool_choice=tool_choice)
     try:
         estimated_input_tokens = settings.token_counter.estimate(payload)
     except ValueError as exc:
@@ -374,7 +396,7 @@ async def _request(settings: Settings, messages: list[dict[str, Any]], tools: li
                             "response_chunks_observed": chunks,
                         })
                     try:
-                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated)
+                        return _assemble_stream(bytes(buffer), allow_truncated=allow_truncated, tools_allowed=bool(tools))
                     except ModelFailure as exc:
                         if response_capture_path is not None:
                             captured = bytes(buffer[:RESPONSE_CAPTURE_MAX_BYTES])

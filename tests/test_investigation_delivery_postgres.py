@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -19,11 +22,11 @@ from procrastinate.schema import SchemaManager
 
 from faultlens import migrate
 from faultlens.context.request import ConversationContextPreparerAdapter
-from faultlens.conversations import create_conversation, history, submit
+from faultlens.conversations import cancel_turn, create_conversation, eligible_references, history, submit
 from faultlens.db import create_pool
 from faultlens.harness import ClaimedTurnInput, TurnInput, run_turn
-from faultlens.investigation_view import investigation_view
-from faultlens.investigations import cancel, cleanup_evidence, cleanup_reports, detail
+from faultlens.investigation_view import canonical_investigation_detail, investigation_view
+from faultlens.investigations import cancel, claim, cleanup_evidence, cleanup_reports, create_independent, detail
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn, running_investigation_context
 from faultlens.queue import create_queue
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
@@ -355,6 +358,117 @@ def test_completed_active_selection_is_not_context_for_the_next_turn(delivery_db
     assert investigation_view(delivery_db, first_id)["report"] == "First report"
 
 
+@pytest.mark.parametrize("scope", ["turn", "investigation"])
+def test_cancellation_of_claimed_continuation_keeps_history_and_fences_late_delivery(delivery_db, scope) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Which region?"),
+    )
+    _, _, continuation = _seed_turn(delivery_db, conversation, content="EU")
+    attempt, worker = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, continuation))
+    selected = running_investigation_context(delivery_db, conversation)
+    assert selected == investigation
+
+    if scope == "turn":
+        assert cancel_turn(delivery_db, conversation, continuation)["status"] == "cancelling"
+        expected_status = "running"
+    else:
+        assert cancel(delivery_db, investigation)["status"] == "cancelled"
+        expected_status = "cancelled"
+    snapshot = history(delivery_db, conversation)
+    assert snapshot["active_investigation"] == {"id": investigation, "status": expected_status, "waiting_question": None}
+    assert snapshot["turns"][-1]["status"] == "cancelling"
+    assert snapshot["turns"][-1]["investigation_id"] is None
+    assert running_investigation_context(delivery_db, conversation) == (investigation if scope == "turn" else None)
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    with pytest.raises(HTTPException) as busy:
+        submit(delivery_db, task, conversation, "Too early", uuid4(), "too-early")
+    assert busy.value.status_code == 409
+
+    late = AgentRunResult(AgentRunStatus.REPORT, report="The late report cannot be delivered")
+    assert deliver_turn(delivery_db, conversation, continuation, [], late,
+                        owner=(uuid4(), worker), selected_investigation_id=selected) is None
+    assert history(delivery_db, conversation)["turns"][-1]["status"] == "cancelling"
+    assert deliver_turn(delivery_db, conversation, continuation, [], late,
+                        owner=(attempt, worker), selected_investigation_id=selected) is None
+    finished = history(delivery_db, conversation)
+    assert finished["turns"][-1]["status"] == "cancelled"
+    assert finished["turns"][-1]["assistant_message_id"] is None
+    assert finished["messages"] == snapshot["messages"]
+    assert finished["active_investigation"] == snapshot["active_investigation"]
+    original = investigation_view(delivery_db, investigation)
+    assert original["status"] == expected_status and original["report"] is None
+    assert [(turn["id"], turn["assistant_content"]) for turn in original["turns"]] == [(origin, "Which region?")]
+    successor = submit(delivery_db, task, conversation, "Successor", uuid4(), "successor")
+    assert successor["status"] == "queued" and successor["id"] != continuation
+
+
+def test_investigation_cancellation_waits_for_the_conversation_gate(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more information"),
+    )
+    _, _, continuation = _seed_turn(delivery_db, conversation)
+    with ThreadPoolExecutor(max_workers=1) as executor, psycopg.connect(delivery_db.conninfo, autocommit=True) as gate:
+        with gate.transaction():
+            gate.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation,))
+            cancelling = executor.submit(cancel, delivery_db, investigation)
+            _wait_for_blocked_backend(gate, gate.info.backend_pid, cancelling)
+            assert history(delivery_db, conversation)["active_investigation"]["status"] == "running"
+        assert cancelling.result(timeout=10) == {"id": investigation, "status": "cancelled"}
+    timeline = history(delivery_db, conversation)
+    assert timeline["turns"][-1]["id"] == continuation
+    assert timeline["turns"][-1]["status"] == "cancelled"
+
+
+def test_investigation_cancellation_racing_report_delivery_observes_committed_report(delivery_db) -> None:
+    conversation, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(
+        delivery_db, conversation, origin, [],
+        AgentRunResult(AgentRunStatus.HANDOFF, report="Need more information"),
+    )
+    _, _, continuation = _seed_turn(delivery_db, conversation)
+    with ThreadPoolExecutor(max_workers=2) as executor, psycopg.connect(delivery_db.conninfo, autocommit=True) as gate:
+        lock_key = uuid4().int % (1 << 63)
+        gate.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+        gate.execute("""
+            CREATE FUNCTION pause_report_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(TG_ARGV[0]::bigint);
+                RETURN NEW;
+            END $$
+        """)
+        gate.execute(sql.SQL("""
+            CREATE CONSTRAINT TRIGGER pause_report_delivery
+            AFTER INSERT ON investigation_turns DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.turn_id = {} AND NEW.result_type = 'report')
+            EXECUTE FUNCTION pause_report_delivery({})
+        """).format(sql.Literal(continuation), sql.Literal(str(lock_key))))
+        try:
+            delivery = executor.submit(
+                deliver_turn, delivery_db, conversation, continuation, [],
+                AgentRunResult(AgentRunStatus.REPORT, report="Formal report"),
+                selected_investigation_id=investigation,
+            )
+            delivery_pid = _wait_for_blocked_backend(gate, gate.info.backend_pid, delivery)
+            cancelling = executor.submit(cancel, delivery_db, investigation)
+            _wait_for_blocked_backend(gate, delivery_pid, cancelling)
+        finally:
+            gate.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+        assert delivery.result(timeout=10) == investigation
+        assert cancelling.result(timeout=10) == {"id": investigation, "status": "completed"}
+    timeline = history(delivery_db, conversation)
+    assert timeline["turns"][-1]["status"] == "succeeded"
+    view = investigation_view(delivery_db, investigation)
+    assert view["status"] == "completed" and view["report"] == "Formal report"
+    assert [turn["id"] for turn in view["turns"]] == [origin, continuation]
+
+
 def test_cancelled_active_investigation_remains_visible_but_is_not_context(delivery_db) -> None:
     conversation_id, _, original_turn = _seed_turn(delivery_db)
     original = deliver_turn(
@@ -367,6 +481,8 @@ def test_cancelled_active_investigation_remains_visible_but_is_not_context(deliv
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == original
 
     _, _, new_turn = _seed_turn(delivery_db, conversation_id)
+    assert cancel(delivery_db, original)["status"] == "cancelled"
+    assert history(delivery_db, conversation_id)["turns"][-1]["status"] == "queued"
     new = deliver_turn(
         delivery_db, conversation_id, new_turn, [],
         AgentRunResult(AgentRunStatus.REPORT, report="Different investigation", model_turn=2),
@@ -375,7 +491,235 @@ def test_cancelled_active_investigation_remains_visible_but_is_not_context(deliv
     old_view = investigation_view(delivery_db, original)
     assert old_view["status"] == "cancelled"
     assert [turn["id"] for turn in old_view["turns"]] == [original_turn]
+    assert cancel(delivery_db, original)["status"] == "cancelled"
+    assert [turn["id"] for turn in investigation_view(delivery_db, new)["turns"]] == [new_turn]
     assert _row(delivery_db, "SELECT active_investigation_id FROM conversations WHERE id=%s", (conversation_id,))["active_investigation_id"] == new
+
+
+def test_legacy_investigation_cancel_waits_for_its_worker_and_does_not_cancel_an_unrelated_turn(delivery_db) -> None:
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    legacy = create_independent(delivery_db, investigate, uuid4(), "legacy", "Which service is down?")["id"]
+    worker = uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+    job = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (legacy,))["job_id"]
+    assert claim(delivery_db, legacy, job, worker) is not None
+    conversation, _, unrelated = _seed_turn(delivery_db)
+
+    assert cancel(delivery_db, legacy) == {"id": legacy, "status": "cancelling"}
+    assert cancel(delivery_db, legacy) == {"id": legacy, "status": "cancelling"}
+    assert detail(delivery_db, legacy)["status"] == "cancelling"
+    assert history(delivery_db, conversation)["turns"][-1]["id"] == unrelated
+    assert history(delivery_db, conversation)["turns"][-1]["status"] == "queued"
+
+
+def test_admitted_legacy_context_read_returns_scoped_original_and_records_progress(delivery_db) -> None:
+    from faultlens.investigations import archive_context, save_pending_tool_call, set_tool_lifecycle
+    from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+    from faultlens.tools.legacy_investigation import LegacyInvestigationControls
+
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    current = create_independent(delivery_db, investigate, uuid4(), "legacy", "Current question")["id"]
+    foreign = create_independent(delivery_db, investigate, uuid4(), "legacy", "Foreign question")["id"]
+    worker, name, call_id = uuid4(), "read_context_message", "read-original"
+    args = {"message_id": "archive:shared-id", "offset": 5}
+    assistant = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}},
+    ]}
+    job = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (current,))["job_id"]
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        archive_context(conn, current, [{"role": "user", "id": args["message_id"], "content": "old: current original"}])
+        archive_context(conn, foreign, [{"role": "user", "id": args["message_id"], "content": "old: foreign original"}])
+    assert claim(delivery_db, current, job, worker) is not None
+    save_pending_tool_call(delivery_db, current, job, assistant, 1, worker_run_id=worker)
+    registry = build_default_registry()
+    controls = LegacyInvestigationControls(delivery_db, current, job, worker)
+    executor = controls.bind(registry, 1, assistant, frozenset())[name]
+
+    def lifecycle(event):
+        if event.state is CallState.RUNNING:
+            set_tool_lifecycle(delivery_db, current, 1, call_id, "running", job_id=job, worker_run_id=worker)
+
+    call = asyncio.run(execute_call(ToolCall(call_id, name, args), registry, ToolSet("legacy", frozenset({name})),
+                                   executor, record=lifecycle, defer_settlement=True))
+    assert call.result.tool_result == {"message_id": args["message_id"], "source": "user", "content": "current original",
+                                       "offset": 5, "next_offset": None, "complete": True, "kind": "original_message"}
+    progress, = detail(delivery_db, current)["responsiveness"]
+    assert progress["call_id"] == call_id and progress["observation"]
+
+
+@pytest.mark.parametrize("supplement_timing", ["none", "present", "at_wait_gate"])
+def test_admitted_legacy_question_commits_wait_or_preserves_supplement_priority(delivery_db, supplement_timing, monkeypatch) -> None:
+    from faultlens import investigations
+    from faultlens.investigations import answer_question, save_pending_tool_call, set_tool_lifecycle
+    from faultlens.tool_pipeline import CallState, ToolCall, execute_call
+    from faultlens.tools.legacy_investigation import LegacyInvestigationControls
+
+    _, task, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    current = uuid4()
+    conversation_id, source_id, origin_turn = _seed_turn(delivery_db)
+    worker, name, call_id = uuid4(), "ask_user", "region-question"
+    args = {"question": "Which region?", "missing_information_significance": "Limits scope"}
+    assistant = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}},
+    ]}
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        job = investigate.configure(connection=conn).defer(investigation_id=str(current))
+        conn.execute(
+            "INSERT INTO investigations(id,turn_id,conversation_id,source_message_id,source_turn_id,"
+            "request_id,request_fingerprint,job_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,%s,'legacy-compat',%s,'queued','[]')",
+            (current, origin_turn, conversation_id, source_id, origin_turn, uuid4(), job),
+        )
+        conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s WHERE id=%s", (current, origin_turn))
+        conn.execute("UPDATE conversations SET active_investigation_id=%s WHERE id=%s", (current, conversation_id))
+    assert claim(delivery_db, current, job, worker) is not None
+
+    def send_supplement():
+        assert submit(delivery_db, task, conversation_id, "Check east", uuid4(), "supplement")["status"] == "pending_supplement"
+
+    if supplement_timing == "present":
+        send_supplement()
+    elif supplement_timing == "at_wait_gate":
+        wait = investigations.wait_for_user
+
+        def supplement_before_wait(*args, **kwargs):
+            send_supplement()
+            return wait(*args, **kwargs)
+
+        monkeypatch.setattr(investigations, "wait_for_user", supplement_before_wait)
+    save_pending_tool_call(delivery_db, current, job, assistant, 1, worker_run_id=worker)
+    registry = build_default_registry()
+    controls = LegacyInvestigationControls(delivery_db, current, job, worker)
+    executor = controls.bind(registry, 1, assistant, frozenset())[name]
+
+    started = False
+
+    def lifecycle(event):
+        nonlocal started
+        if event.state is CallState.RUNNING and not started:
+            set_tool_lifecycle(delivery_db, current, 1, call_id, "running", job_id=job, worker_run_id=worker)
+            started = True
+
+    call = asyncio.run(execute_call(ToolCall(call_id, name, args), registry, ToolSet("legacy", frozenset({name})),
+                                   executor, record=lifecycle, defer_settlement=True, propagate_executor_errors=True))
+    public = detail(delivery_db, current)
+    if supplement_timing == "none":
+        question = public["waiting_question"]
+        assert call.result.committed and public["status"] == "waiting_user"
+        assert question == {"id": question["id"], **args, "tool_call_id": call_id}
+        assert call.result.tool_result == {"status": "waiting_user", "question_id": question["id"]}
+        assert answer_question(delivery_db, investigate, current, question["id"], "East") == {
+            "id": current, "status": "queued", "question_id": question["id"],
+        }
+    else:
+        assert not call.result.committed and public["status"] == "running" and public["waiting_question"] is None
+        assert call.result.tool_result == {"status": "question_deferred", "reason": "新补充到达，先交由 Agent 纳入判断"}
+        supplement, = call.result.supplements
+        assert supplement["content"] == "Check east"
+
+
+def test_mapping_submit_reuses_only_the_original_committed_call_after_worker_recovery(delivery_db) -> None:
+    from faultlens.investigations import save_pending_tool_call, set_tool_lifecycle
+    from faultlens.service_mappings import list_mappings, save_admitted_mapping
+    from faultlens.tool_pipeline import AgentToolContext, ToolCall
+
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    legacy = create_independent(delivery_db, investigate, uuid4(), "legacy", "Which service is down?")["id"]
+    first_worker, replacement = uuid4(), uuid4()
+    tool, call_id = "submit_service_mapping", "map-service"
+    connections = {"tempo": "http://tempo.test"}
+    arguments = {"service": "checkout", "source": "tempo", "query_identifier": "trace-1",
+                 "status": "candidate", "uncertainty": "current owner only"}
+    context = AgentToolContext(connections, {}, {})
+    call = ToolCall(call_id, tool, arguments, context=context)
+    job = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (legacy,))["job_id"]
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (first_worker,))
+    assert claim(delivery_db, legacy, job, first_worker) is not None
+    save_pending_tool_call(delivery_db, legacy, job, {"role": "assistant", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": tool, "arguments": json.dumps(arguments)}},
+    ]}, 1, worker_run_id=first_worker)
+    set_tool_lifecycle(delivery_db, legacy, 1, call_id, "running", job_id=job, worker_run_id=first_worker)
+
+    def submit_mapping(worker: UUID, admitted: ToolCall = call):
+        return save_admitted_mapping(delivery_db, legacy, job, worker, 1, admitted)
+
+    original = submit_mapping(first_worker)
+    assert original == {"status": "saved", "mapping_id": original["mapping_id"],
+                        "mapping_status": "candidate", "scope": "unknown", "scope_uncertainty": "unknown; not inferred"}
+    with delivery_db.connection() as conn:
+        # The mapping is committed but the complete batch checkpoint has not advanced.
+        conn.execute("UPDATE worker_runs SET exited_at=now(),reconciled_at=now(),exit_code=1 WHERE id=%s", (first_worker,))
+        conn.execute("UPDATE investigations SET status='recovering' WHERE id=%s", (legacy,))
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (replacement,))
+    assert claim(delivery_db, legacy, job, replacement) is not None
+    set_tool_lifecycle(delivery_db, legacy, 1, call_id, "running", job_id=job, worker_run_id=replacement)
+    with pytest.raises(ValueError):
+        submit_mapping(first_worker)
+    with pytest.raises(ValueError):
+        submit_mapping(replacement, ToolCall(call_id, tool, dict(arguments, service="another-service")))
+    assert submit_mapping(replacement) == original
+    assert cancel(delivery_db, legacy)["status"] == "cancelling"
+    with pytest.raises(ValueError):
+        submit_mapping(replacement)
+    with delivery_db.connection() as conn:
+        mapping, = list_mappings(conn, connection_id=connections["tempo"], scope=None)
+    assert str(mapping["id"]) == original["mapping_id"] and mapping["version"] == 1
+
+
+@pytest.mark.parametrize("proof", ["owned", "foreign", "retired", "changed_connection", "cancelled_result", "unlinked"])
+def test_mapping_submit_uses_current_legacy_evidence_not_historical_proof(delivery_db, proof) -> None:
+    from faultlens.investigations import save_pending_tool_call, set_tool_lifecycle
+    from faultlens.service_mappings import append_mapping, list_mappings, save_admitted_mapping
+    from faultlens.tool_pipeline import AgentToolContext, ToolCall
+
+    _, _, investigate = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    investigation_id = create_independent(delivery_db, investigate, uuid4(), "legacy", "Identify checkout")["id"]
+    other_id = create_independent(delivery_db, investigate, uuid4(), "legacy", "Other service")["id"]
+    job_id = _row(delivery_db, "SELECT job_id FROM investigations WHERE id=%s", (investigation_id,))["job_id"]
+    worker, acquisition_id, evidence_id = uuid4(), uuid4(), uuid4()
+    source = "tempo"
+    connections = {source: "http://tempo.test"}
+    connection_id = "http://old-tempo.test" if proof == "changed_connection" else connections[source]
+    evidence_owner = other_id if proof == "foreign" else investigation_id
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                     "VALUES (%s,%s,'trace','tempo_read_trace','{}','succeeded',%s)",
+                     (acquisition_id, evidence_owner, Jsonb({"status": "cancelled" if proof == "cancelled_result" else "success"})))
+        conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,connection_id,completeness,value) "
+                     "VALUES (%s,%s,%s,%s,'trace:trace-1',%s,'complete','{}')",
+                     (evidence_id, evidence_owner, acquisition_id, source, connection_id))
+        if proof == "retired":
+            append_mapping(conn, service="historical", connection_id=connection_id, scope=None,
+                           source=source, query_identifier="trace-1", status="verified", evidence_id=evidence_id,
+                           uncertainty="Once verified; still historical")
+    if proof == "retired":
+        assert cleanup_evidence(delivery_db, retention_seconds=0, max_bytes=0) == 1
+
+    name, call_id = "submit_service_mapping", "verify-mapping"
+    arguments = {"service": "checkout", "source": source, "query_identifier": "other" if proof == "unlinked" else "trace-1",
+                 "status": "verified", "uncertainty": "scope unknown", "evidence_id": str(evidence_id)}
+    assert claim(delivery_db, investigation_id, job_id, worker) is not None
+    save_pending_tool_call(delivery_db, investigation_id, job_id, {"role": "assistant", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}},
+    ]}, 2, worker_run_id=worker)
+    set_tool_lifecycle(delivery_db, investigation_id, 2, call_id, "running", job_id=job_id, worker_run_id=worker)
+    result = save_admitted_mapping(delivery_db, investigation_id, job_id, worker, 2,
+                                   ToolCall(call_id, name, arguments, context=AgentToolContext(connections, {}, {})))
+    with delivery_db.connection() as conn:
+        rows = list_mappings(conn, connection_id=connections[source], scope=None)
+    if proof == "owned":
+        assert result["status"] == "saved" and result["mapping_status"] == "verified"
+        mapping, = rows
+        assert mapping["evidence_id"] == evidence_id and mapping["evidence_investigation_id"] == investigation_id
+        assert mapping["scope"] is None
+    else:
+        assert result == {"status": "rejected", "reason": "evidence or mapping validation failed"}
+        assert [row["service"] for row in rows] == (["historical"] if proof == "retired" else [])
 
 
 def test_failed_turn_is_durable_but_does_not_fail_active_investigation(delivery_db) -> None:
@@ -469,6 +813,214 @@ def test_view_preserves_structured_report_for_legacy_independent_investigation(d
     assert view["report"] == report
     assert view["turns"] == []
     assert investigation_view(delivery_db, uuid4()) is None
+
+
+def test_public_canonical_detail_only_projects_references_from_linked_turns(delivery_db) -> None:
+    conversation, first_source, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(delivery_db, conversation, origin, [],
+                                 AgentRunResult(AgentRunStatus.HANDOFF, report="Need more context"))
+    _, ordinary_source, ordinary = _seed_turn(delivery_db, conversation)
+    deliver_turn(delivery_db, conversation, ordinary, [], AgentRunResult(AgentRunStatus.NONE, report="Not a report"))
+    _, next_source, continuation = _seed_turn(delivery_db, conversation)
+    referenced, unrelated = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        for historical in (referenced, unrelated):
+            conn.execute(
+                "INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_inconclusive','[]')",
+                (historical, historical),
+            )
+        for source, historical in ((first_source, referenced), (next_source, referenced), (ordinary_source, unrelated)):
+            conn.execute("INSERT INTO message_investigation_references(message_id,conversation_id,investigation_id) "
+                         "VALUES (%s,%s,%s)", (source, conversation, historical))
+    deliver_turn(delivery_db, conversation, continuation, [], AgentRunResult(AgentRunStatus.REPORT, report="A formal report"),
+                 selected_investigation_id=investigation)
+
+    public = canonical_investigation_detail(delivery_db, investigation)
+    assert public["related_investigations"] == [{"referenced_investigation_id": referenced, "source_message_id": first_source}]
+    assert [turn["id"] for turn in public["turns"]] == [origin, continuation]
+    history_turns = history(delivery_db, conversation)["turns"]
+    assert [(turn["id"], turn.get("result_type"), turn["investigation_id"]) for turn in history_turns] == [
+        (origin, "handoff", investigation), (ordinary, None, None), (continuation, "report", investigation),
+    ]
+
+
+def test_reference_selector_offers_formal_continuation_not_handoff(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(delivery_db, source, origin, [],
+                                 AgentRunResult(AgentRunStatus.HANDOFF, report="Need more context"))
+    assert eligible_references(delivery_db) == {"investigations": []}
+
+    _, _, continuation = _seed_turn(delivery_db, source)
+    text = "## Incident report\nThe upstream timed out."
+    deliver_turn(delivery_db, source, continuation, [{"role": "tool", "content": "private raw payload"}],
+                 AgentRunResult(AgentRunStatus.REPORT, report=text), selected_investigation_id=investigation)
+
+    report_id = history(delivery_db, source)["turns"][-1]["assistant_message_id"]
+    assert eligible_references(delivery_db) == {"investigations": [
+        {"id": investigation, "status": "completed", "report_id": report_id, "report": text},
+    ]}
+
+
+def test_submit_can_explicitly_reference_another_conversations_formal_report(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    investigation = deliver_turn(delivery_db, source, origin, [], AgentRunResult(AgentRunStatus.REPORT, report="Formal report"))
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+
+    result = submit(delivery_db, task, receiver, "Explain the earlier conclusion", uuid4(), "reference",
+                    reference_ids=[investigation, investigation])
+
+    assert result["status"] == "queued"
+    receiving_history = history(delivery_db, receiver)
+    assert receiving_history["active_investigation"] is None
+    assert receiving_history["turns"][0]["investigation_id"] is None
+    assert [ref["investigation_id"] for ref in receiving_history["messages"][0]["references"]] == [str(investigation)]
+
+
+def test_conversation_history_reads_only_formal_report_text_for_canonical_reference(delivery_db) -> None:
+    source, _, turn = _seed_turn(delivery_db)
+    _seed_turn_records(delivery_db, source, turn)
+    text = "## Formal report\nThe upstream timed out."
+    investigation = deliver_turn(delivery_db, source, turn, [
+        {"role": "assistant", "content": text, "reasoning_content": "provider reasoning"},
+        {"role": "tool", "content": "private tool result"},
+    ], AgentRunResult(AgentRunStatus.REPORT, report=text))
+    report_id = history(delivery_db, source)["turns"][0]["assistant_message_id"]
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[investigation])
+
+    assert history(delivery_db, receiver)["messages"][0]["references"] == [{
+        "investigation_id": str(investigation), "status": "completed", "report_id": str(report_id),
+        "report": text, "report_unavailable_reason": None, "evidence": [],
+    }]
+
+
+def test_context_source_reads_reference_for_its_explicit_turn_only(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    _seed_turn_records(delivery_db, source, origin)
+    text = "A report, not a new observation."
+    investigation = deliver_turn(delivery_db, source, origin, [
+        {"role": "assistant", "content": text, "reasoning_content": "provider reasoning"},
+        {"role": "tool", "content": "private tool result"},
+    ], AgentRunResult(AgentRunStatus.REPORT, report=text))
+    report_id = history(delivery_db, source)["turns"][0]["assistant_message_id"]
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    selected = submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[investigation])
+    deliver_turn(delivery_db, receiver, selected["id"], [], AgentRunResult(AgentRunStatus.NONE, report="An explanation"))
+    unrelated = submit(delivery_db, task, receiver, "New question", uuid4(), "unrelated")
+
+    def load(conversation_id, turn_id):
+        store = PostgresConversationRepository(delivery_db, conversation_id, turn_id, uuid4(), uuid4())
+        return asyncio.run(store.load())
+
+    context_source = load(receiver, selected["id"])
+    assert context_source.referenced_reports == [{
+        "message_id": str(selected["user_message_id"]), "investigation_id": str(investigation),
+        "status": "completed", "report_id": str(report_id), "report": text,
+    }]
+    assert context_source.running_investigation is None
+    assert load(receiver, unrelated["id"]).referenced_reports == []
+    assert load(source, selected["id"]).referenced_reports == []
+
+
+def test_chat_can_reference_legacy_and_canonical_reports_together(delivery_db) -> None:
+    source, _, turn = _seed_turn(delivery_db)
+    prose = "Formal report from an earlier conversation."
+    canonical = deliver_turn(delivery_db, source, turn, [], AgentRunResult(AgentRunStatus.REPORT, report=prose))
+    canonical_report_id = history(delivery_db, source)["turns"][0]["assistant_message_id"]
+    legacy, legacy_report_id = uuid4(), uuid4()
+    structured = {"conclusion": "A legacy structured report", "evidence": []}
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_conclusive','[]')",
+                     (legacy, legacy))
+        conn.execute("INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)",
+                     (legacy_report_id, legacy, Jsonb(structured)))
+
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    accepted = submit(delivery_db, task, receiver, "Explain both historical results", uuid4(), "mixed",
+                      reference_ids=[legacy, canonical])
+    receiving_history = history(delivery_db, receiver)
+    message, = receiving_history["messages"]
+    expected = {str(legacy): (str(legacy_report_id), structured), str(canonical): (str(canonical_report_id), prose)}
+    assert {item["investigation_id"]: (item["report_id"], item["report"]) for item in message["references"]} == expected
+    assert receiving_history["active_investigation"] is None
+    store = PostgresConversationRepository(delivery_db, receiver, accepted["id"], uuid4(), uuid4())
+    model_history = asyncio.run(store.load())
+    assert {item["investigation_id"]: (item["report_id"], item["report"]) for item in model_history.referenced_reports} == expected
+    assert all(item["message_id"] == str(message["id"]) for item in model_history.referenced_reports)
+    assert model_history.running_investigation is None
+
+
+def test_legacy_reference_contract_survives_report_and_evidence_retirement(delivery_db) -> None:
+    legacy, report_id, call_id, evidence_id = (uuid4() for _ in range(4))
+    report = {"conclusion": "Legacy conclusion", "evidence": [str(evidence_id)]}
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO investigations(id,turn_id,status,model_context) VALUES (%s,%s,'completed_conclusive','[]')",
+                     (legacy, legacy))
+        conn.execute("INSERT INTO investigation_reports(id,investigation_id,content) VALUES (%s,%s,%s)",
+                     (report_id, legacy, Jsonb(report)))
+        conn.execute("INSERT INTO investigation_tool_calls(id,investigation_id,call_id,tool_name,arguments,status,result) "
+                     "VALUES (%s,%s,'legacy-call','query','{}','succeeded','{}')", (call_id, legacy))
+        conn.execute("INSERT INTO investigation_evidence(id,investigation_id,tool_call_id,source,target,completeness,value) "
+                     "VALUES (%s,%s,%s,'prometheus','service','complete','{}')", (evidence_id, legacy, call_id))
+    assert eligible_references(delivery_db) == {"investigations": [
+        {"id": legacy, "status": "completed_conclusive", "report_id": report_id, "report": report},
+    ]}
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    accepted = submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[legacy])
+    store = PostgresConversationRepository(delivery_db, receiver, accepted["id"], uuid4(), uuid4())
+    core = {"investigation_id": str(legacy), "status": "completed_conclusive", "report_id": str(report_id)}
+    assert asyncio.run(store.load()).referenced_reports == [
+        {**core, "message_id": str(accepted["user_message_id"]), "report": report},
+    ]
+    assert history(delivery_db, receiver)["messages"][0]["references"] == [{
+        **core, "report": report, "report_unavailable_reason": None,
+        "evidence": [{"id": str(evidence_id), "available": True, "unavailable_reason": None}],
+    }]
+
+    assert cleanup_reports(delivery_db, retention_seconds=3600, max_bytes=0) == 1
+    assert cleanup_evidence(delivery_db, retention_seconds=3600, max_bytes=0) == 1
+    assert eligible_references(delivery_db) == {"investigations": []}
+    assert asyncio.run(store.load()).referenced_reports == []
+    assert history(delivery_db, receiver)["messages"][0]["references"] == [{
+        **core, "report": None, "report_unavailable_reason": "capacity",
+        "evidence": [{"id": str(evidence_id), "available": False, "unavailable_reason": "capacity"}],
+    }]
+    fresh_receiver = create_conversation(delivery_db)["id"]
+    with pytest.raises(HTTPException) as exc:
+        submit(delivery_db, task, fresh_receiver, "Explain the retired report", uuid4(), "retired", reference_ids=[legacy])
+    assert exc.value.status_code == 422
+    assert history(delivery_db, fresh_receiver)["messages"] == []
+
+
+def test_selector_and_submit_reject_handoff_failed_and_foreign_assistant_messages(delivery_db) -> None:
+    source, _, origin = _seed_turn(delivery_db)
+    handoff = deliver_turn(delivery_db, source, origin, [], AgentRunResult(AgentRunStatus.HANDOFF, report="Next steps"))
+    _, _, failed_turn = _seed_turn(delivery_db, source)
+    deliver_turn(delivery_db, source, failed_turn, [], AgentRunResult(AgentRunStatus.FAILED, error_code="incomplete"),
+                 selected_investigation_id=handoff)
+    foreign, _, other_turn = _seed_turn(delivery_db)
+    deliver_turn(delivery_db, foreign, other_turn, [], AgentRunResult(AgentRunStatus.NONE, report="Unrelated private answer"))
+    foreign_message_id = history(delivery_db, foreign)["turns"][0]["assistant_message_id"]
+    source2, _, origin2 = _seed_turn(delivery_db)
+    invalid_report = deliver_turn(delivery_db, source2, origin2, [], AgentRunResult(AgentRunStatus.REPORT, report="Formal text"))
+    with delivery_db.connection() as conn:
+        conn.execute("UPDATE turns SET assistant_message_id=%s WHERE id=%s", (foreign_message_id, origin2))
+        # Even a completed aggregate does not turn a handoff or failed Turn into a report.
+        conn.execute("UPDATE investigations SET status='completed' WHERE id=%s", (handoff,))
+
+    assert eligible_references(delivery_db) == {"investigations": []}
+    receiver = create_conversation(delivery_db)["id"]
+    _, task, _ = create_queue(SimpleNamespace(dsn=delivery_db.conninfo))
+    for investigation in (handoff, invalid_report):
+        with pytest.raises(HTTPException) as exc:
+            submit(delivery_db, task, receiver, "Explain this", uuid4(), "reference", reference_ids=[investigation])
+        assert exc.value.status_code == 422
+    assert history(delivery_db, receiver)["messages"] == []
 
 
 def test_view_collects_only_linked_turn_tools_and_evidence(delivery_db) -> None:
@@ -607,6 +1159,7 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
             "active_investigation_id": canonical,
         }
         assert investigation_view(pool, legacy)["report"] == {"conclusion": "Legacy"}
+        assert investigation_view(pool, canonical)["report"] == "Formal report"
         assert [row["id"] for row in investigation_view(pool, legacy)["evidence"]] == [evidence]
         assert cleanup_evidence(pool, retention_seconds=3600, max_bytes=0) == 1
         assert cleanup_reports(pool, retention_seconds=3600, max_bytes=0) == 1
@@ -616,7 +1169,8 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
             (evidence, False, "capacity"),
         ]
         view = investigation_view(pool, canonical)
-        assert view["report"] == "Formal report"
+        assert view["report"] is None and view["report_unavailable_reason"] == "capacity"
+        assert view["report_id"] == history(pool, conversation)["turns"][0]["assistant_message_id"]
         assert [row["id"] for row in view["tool_calls"]] == calls
         assert [row["id"] for row in view["evidence"]] == [turn_evidence]
 
@@ -646,7 +1200,22 @@ def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:
     assert _row(delivery_db, "SELECT count(*) AS n FROM messages WHERE conversation_id=%s", (conversation_id,))["n"] == 1
 
 
-def test_question_handoff_then_ordinary_message_uses_running_context_without_linking(delivery_db) -> None:
+def _wait_for_blocked_backend(gate, blocker_pid, operation) -> int:
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        row = gate.execute(
+            "SELECT pid FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))",
+            (blocker_pid,),
+        ).fetchone()
+        if row is not None:
+            return row[0]
+        if operation.done():
+            pytest.fail(f"Expected a PostgreSQL lock wait, but the operation returned {operation.result()!r}")
+        sleep(0.01)
+    pytest.fail("Expected a PostgreSQL lock wait before the deadline")
+
+
+def test_ordinary_submit_racing_question_commit_queues_distinct_turn_and_uses_running_context(delivery_db) -> None:
     settings = SimpleNamespace(
         dsn=delivery_db.conninfo, auth_password="", model_key="", sensitive_secrets=(),
         sensitive_fields=(), sensitive_patterns=(), model_name="deepseek-flash", thinking="disabled",
@@ -655,7 +1224,7 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             "FAULTLENS_TEST_TOKENIZER_PATH", str(ROOT / ".local" / "deepseek-v41"),
         ))),
     )
-    _, task, _ = create_queue(settings)
+    _, task, investigation_task = create_queue(settings)
     conversation = create_conversation(delivery_db)["id"]
     first = submit(delivery_db, task, conversation, "API errors after release", uuid4(), "first")
     first_turn = first["id"]
@@ -677,9 +1246,9 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
     registry = build_default_registry()
     preparer = ConversationContextPreparerAdapter(settings, SensitivePolicy(settings), lambda: toolset.schemas(registry))
 
-    async def execute(call, context, sensitive_processed):
+    async def execute(call):
         tool = validate_arguments(registry, toolset, call["name"], call["arguments"])
-        return tool.executor(call["arguments"], call["id"])
+        return tool.executor(call["arguments"], call["id"]), 0
 
     def run(turn_id, model):
         attempt = uuid4()
@@ -687,18 +1256,19 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             conn.execute("UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s WHERE id=%s", (attempt, worker, turn_id))
         store = PostgresConversationRepository(delivery_db, conversation, turn_id, attempt, worker)
         return asyncio.run(run_turn(ClaimedTurnInput(
-            str(conversation), str(turn_id), store, preparer, model, lambda response: (response, 0),
+            str(conversation), str(turn_id), store, preparer, model, lambda response, tools: (response, 0),
             Gate(), lambda: None, store, execute,
         )))
 
     calls = []
+    before_delivery = None
 
     async def ask(messages, tools):
-        from fastapi import HTTPException
-
+        nonlocal before_delivery
         calls.append("ask")
+        before_delivery = history(delivery_db, conversation)
         with pytest.raises(HTTPException) as busy:
-            submit(delivery_db, task, conversation, "too early", uuid4(), "busy")
+            submit(delivery_db, task, conversation, "too early", uuid4(), "busy", investigation_task=investigation_task)
         assert busy.value.status_code == 409
         return {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None, "tool_calls": [{
@@ -710,20 +1280,65 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             }],
         }}]}
 
-    first_result = run(first_turn, ask)
+    def queued_jobs():
+        # Conversation history intentionally does not expose native queue jobs.
+        with delivery_db.connection() as conn:
+            return conn.execute("SELECT task_name,args,status FROM procrastinate_jobs ORDER BY id").fetchall()
+
+    def answer_job(turn_id):
+        return {"task_name": "faultlens.answer", "args": {"turn_id": str(turn_id)}, "status": "todo"}
+    with ThreadPoolExecutor(max_workers=2) as executor, psycopg.connect(delivery_db.conninfo, autocommit=True) as gate:
+        lock_key = uuid4().int % (1 << 63)
+        gate.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+        # A deferred trigger fires at COMMIT, after all formal question writes
+        # but while the delivery transaction still holds its conversation lock.
+        gate.execute("""
+            CREATE FUNCTION pause_question_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(TG_ARGV[0]::bigint);
+                RETURN NEW;
+            END $$
+        """)
+        gate.execute(sql.SQL("""
+            CREATE CONSTRAINT TRIGGER pause_question_commit
+            AFTER INSERT ON investigation_turns DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.turn_id = {} AND NEW.result_type = 'handoff')
+            EXECUTE FUNCTION pause_question_commit({})
+        """).format(sql.Literal(first_turn), sql.Literal(str(lock_key))))
+        try:
+            delivery = executor.submit(run, first_turn, ask)
+            delivery_pid = _wait_for_blocked_backend(gate, gate.info.backend_pid, delivery)
+            racing_submit = executor.submit(
+                submit, delivery_db, task, conversation, "EU", uuid4(), "second",
+                investigation_task=investigation_task,
+            )
+            _wait_for_blocked_backend(gate, delivery_pid, racing_submit)
+
+            before_commit = history(delivery_db, conversation)
+            assert before_commit == before_delivery
+            assert queued_jobs() == [answer_job(first_turn)]
+        finally:
+            gate.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+        first_result = delivery.result(timeout=10)
+        second = racing_submit.result(timeout=10)
+
     assert first_result.status is AgentRunStatus.HANDOFF
     assert first_result.question_receipt["call_id"] == "question-1"
     assert calls == ["ask"]
-    after_question = history(delivery_db, conversation)
-    active = after_question["active_investigation"]
-    assert active["status"] == "running" and active["waiting_question"] is None
-    assert [turn["id"] for turn in after_question["turns"]] == [first_turn]
-    assert [(message["role"], message["content"]) for message in after_question["messages"]] == [
-        ("user", "API errors after release"), ("assistant", "Which region?"),
-    ]
-
-    second = submit(delivery_db, task, conversation, "EU", uuid4(), "second")
     assert second["status"] == "queued" and second["id"] != first_turn
+    assert second["user_message_id"] != first["user_message_id"]
+    after_commit = history(delivery_db, conversation)
+    active = after_commit["active_investigation"]
+    assert active["status"] == "running" and active["waiting_question"] is None
+    assert [(turn["id"], turn["status"], turn["investigation_id"]) for turn in after_commit["turns"]] == [
+        (first_turn, "handed_off", active["id"]), (second["id"], "queued", None),
+    ]
+    assert [(message["role"], message["content"]) for message in after_commit["messages"]] == [
+        ("user", "API errors after release"), ("assistant", "Which region?"), ("user", "EU"),
+    ]
+    assert after_commit["messages"][-1]["id"] == second["user_message_id"]
+    assert after_commit["supplements"] == []
+    assert queued_jobs() == [answer_job(first_turn), answer_job(second["id"])]
     assert [turn["id"] for turn in investigation_view(delivery_db, active["id"])["turns"]] == [first_turn]
 
     async def answer(messages, tools):
@@ -749,8 +1364,7 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
 
     third = submit(delivery_db, task, conversation, "Please clarify further", uuid4(), "third")
 
-    async def stale_question(messages, tools):
-        assert cancel(delivery_db, active["id"])["status"] == "cancelled"
+    async def question_reply(messages, tools):
         return {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": None, "tool_calls": [{
                 "id": "question-2", "type": "function", "function": {
@@ -761,12 +1375,16 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
             }],
         }}]}
 
-    run(third["id"], stale_question)
-    after_stale = history(delivery_db, conversation)
-    assert after_stale["active_investigation"]["id"] == active["id"]
-    assert after_stale["active_investigation"]["status"] == "cancelled"
-    assert after_stale["turns"][-1]["status"] == "failed"
-    assert "Do not deliver this question" not in json.dumps(after_stale, default=str)
+    async def cancel_before_question(messages, tools):
+        assert cancel(delivery_db, active["id"])["status"] == "cancelled"
+        return await question_reply(messages, tools)
+
+    run(third["id"], cancel_before_question)
+    after_cancel = history(delivery_db, conversation)
+    assert after_cancel["active_investigation"]["id"] == active["id"]
+    assert after_cancel["active_investigation"]["status"] == "cancelled"
+    assert after_cancel["turns"][-1]["status"] == "cancelled"
+    assert "Do not deliver this question" not in json.dumps(after_cancel, default=str)
     assert [turn["id"] for turn in investigation_view(delivery_db, active["id"])["turns"]] == [first_turn]
     fourth = submit(delivery_db, task, conversation, "New request", uuid4(), "fourth")
     assert fourth["status"] == "queued"
@@ -774,7 +1392,7 @@ def test_question_handoff_then_ordinary_message_uses_running_context_without_lin
     async def new_request(messages, tools):
         envelope = next(json.loads(m["content"]) for m in messages if m["role"] == "user")
         assert all(item["kind"] != "running_investigation" for item in envelope["items"])
-        return await stale_question(messages, tools)
+        return await question_reply(messages, tools)
 
     assert run(fourth["id"], new_request).status is AgentRunStatus.HANDOFF
     new_active = history(delivery_db, conversation)["active_investigation"]

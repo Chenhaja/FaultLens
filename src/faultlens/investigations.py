@@ -22,8 +22,10 @@ from faultlens.config import Settings
 # Compatibility aliases; the probe/mapping domains own these advertisements.
 from faultlens.tcp_tls import TCP_TLS_TOOL
 from faultlens.service_mappings import SUBMIT_SERVICE_MAPPING_TOOL
-from faultlens.prometheus import PrometheusAdapter, PrometheusFailure
+from faultlens.prometheus import PrometheusAdapter, PrometheusFailure, PrometheusQuery
 from faultlens.loki import LokiAdapter, LokiFailure
+from faultlens.persistence.postgres.reference_reports import retire_canonical_reports
+from faultlens.persistence.postgres.turn_gate import request_turn_cancel
 from faultlens.prompt import referenced_reports
 from faultlens.safety import SensitivePolicy, SensitiveFailure
 from faultlens.tool_pipeline import UserProgress, user_progress
@@ -45,12 +47,21 @@ def read_context_original(pool: ConnectionPool[Any], investigation_id: UUID, mes
             source_id = None
         if source_id is not None and investigation["conversation_id"] is not None:
             result = conversations.read_context_message(pool, investigation["conversation_id"], source_id, offset)
-            if result.get("status") != "unavailable":
+            if result.get("status") != "unavailable" or result.get("report_unavailable_reason") is not None:
+                # A retired formal identity is not a missing message. Never
+                # fall back to a copy in the legacy archive in this case.
                 return result
         row = conn.execute(
-            "SELECT message FROM investigation_context_originals WHERE investigation_id=%s AND id=%s",
-            (investigation_id, message_id),
+            """
+            SELECT CASE WHEN retired.report_id IS NULL THEN original.message END AS message,retired.reason
+            FROM investigation_context_originals original
+            LEFT JOIN canonical_report_retirements retired ON retired.conversation_id=%s
+              AND retired.report_id::text=original.message->>'id'
+            WHERE original.investigation_id=%s AND original.id=%s
+            """, (investigation["conversation_id"], investigation_id, message_id),
         ).fetchone()
+    if row is not None and row["reason"] is not None:
+        return {"message_id": message_id, "status": "unavailable", "report_unavailable_reason": row["reason"]}
     message = row["message"] if row is not None else None
     if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"} or not isinstance(message.get("content"), str):
         return {"message_id": message_id, "status": "unavailable"}
@@ -789,17 +800,9 @@ def execute_prometheus_tool(
         query = None
     else:
         args = _require_keys(arguments, {"query", "mode"}, {"at", "start", "end", "step_seconds"})
-        if not isinstance(args["query"], str) or args["mode"] not in {"instant", "range"}:
-            raise ValueError("Prometheus 查询参数无效")
-        if args["mode"] == "instant":
-            at = _parse_time(args.get("at"))
-            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.query(args["query"], at=at))
-        else:
-            start, end = _parse_time(args.get("start")), _parse_time(args.get("end"))
-            if start is None or end is None or not isinstance(args.get("step_seconds"), (int, float)) or isinstance(args.get("step_seconds"), bool):
-                raise ValueError("区间查询参数无效")
-            raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: adapter.query_range(args["query"], start, end, timedelta(seconds=float(args["step_seconds"]))))
-        target, query = "query", args["query"]
+        request = PrometheusQuery.parse(args)
+        raw = _call_observation(pool, investigation_id, PrometheusFailure, lambda: request.execute(adapter))
+        target, query = "query", request.query
     safe, count = policy.process(raw)
     evidence_id, call_record_id = uuid4(), uuid4()
     warnings = safe.get("warnings", []) if isinstance(safe, dict) else []
@@ -1170,38 +1173,55 @@ def create_independent(
                     (investigation_id, referenced_id),
                 )
             return {"id": investigation_id, "status": "queued"}
-def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
-    """Explicitly cancel an Investigation and its current Turn independently.
 
-    The Investigation row is the linearization point.  Its active Turn, when
-    present, is conditionally fenced by its own attempt and worker identity;
-    no late Turn write can transition the cancelled Investigation or create a
-    new active association.
+
+def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
+    """Cancel the aggregate and request cancellation of its current Turn, if any.
+
+    Canonical continuations only acquire a history link at delivery. The
+    active selection and the one live Turn instead share the conversation
+    gate with claim, admission and delivery. A legacy job owns its own
+    execution and acknowledges cancellation separately.
     """
     with pool.connection() as conn:
-        with conn.transaction():
-            row = conn.execute(
-                "SELECT id,status,conversation_id,source_turn_id FROM investigations "
-                "WHERE id=%s FOR UPDATE", (investigation_id,),
+        row = conn.execute(
+            "SELECT conversation_id,job_id FROM investigations WHERE id=%s",
+            (investigation_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "调查不存在")
+        conversation_id = row["conversation_id"]
+        turn = None
+        if conversation_id is not None and row["job_id"] is None:
+            conversation = conn.execute(
+                "SELECT active_investigation_id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,),
             ).fetchone()
-            if row is None:
-                raise HTTPException(404, "调查不存在")
-            status = row["status"]
-            if status in {"queued", "waiting_user", "recovering", "running", "cancelling"}:
+            if conversation["active_investigation_id"] == investigation_id:
+                turn = conn.execute(
+                    "SELECT id,status,investigation_id,attempt_id,worker_run_id FROM turns "
+                    "WHERE conversation_id=%s AND status IN ('queued','running','cancelling') FOR UPDATE",
+                    (conversation_id,),
+                ).fetchone()
+        # Ownership is immutable, but the state may have changed while we waited.
+        row = conn.execute(
+            "SELECT id,status,job_id,worker_run_id FROM investigations WHERE id=%s FOR UPDATE", (investigation_id,),
+        ).fetchone()
+        status = row["status"]
+        if status in {"queued", "waiting_user", "recovering", "running", "cancelling"}:
+            legacy = row["job_id"] is not None
+            next_status = "cancelling" if legacy and status in {"running", "cancelling"} else "cancelled"
+            if next_status != status:
                 updated = conn.execute(
-                    "UPDATE investigations SET status='cancelled' WHERE id=%s "
-                    "AND status IN ('queued','waiting_user','recovering','running','cancelling') "
-                    "RETURNING id,status", (investigation_id,),
+                    "UPDATE investigations SET status=%s WHERE id=%s AND status=%s "
+                    "AND job_id IS NOT DISTINCT FROM %s AND worker_run_id IS NOT DISTINCT FROM %s "
+                    "RETURNING status",
+                    (next_status, investigation_id, status, row["job_id"], row["worker_run_id"]),
                 ).fetchone()
                 if updated is not None:
                     status = updated["status"]
-            if row["conversation_id"] is not None:
-                conn.execute(
-                    "UPDATE turns SET status='cancelled' "
-                    "WHERE investigation_id=%s AND status IN ('queued','running','cancelling') "
-                    "AND worker_run_id IS NOT DISTINCT FROM (SELECT worker_run_id FROM investigations WHERE id=%s)",
-                    (investigation_id, investigation_id),
-                )
+                    if not legacy and turn is not None:
+                        request_turn_cancel(conn, conversation_id, turn)
+        if status in {"cancelling", "cancelled"} and row["job_id"] is not None:
             conn.execute(
                 "UPDATE investigation_supplements SET status='not_included',status_reason='investigation_cancelled',request_id=NULL "
                 "WHERE investigation_id=%s AND status IN ('pending','in_flight')", (investigation_id,),
@@ -1211,7 +1231,7 @@ def cancel(pool: ConnectionPool[Any], investigation_id: UUID) -> dict[str, Any]:
                 "WHERE investigation_id=%s AND state IN ('pending','running')",
                 (Jsonb({"status": "cancelled", "error_code": "investigation_cancelled"}), investigation_id),
             )
-            return {"id": investigation_id, "status": status}
+        return {"id": investigation_id, "status": status}
 
 
 def _require_execution_owner(conn: Any, investigation_id: UUID, job_id: int,
@@ -1811,7 +1831,7 @@ def cleanup_evidence(pool: ConnectionPool[Any], retention_seconds: int, max_byte
 
 
 def cleanup_reports(pool: ConnectionPool[Any], retention_seconds: int, max_bytes: int) -> int:
-    """按独立期限和容量清理报告，保留其身份和清理原因。"""
+    """Retire report availability and return only the number of legacy rows deleted."""
     with pool.connection() as conn:
         with conn.transaction():
             conn.execute("SELECT set_config('faultlens.retention_cleanup','on',true)")
@@ -1830,6 +1850,7 @@ def cleanup_reports(pool: ConnectionPool[Any], retention_seconds: int, max_bytes
                 ") DELETE FROM investigation_reports r USING saved s WHERE r.id=s.id",
                 (retention_seconds, retention_seconds, max_bytes),
             )
+            retire_canonical_reports(conn, retention_seconds, max_bytes)
             return int(result.rowcount)
 
 

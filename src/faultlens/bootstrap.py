@@ -1,6 +1,7 @@
 """Wire concrete adapters for one claimed conversation Turn."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Coroutine
 from functools import partial
 from typing import Any
@@ -10,16 +11,23 @@ from psycopg_pool import ConnectionPool
 
 from faultlens.config import Settings
 from faultlens.context.report_request import project_no_tool_request
-from faultlens.context.request import ConversationContextPreparerAdapter
+from faultlens.context.request import ConversationContextPreparerAdapter, fit_optional_service_mappings
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
 from faultlens.model import ModelFailure
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository
+from faultlens.persistence.postgres.service_mapping_context import load_verified_service_mappings
+from faultlens.persistence.postgres.tool_wal import record_tool_wal
 from faultlens.persistence.postgres.turn_gate import PostgresTurnGate
+from faultlens.persistence.postgres.turn_observation import PostgresTurnObservation
 from faultlens.safety import SensitiveFailure, SensitivePolicy
-from faultlens.tool_registry import CONVERSATION_TOOLSET, ToolRegistry
+from faultlens.tool_pipeline import AgentToolContext, ToolCall, ToolContextFactory
+from faultlens.tool_registry import ToolRegistry
 from faultlens.tools.conversation import ConversationTools
+from faultlens.tools.observation import ObservationAccess
+from faultlens.tools.prometheus import PrometheusToolConfig, query_prometheus
+from faultlens.tools.tempo import TempoSearchConfig, search_tempo
 
 
 def assemble_claimed_turn(
@@ -31,13 +39,37 @@ def assemble_claimed_turn(
     publish_validated: Callable[[str], None],
 ) -> ClaimedTurnInput:
     conversation_id = UUID(str(conversation_id))
-    store = PostgresConversationRepository(pool, conversation_id, UUID(turn_id), attempt_id, worker_run_id)
-    capability = ConversationTools(registry, CONVERSATION_TOOLSET, partial(read_context_message, pool, conversation_id))
+    turn_uuid = UUID(turn_id)
+    store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id)
+    observation_bindings = {
+        "prometheus_query": (PrometheusToolConfig.configured(settings), query_prometheus),
+        "tempo_search": (TempoSearchConfig.configured(settings), search_tempo),
+    }
+    observation_tools = {name: partial(executor, process=policy.process)
+                         for name, (config, executor) in observation_bindings.items() if config is not None}
+    capability = ConversationTools(registry, partial(read_context_message, pool, conversation_id), policy.process, observation_tools)
+
+    def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
+        observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
+                                              worker_run_id, selected_investigation_id)
+
+        def context_for(call: ToolCall) -> AgentToolContext:
+            config, _ = observation_bindings.get(call.name, (None, None))
+            if config is not None:
+                return config.context(ObservationAccess(observation.admit, observation.save))
+            return AgentToolContext({}, {}, {})
+
+        return context_for
+    connections = {source: url for source, url in (
+        ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
+    ) if url is not None}
+
+    async def service_mappings() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(load_verified_service_mappings, pool, connections)
 
     async def execute_tool(call: dict[str, Any]) -> tuple[Any, int]:
-        result = await capability.execute(call)
         try:
-            return policy.process(result)
+            return await capability.execute(call)
         except SensitiveFailure:
             raise ModelFailure("sensitive_processing_failed") from None
 
@@ -49,13 +81,18 @@ def assemble_claimed_turn(
 
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
         request = project_no_tool_request(messages) if tools == [] else messages
+        if connections:
+            request = fit_optional_service_mappings(settings, request, tools)
         return complete(settings, request, tools=tools)
 
     return ClaimedTurnInput(
         conversation_id=str(conversation_id),
         turn_id=turn_id,
         context=store,
-        preparer=ConversationContextPreparerAdapter(settings, policy, partial(CONVERSATION_TOOLSET.schemas, registry)),
+        preparer=ConversationContextPreparerAdapter(
+            settings, policy, capability.schemas,
+            load_service_mappings=service_mappings if connections else None,
+        ),
         model=model_request,
         prepare_response=prepare_response,
         gate=PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned),
@@ -63,4 +100,9 @@ def assemble_claimed_turn(
         delivery=store,
         execute_tool=execute_tool,
         publish_validated=publish_validated,
+        bind_tool_context=bind_tool_context,
+        tool_wal=lambda event: asyncio.to_thread(record_tool_wal, pool, event, attempt_id=attempt_id),
+        worker_run_id=str(worker_run_id),
+        tool_execution_mode=capability.execution_mode,
+        tool_concurrency=getattr(settings, "conversation_concurrency", 4),
     )

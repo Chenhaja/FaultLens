@@ -9,6 +9,7 @@ test('HTTP health approval binds purpose, exact request and worker view, and sup
   await page.route('**/api/loki', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
   await page.route('**/api/tempo', route => route.fulfill({ json: { configured: false, tools: [], bounds: null } }));
   await page.route(`**/api/investigations/${id}`, route => route.fulfill({ json: { id, status: 'running', report: null, tool_calls: [], evidence: [] } }));
+  await page.route(`**/api/investigations/${id}/tcp-tls-authorizations`, route => route.fulfill({ json: { checks: [] } }));
   await page.route(`**/api/investigations/${id}/http-health-authorizations`, async route => {
     if (route.request().method() === 'POST') {
       expect(route.request().postDataJSON()).toEqual({ purpose: 'Verify readiness', safety_confirmed: true, method: 'GET', scheme: 'https', host: 'service.example.test', port: 443, path: '/ready', parameters: [['mode', 'full']], credential_ref: null });
@@ -227,16 +228,17 @@ test('切换调查不会继承 TCP/TLS 授权草稿', async ({ page }) => {
   });
   await page.route('**/api/investigations/*/tcp-tls-authorizations', route => route.fulfill({ json: { checks: [] } }));
   await page.goto(`/?investigation=${first}`);
-  await page.getByLabel('目标主机').fill('first.internal');
-  await page.getByLabel('目标端口').fill('8443');
-  await page.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）').check();
+  const tcp = page.getByRole('region', { name: 'TCP/TLS 授权与检查' });
+  await tcp.getByLabel('目标主机').fill('first.internal');
+  await tcp.getByLabel('目标端口').fill('8443');
+  await tcp.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）').check();
   await page.evaluate(id => {
     history.pushState(null, '', `/?investigation=${id}`);
     window.dispatchEvent(new PopStateEvent('popstate'));
   }, second);
-  await expect(page.getByLabel('目标主机')).toHaveValue('');
-  await expect(page.getByLabel('目标端口')).toHaveValue('');
-  await expect(page.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）')).not.toBeChecked();
+  await expect(tcp.getByLabel('目标主机')).toHaveValue('');
+  await expect(tcp.getByLabel('目标端口')).toHaveValue('');
+  await expect(tcp.getByLabel('执行 TLS 握手（未选中则仅建立 TCP 连接）')).not.toBeChecked();
 });
 
 test('用户可直接创建独立调查并刷新读取报告而不创建会话', async ({ page }) => {
@@ -753,6 +755,49 @@ test.describe('conversation investigation inspector', () => {
     await expect(inspector).toContainText('调查已完成');
     await expect(inspector).toContainText('仍需更多证据');
     await expect(inspector).toContainText('部分证据快照已按保留策略清理');
+  });
+
+  test('canonical handoff and prose report appear without invented certainty or legacy approvals', async ({ page }) => {
+    const id = 'canonical-conversation';
+    const investigationId = 'canonical-investigation';
+    const report = '现有材料不足以确认原因。\n待核查：<b>队列等待时间</b>。';
+    const question = '哪个集群出现错误？';
+    const messages = [
+      { id: 'm1', role: 'user', content: '请检查错误', seq: 1 },
+      { id: 'm2', role: 'assistant', content: question, seq: 2 },
+      { id: 'm3', role: 'user', content: '办公集群', seq: 3 },
+      { id: 'm4', role: 'assistant', content: report, seq: 4 },
+    ];
+    const first = { id: 't1', result_type: 'handoff', user_message_id: 'm1', assistant_message_id: 'm2', assistant_content: question };
+    const last = { id: 't2', result_type: 'report', user_message_id: 'm3', assistant_message_id: 'm4', assistant_content: report };
+    const running = {
+      id: investigationId, conversation_id: id, display_name: question, status: 'running', report: null,
+      report_id: null, report_available: false, turns: [first], tool_calls: [], evidence: [],
+    };
+    await mockConversation(page, {
+      id, messages: messages.slice(0, 2), turns: [{ ...first, status: 'handed_off', investigation_id: investigationId, attempt_number: 1 }],
+      supplements: [], cursor: `v1.conversation.${id}.1.1`, active_investigation: { id: investigationId, status: 'running', waiting_question: null },
+    });
+    let completed = false;
+    await page.route(`**/api/investigations/${investigationId}`, route => route.fulfill({ json: completed ? {
+      ...running, status: 'completed', report, report_available: true, turns: [first, last],
+    } : running }));
+    await page.goto(`/?conversation=${id}`);
+    const inspector = page.getByTestId('conversation-investigation-inspector');
+    await expect(inspector).toContainText('调查尚未完成');
+    await expect(inspector).toContainText(question);
+    await expect(inspector).not.toContainText('后台正在处理');
+    await expect(page.getByRole('button', { name: '查看调查交接' })).toBeVisible();
+    completed = true;
+    await expect(inspector).toContainText('待核查：<b>队列等待时间</b>。');
+    await expect(inspector).not.toContainText('确定程度');
+    await inspector.getByRole('link', { name: '打开调查详情' }).click();
+    const detail = page.getByTestId('investigation-report');
+    await expect(detail).toContainText(question);
+    await expect(detail).toContainText('待核查：<b>队列等待时间</b>。');
+    await expect(detail.locator('b')).toHaveCount(0);
+    await expect(detail).not.toContainText('确定程度');
+    await expect(detail.getByRole('button', { name: /批准/ })).toHaveCount(0);
   });
 
   test('no linked investigation renders no inspector', async ({ page }) => {
