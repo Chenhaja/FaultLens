@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from functools import partial
 from typing import Any
 from uuid import UUID
@@ -279,7 +279,10 @@ def assemble_claimed_turn(
             messages = project_no_tool_request(messages, distinguish_history=True)
         return fit_optional_service_mappings(settings, with_retry_continuation(messages), tools)
 
-    async def compact_request(compaction: SessionCompaction, messages, tools, summarize):
+    async def compact_request(
+        compaction: SessionCompaction, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+        summarize: Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any] | None]],
+    ) -> list[dict[str, Any]]:
         return await compaction.prepare_request(
             messages, tools, render_summary=render_session_summary,
             check=lambda candidate, schemas: check_request(settings, archive_view(candidate, schemas), schemas),

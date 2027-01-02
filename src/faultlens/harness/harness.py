@@ -160,14 +160,18 @@ async def _assemble_turn(
         return value
 
     trajectory: TurnTrajectory | None = [] if turn.count_tool_body is not None else None
+    loaded_current = loaded.current if loaded is not None else None
+
+    staged_previous: Session | None = None
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
+        nonlocal staged_previous
         summary = prepared.compaction.record() if prepared.compaction is not None else prepared.summary
         if sessions is not None and session is not None and loaded is not None:
             # Stage before any finalization I/O. Only the formal transaction
             # decides whether cancellation or a lost claim rejects delivery.
-            sessions.stage(turn.conversation_id, session, loaded.current, result, summary, trajectory,
-                           compaction=prepared.compaction)
+            staged_previous = sessions.stage(turn.conversation_id, session, loaded.current, result, summary, trajectory,
+                                             compaction=prepared.compaction)
         if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
             # Temporary fragments are optional, not part of formal delivery.
             try:
@@ -184,7 +188,12 @@ async def _assemble_turn(
             )
         except TurnSaveError as exc:
             if exc.rejected and sessions is not None and session is not None:
-                sessions.reject(turn.conversation_id, session)
+                if staged_previous is not None:
+                    sessions.restore_rejected(turn.conversation_id, session, staged_previous, loaded_current)
+
+
+                else:
+                    sessions.reject(turn.conversation_id, session)
             if on_save_error is not None:
                 on_save_error()
             logging.getLogger(__name__).warning("Turn result could not be saved", extra={
@@ -193,7 +202,12 @@ async def _assemble_turn(
         else:
             if sessions is not None and session is not None:
                 if saved is None:
-                    sessions.reject(turn.conversation_id, session)
+                    if staged_previous is not None:
+                        sessions.restore_rejected(turn.conversation_id, session, staged_previous, loaded_current)
+
+
+                    else:
+                        sessions.reject(turn.conversation_id, session)
                 else:
                     sessions.saved(session, saved)
 

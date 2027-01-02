@@ -71,8 +71,9 @@ def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePoli
         message = messages[index]
         index += 1
         if not message.get("historical_tool"):
-            local = {key: message[key] for key in ("context_position", "context_current", "context_old") if key in message}
-            safe, n = policy.process([{key: value for key, value in message.items() if key not in local}])
+            local: dict[str, Any] = {key: message[key] for key in ("context_position", "context_current", "context_old") if key in message}
+            safe_items, n = policy.process([{key: value for key, value in message.items() if key not in local}])
+            safe: list[dict[str, Any]] = safe_items
             count += n
             view.extend({**item, **local} for item in safe)
             continue

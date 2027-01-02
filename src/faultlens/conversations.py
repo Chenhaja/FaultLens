@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -262,12 +262,12 @@ def cancel_turn(pool: ConnectionPool[Any], conversation_id: UUID, turn_id: UUID)
 
 def _cancel_view_investigation(conn: Any, conversation_id: UUID, turn: Any) -> UUID | None:
     if turn["investigation_id"] is not None or turn["status"] != "handed_off":
-        return turn["investigation_id"]
+        return cast(UUID | None, turn["investigation_id"])
     link = conn.execute(
         "SELECT investigation_id FROM investigation_turns WHERE conversation_id=%s AND turn_id=%s",
         (conversation_id, turn["id"]),
     ).fetchone()
-    return link["investigation_id"] if link is not None else None
+    return cast(UUID | None, link["investigation_id"]) if link is not None else None
 
 
 def cancel(pool: ConnectionPool[Any], conversation_id: UUID) -> dict[str, Any]:
