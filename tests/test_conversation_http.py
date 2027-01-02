@@ -351,7 +351,7 @@ def app(tmp_path: Path) -> Iterator[Harness]:
 
 
 def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
-    """An already migrated schema 30 remains accepted on subsequent migration runs."""
+    """An already migrated schema remains accepted on subsequent migration runs."""
     for _ in range(2):
         result = subprocess.run(
             [sys.executable, "-s", "-m", "faultlens.migrate"],
@@ -359,8 +359,51 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         )
         assert result.returncode == 0, result.stderr.decode(errors="replace")
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (33,)
+        latest_version = max(int(path.name.split("_", 1)[0]) for path in (ROOT / "migrations").glob("*.sql"))
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchone() == (latest_version,)
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
+
+
+def test_upgrade_preserves_a_legacy_handoff_without_assistant_body(app: Harness) -> None:
+    """Upgrading from before ReAct recovery keeps existing independent handoffs readable."""
+    from procrastinate.schema import SchemaManager
+
+    conversation_id, message_id, turn_id, investigation_id = (uuid4() for _ in range(4))
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version(version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for migration in sorted((ROOT / "migrations").glob("*.sql")):
+            version = int(migration.name.split("_", 1)[0])
+            if version > 34:
+                break
+            conn.execute(migration.read_text(encoding="utf-8"))
+            conn.execute("UPDATE faultlens_schema_version SET version=%s", (version,))
+        conn.execute("INSERT INTO conversations(id,next_seq) VALUES (%s,2)", (conversation_id,))
+        conn.execute(
+            "INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user','Legacy question',1)",
+            (message_id, conversation_id),
+        )
+        turn_job, investigation_job = [conn.execute(
+            "INSERT INTO procrastinate_jobs(queue_name,task_name,args) VALUES (%s,'test','{}') RETURNING id", (queue,)
+        ).fetchone()[0] for queue in ("conversations", "investigations")]
+        conn.execute(
+            "INSERT INTO turns(id,conversation_id,user_message_id,job_id,status) VALUES (%s,%s,%s,%s,'queued')",
+            (turn_id, conversation_id, message_id, turn_job),
+        )
+        conn.execute(
+            "INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,job_id,status,model_context) "
+            "VALUES (%s,%s,%s,%s,%s,'queued','[]')",
+            (investigation_id, conversation_id, message_id, turn_id, investigation_job),
+        )
+        conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s WHERE id=%s", (investigation_id, turn_id))
+
+    app.start()
+    history = app.history(str(conversation_id), "handed_off")
+    assert history["turns"][0]["investigation_id"] == str(investigation_id)
+    assert history["turns"][0]["assistant_message_id"] is None
+    assert [message["content"] for message in history["messages"]] == ["Legacy question"]
+    assert app.calls == []
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["pending-task", "started-task"])
@@ -592,6 +635,11 @@ def test_cancel_stops_worker_before_unlocking(app: Harness, running: bool) -> No
     done = app.history(conversation, "succeeded")
     assert len(done["messages"]) == 3
     assert len(app.calls) == int(running) + 1
+    if running:
+        events = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        turn_events = {line["event"] for line in events if line.get("turn_id") == turn["id"]}
+        assert "turn_cancelled" in turn_events
+        assert not turn_events & {"turn_completed", "turn_failed"}
 
 
 def test_cancel_before_model_admission_starts_no_call(app: Harness) -> None:
@@ -774,6 +822,8 @@ def test_worker_answer_context_and_refresh(app: Harness) -> None:
     history = app.history(conversation, "succeeded")
     assert [(m["role"], m["content"], m["seq"]) for m in history["messages"]] == [("user", "第一问", 1), ("assistant", "模型审计回答", 2)]
     assert history["turns"][0]["assistant_message_id"] == history["messages"][1]["id"]
+    assert history["turns"][0]["investigation_id"] is None
+    assert history["active_investigation"] is None
     assert "不应展示的推理" not in json.dumps(history, ensure_ascii=False)
     assert len(app.calls) == 1
     call = app.calls[0]
@@ -827,9 +877,19 @@ def test_total_model_deadline_visible_failure(app: Harness) -> None:
     data = app.history(conversation, "failed")
     assert time.monotonic() - started < 4
     assert data["turns"][0]["error_code"] == "model_timeout"
+    assert data["turns"][0]["error_message"] == "处理失败，未保存助手回答（model_timeout）"
     assert len(data["messages"]) == 1
     assert len(app.calls) == 1
-    failure_logs = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+    deadline = time.monotonic() + 2
+    while True:
+        failure_logs = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        turn_events = [line for line in failure_logs if line.get("turn_id") == data["turns"][0]["id"]]
+        outcome = next((line for line in turn_events if line["event"] in {"turn_failed", "turn_completed", "turn_cancelled"}), None)
+        if outcome is not None or time.monotonic() >= deadline:
+            break
+        threading.Event().wait(0.05)
+    assert outcome is not None and outcome["event"] == "turn_failed", turn_events
+    assert outcome["error_code"] == "model_timeout"
     model_failure = next(line for line in failure_logs if line["event"] == "model_failed")
     assert model_failure["exception_type"] == "ModelFailure"
     assert model_failure["stack"]
@@ -1171,6 +1231,7 @@ def test_unpersistable_input_is_rejected_before_enqueue(app: Harness, content: s
 
 def test_complete_response_and_reasoning_saved_in_success_transaction(app: Harness) -> None:
     """用提交约束检查完整响应与助手消息同事务，业务验收仍只通过 HTTP。"""
+    app.reply["choices"][0]["message"]["content"] = "  模型审计回答\n"
     app.reply["usage"] = {"prompt_tokens": 17, "completion_tokens": 8, "total_tokens": 25, "prompt_cache_hit_tokens": 0}
     app.start()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -1283,6 +1344,83 @@ def test_investigation_context_compacts_between_completed_batches_not_while_wait
     assert summaries
     assert all(not request["tools"] for request in summaries)
     assert "Investigate this exact independent anchor." in json.dumps(app.calls[-1]["body"])
+
+
+@pytest.mark.parametrize(("case", "error_code"), [
+    ("single", None),
+    ("multiple", "unsupported_tool_call"),
+    ("other-tool", "unsupported_tool_call"),
+    ("blank-scope", "invalid_investigation_tool_arguments"),
+], ids=["single", "multiple", "other-tool", "blank-scope"])
+def test_legacy_handoff_keeps_one_independent_investigation(app: Harness, case: str, error_code: str | None) -> None:
+    """Accept one legacy handoff and reject incompatible tool requests before queuing."""
+    create = {"id": "legacy-handoff", "type": "function", "function": {
+        "name": "another_tool" if case == "other-tool" else "create_investigation",
+        "arguments": json.dumps({"question": "Why is the service slow?", "scope": "  " if case == "blank-scope" else "User report only"}),
+    }}
+    calls = [create, {**create, "id": "second-legacy-handoff"}] if case == "multiple" else [create]
+    app.replies = [{"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": calls,
+    }}]}]
+    app.start()
+    conversation = app.create()
+    accepted = app.send(conversation, "Why is the service slow?")
+    assert accepted.status_code == 202
+    if error_code is None:
+        # Guard the legacy executor's durable input, not the new prompt envelope.
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            conn.execute("""CREATE FUNCTION require_handoff_source() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.model_context->0->>'id' IS DISTINCT FROM NEW.source_message_id::text
+                    OR NEW.model_context->0->>'role' IS DISTINCT FROM 'user' THEN
+                        RAISE EXCEPTION 'legacy model context lost its original source';
+                    END IF;
+                    RETURN NEW;
+                END $$""")
+            conn.execute("CREATE TRIGGER require_handoff_source BEFORE INSERT ON investigations FOR EACH ROW EXECUTE FUNCTION require_handoff_source()")
+    app.worker('''
+from procrastinate import App
+from faultlens import worker
+original = App.run_worker_async
+async def conversation_only(self, **kwargs):
+    return await original(self, **dict(kwargs, queues=["conversations"], wait=False))
+App.run_worker_async = conversation_only
+worker.main()
+''')
+    assert app.processes[-1].wait(timeout=20) == 0
+    assert len(app.calls) == 1
+    assert app.calls[0]["body"]["tools"] == [CREATE_INVESTIGATION_TOOL]
+
+    if error_code is not None:
+        rejected = app.history(conversation, "failed")
+        assert rejected["turns"][0]["error_code"] == error_code
+        assert rejected["turns"][0]["investigation_id"] is None
+        assert rejected["active_investigation"] is None
+        return
+    history = app.history(conversation, "handed_off")
+    identifier = history["turns"][0]["investigation_id"]
+    assert identifier is not None
+    assert history["active_investigation"]["id"] == identifier
+    assert history["turns"][0]["assistant_message_id"] is None
+    assert history["turns"][0]["observation"] == "调查已可靠排队。"
+    assert [message["role"] for message in history["messages"]] == ["user"]
+    investigation = app.client.get(f"/api/investigations/{identifier}")
+    assert investigation.status_code == 200
+    assert investigation.json()["status"] == "queued"
+    # The legacy enqueue can commit before Harness returns; handed_off alone
+    # does not prove that the originating job delivered its ReAct checkpoint.
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        job_status, model_turn, checkpoint = conn.execute(
+            "SELECT j.status, t.model_turn, t.turn_checkpoint "
+            "FROM turns t JOIN procrastinate_jobs j ON j.id=t.job_id WHERE t.id=%s",
+            (history["turns"][0]["id"],),
+        ).fetchone()
+    assert job_status == "succeeded", app.log_text()
+    assert model_turn == 1
+    receipt = checkpoint[-1]
+    assert receipt["role"] == "tool"
+    assert receipt["tool_call_id"] == "legacy-handoff"
+    assert json.loads(receipt["content"]) == {"investigation_id": identifier, "status": "queued"}
 
 
 def test_chat_handoff_creates_one_linked_investigation_report(app: Harness) -> None:

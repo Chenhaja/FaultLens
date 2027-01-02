@@ -1182,8 +1182,8 @@ def create_independent(
             investigation_id = uuid4()
             job_id = task.configure(connection=conn).defer(investigation_id=str(investigation_id))
             conn.execute(
-                "INSERT INTO investigations(id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,'queued',%s)",
-                (investigation_id, request_id, fingerprint, job_id, Jsonb(historical_context)),
+                "INSERT INTO investigations(id,turn_id,request_id,request_fingerprint,job_id,status,model_context) VALUES (%s,%s,%s,%s,%s,'queued',%s)",
+                (investigation_id, investigation_id, request_id, fingerprint, job_id, Jsonb(historical_context)),
             )
             for referenced_id in refs:
                 conn.execute(

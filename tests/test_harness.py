@@ -35,6 +35,20 @@ def test_result_vocabulary_includes_handoff_and_failed_is_turn_scoped() -> None:
     assert {status.value for status in AgentRunStatus} == {"none", "report", "handoff", "failed"}
 
 
+def test_harness_reports_delivery_rejection_as_a_turn_failure() -> None:
+    async def model(messages, tools):
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "answer"}}]}
+
+    async def reject_delivery(messages, result):
+        raise OSError("delivery rejected")
+
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput([], model), reject_delivery)))
+
+    assert result.status is AgentRunStatus.FAILED
+    assert result.error_code == "turn_delivery_failed"
+    assert result.assistant_content == ""
+
+
 def test_harness_persists_question_as_assistant_timeline_message() -> None:
     delivered = []
 

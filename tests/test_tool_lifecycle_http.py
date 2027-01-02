@@ -8,7 +8,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from test_conversation_http import Harness, app
+from test_conversation_http import Harness, ROOT, app
 from test_prometheus_http import PrometheusFixture
 from test_recovery_http import ONCE
 from faultlens.tool_pipeline import user_progress
@@ -66,7 +66,8 @@ def test_latest_schema_starts_http_and_drains_worker_without_model(app: Harness)
     app.start()
     assert app.client.get("/api/conversations").status_code == 200
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(35,)]
+        latest_version = max(int(path.name.split("_", 1)[0]) for path in (ROOT / "migrations").glob("*.sql"))
+        assert conn.execute("SELECT version FROM faultlens_schema_version").fetchall() == [(latest_version,)]
     drain(app)
     assert app.calls == []
 
