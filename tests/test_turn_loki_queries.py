@@ -411,26 +411,22 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
     assert len(app.calls) == 2 and not app.reply_overflow
     assert {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]} == {
         "ask_user", "read_context_message", "submit_service_mapping", "loki_discover", "loki_query_logs",
-        "loki_query_stats", "loki_read_evidence",
+        "loki_query_stats",
     }
     observed = _observations(app.calls[1]["body"]["messages"])
     assert [call_id for call_id, _ in observed] == ["rejected", "discover", "logs", "stats"]
     rejected, discovery, logs, stats = [result for _, result in observed]
     assert rejected == {"status": "failed", "error_code": "invalid_observation_arguments",
-                        "evidence_ids": [], "requeried": False}
+                        "requeried": False}
     assert discovery["status"] == logs["status"] == stats["status"] == "success"
     assert discovery["data"]["data"] == ["app", "level"]
     assert json.loads(logs["data"]["data"]["result"][0]["values"][0][1]) == {
         "private_field": "[REDACTED]", "event": "timeout",
     }
     assert stats["data"]["data"]["entries"] == 1
+    assert all("evidence_ids" not in item for _, item in observed)
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT id::text,call_id,target,value,sensitive_processed FROM turn_evidence "
-                            "WHERE turn_id=%s ORDER BY call_id", (turn["id"],)).fetchall() == [
-            (discovery["evidence_ids"][0], "discover", "labels", discovery["data"], False),
-            (logs["evidence_ids"][0], "logs", "logs", logs["data"], True),
-            (stats["evidence_ids"][0], "stats", "stats", stats["data"], False),
-        ]
+        assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn["id"],)).fetchall() == []
         receipts = conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                                 "WHERE turn_id=%s ORDER BY call_index", (turn["id"],)).fetchall()
     assert receipts == ([] if wal_failure else [
@@ -440,7 +436,7 @@ def test_native_worker_delivers_ordered_loki_siblings_and_history_does_not_reque
         assert "tool_intent_persistence_failed" in app.log_text()
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url)
-    assert detail.status_code == 200 and detail.json()["report"] == REPORT
+    assert detail.status_code == 200 and detail.json()["report"] == REPORT and detail.json()["evidence"] == []
     assert app.history(conversation) == history
     assert app.client.get(detail_url).json() == detail.json()
     calls = _calls(loki)

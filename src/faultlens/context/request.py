@@ -136,8 +136,12 @@ class ConversationContextPreparerAdapter:
         view = request(safe_messages)
         if not self.archive_tool_history:
             view = protocol_messages(view)
+        current_mappings = snapshot.service_mappings if snapshot is not None else []
+        if self.archive_tool_history:
+            current_mappings = [{key: value for key, value in mapping.items() if key != "evidence_id"}
+                                for mapping in current_mappings]
         mappings, mapping_count = (await self._read_service_mappings() if snapshot is None
-                                   else self.policy.process(snapshot.service_mappings))
+                                   else self.policy.process(current_mappings))
         if mappings:
             enriched = self._with_service_mappings(view, mappings, tools)
             if enriched is not view:

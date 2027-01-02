@@ -989,20 +989,17 @@ def test_worker_api_delivers_discovery_with_one_retry_and_no_history_requery(app
     assert history["active_investigation"]["status"] == "completed"
     assert len(app.calls) == 2 and not app.reply_overflow
     tools = {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]}
-    assert tools == PROMETHEUS_TOOLS
+    assert tools == PROMETHEUS_TOOLS - {"prometheus_read_evidence"}
     (bad_id, failed), (call_id, observed) = _tool_results(app.calls[1]["body"]["messages"])
     assert (bad_id, call_id) == ("bad-target", "discover")
-    assert failed == {"status": "failed", "error_code": "invalid_observation_arguments", "evidence_ids": [],
-                      "requeried": False}
+    assert failed == {"status": "failed", "error_code": "invalid_observation_arguments", "requeried": False}
     assert observed["status"] == "success" and observed["data"]["data"] == [
         {"job": "api", "private_field": "[REDACTED]"},
     ]
-    evidence_id, = observed["evidence_ids"]
+    assert "evidence_ids" not in observed
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT id::text,source,model_turn,call_id,value,sensitive_processed FROM turn_evidence "
-                            "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn_id)).fetchall() == [
-            (evidence_id, "prometheus", 1, "discover", observed["data"], True),
-        ]
+        assert conn.execute("SELECT id FROM turn_evidence WHERE conversation_id=%s AND turn_id=%s",
+                            (conversation, turn_id)).fetchall() == []
         assert conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                             "WHERE turn_id=%s ORDER BY call_index", (turn_id,)).fetchall() == [
             (0, 1, "prometheus_discover"),

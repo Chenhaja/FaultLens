@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
@@ -135,6 +136,7 @@ class AgentRunInput:
     trajectory: TurnTrajectory | None = None
     encode_result: Callable[[Any], str] = encode_tool_result
     observation_proof: Callable[[ToolCall, str], dict[str, Any] | None] | None = None
+    observation_connections: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def execution_generation(self) -> tuple[str, int]:
@@ -261,6 +263,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     tool_message: dict[str, Any] = {"role": "tool", "tool_call_id": call.call_id, "content": body}
                     if runtime.trajectory is not None:
                         tool_message["trajectory_position"] = (runtime.turn_id, assistant_step_seq + index)
+                        if (tag := runtime.observation_connections.get(call.name)) is not None:
+                            tool_message["observation_connection"] = tag
                         if runtime.observation_proof is not None and (proof := runtime.observation_proof(call, body)):
                             tool_message["observation_proof"] = proof
                     if runtime.stage_temporary_result is not None and (pending := temporary.pop(call.call_id, None)) is not None:

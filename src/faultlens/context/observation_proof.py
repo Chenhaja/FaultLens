@@ -35,9 +35,21 @@ def visible_proofs(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]
         member = message.get("trajectory_position")
         proof = message.get("observation_proof")
         body = message.get("content")
-        if (message.get("role") == "tool" and isinstance(proof, dict) and isinstance(body, str)
-                and member == (proof.get("turn_id"), proof.get("step_seq"))
-                and proof.get("body") == _digest(body)):
+        if (message.get("role") != "tool" or not isinstance(proof, dict) or not isinstance(body, str)
+                or member != (proof.get("turn_id"), proof.get("step_seq")) or proof.get("body") != _digest(body)
+                or type(proof.get("step_seq")) is not int or proof["step_seq"] < 1
+                or type(proof.get("model_turn")) is not int or proof["model_turn"] < 1
+                or not isinstance(proof.get("turn_id"), str) or not isinstance(proof.get("matches"), list)
+                or not 1 <= len(proof["matches"]) <= 3
+                or any(not isinstance(item, str) or len(item) != 64 for item in proof["matches"])):
+            continue
+        try:
+            UUID(proof["turn_id"])
+            outcome = json.loads(body)
+        except (ValueError, RecursionError):
+            continue
+        if (isinstance(outcome, dict) and outcome.get("status") == "success"
+                and outcome.get("completeness") == "complete" and not outcome.get("truncated")):
             proofs.append(proof)
     return tuple(proofs)
 

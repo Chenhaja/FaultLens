@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from hashlib import sha256
 from typing import Any
 
 from faultlens.tool_pipeline import encode_tool_result
@@ -10,6 +11,43 @@ from faultlens.tool_pipeline import encode_tool_result
 
 TurnTrajectory = list[dict[str, Any]]
 MAX_RESULT_BODY_TOKENS = 8_000
+
+
+def observation_connection(source: str, url: str) -> str:
+    """Exact configured source/connection correlation, never transported to the model."""
+    return sha256(json.dumps([source, url], ensure_ascii=True).encode()).hexdigest()
+
+
+def authorized_history(messages: list[dict[str, Any]], *, sources: Mapping[str, str],
+                       connections: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Omit a whole historical observation batch if any source is no longer authorized."""
+    eligible = {source: observation_connection(source, url) for source, url in connections.items()}
+    view: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        assistant = messages[index]
+        index += 1
+        if not assistant.get("historical_tool") or not assistant.get("tool_calls"):
+            view.append(assistant)
+            continue
+        results = []
+        while index < len(messages) and messages[index].get("role") == "tool":
+            results.append(messages[index])
+            index += 1
+        calls = assistant["tool_calls"]
+        if len(calls) != len(results):
+            continue
+        for call, result in zip(calls, results, strict=True):
+            name = call["function"]["name"]
+            if result["tool_call_id"] != call["id"] or not result.get("historical_tool"):
+                break
+            if (source := sources.get(name)) is not None:
+                tag = eligible.get(source)
+                if tag is None or result.get("observation_connection") != tag:
+                    break
+        else:
+            view.extend([assistant, *results])
+    return view
 
 
 def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str:
@@ -25,27 +63,77 @@ def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str
                     "observed_start", "observed_end", "observed_at", "source"):
             if isinstance((value := result.get(key)), (str, int, float, bool)):
                 metadata[key] = value[:256] if isinstance(value, str) else value
-    # A marked string preview preserves useful leading material without
-    # passing a sliced JSON object as if it were a complete observation.
-    lo, hi = 0, len(content)
-    bounded = encode_tool_result(metadata)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        candidate = encode_tool_result({**metadata, "body_preview": content[:mid]})
-        if count_tokens(candidate) <= MAX_RESULT_BODY_TOKENS:
-            lo, bounded = mid, candidate
-        else:
-            hi = mid - 1
-    return bounded
+    # Preserve complete, normalized JSON instead of a cut JSON string. The
+    # existing replay policy can safely re-scrub complete nested values.
+    def keep(value: Any, replace_value: Callable[[Any], None], size: int) -> None:
+        def fits(candidate: Any) -> bool:
+            replace_value(candidate)
+            return count_tokens(encode_tool_result(metadata)) <= MAX_RESULT_BODY_TOKENS
+
+        if isinstance(value, dict):
+            items = list(value.items())
+            count = maximal_prefix(len(items), lambda end: fits(dict(items[:end])))
+            if count < len(items) and size > 0:
+                key, child = items[count]
+                prefix = dict(items[:count])
+                keep(child, lambda part: replace_value({**prefix, key: part}), size - 1)
+                if count_tokens(encode_tool_result(metadata)) > MAX_RESULT_BODY_TOKENS:
+                    replace_value(prefix)
+            return
+        if isinstance(value, list):
+            count = maximal_prefix(len(value), lambda end: fits(value[:end]))
+            if count < len(value) and size > 0:
+                prefix = value[:count]
+                keep(value[count], lambda part: replace_value([*prefix, part]), size - 1)
+                if count_tokens(encode_tool_result(metadata)) > MAX_RESULT_BODY_TOKENS:
+                    replace_value(prefix)
+            return
+        if (isinstance(value, str) and size > 0
+                and not value.lstrip().startswith(("{", "["))):
+            maximal_prefix(len(value), lambda end: fits(value[:end]))
+        elif not fits(value):
+            replace_value(None)
+
+    def maximal_prefix(length: int, fits: Callable[[int], bool]) -> int:
+        lo, hi = 0, length
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        fits(lo)
+        return lo
+
+    keep(result, lambda preview: metadata.update(body_preview=preview), 16)
+    candidate = encode_tool_result(metadata)
+    if count_tokens(candidate) <= MAX_RESULT_BODY_TOKENS:
+        return candidate
+    del metadata["body_preview"]
+    return encode_tool_result(metadata)
 
 
 def archive_batch(trajectory: TurnTrajectory, step_seq: int, assistant: dict[str, Any],
                   results: list[dict[str, Any]]) -> None:
     """Copy only the assistant call and result protocol, not reasoning or dialogue."""
-    trajectory.append({"step_seq": step_seq, "content": assistant.get("content"),
-                       "tool_calls": assistant["tool_calls"], "results": [
+    calls = assistant["tool_calls"]
+    content = assistant.get("content")
+    if len(calls) == len(results) == 1 and calls[0]["function"]["name"] == "ask_user":
+        receipt = json.loads(results[0]["content"])
+        if isinstance(receipt, dict) and receipt.get("status") == "question":
+            # The formal assistant message owns the real question. Keep the
+            # control receipt and a valid protocol pair, not a second question.
+            function = calls[0]["function"]
+            arguments = json.loads(function["arguments"])
+            arguments["question"] = "[Delivered as the assistant message.]"
+            calls = [{**calls[0], "function": {**function, "arguments": encode_tool_result(arguments)}}]
+            results = [{**results[0], "content": encode_tool_result({
+                key: receipt[key] for key in ("status", "question_id", "call_id") if key in receipt
+            })}]
+            content = None
+    trajectory.append({"step_seq": step_seq, "content": content, "tool_calls": calls, "results": [
         {"step_seq": step_seq + offset, "tool_call_id": result["tool_call_id"], "content": result["content"],
-         **({"observation_proof": proof} if (proof := result.get("observation_proof")) else {})}
+        **{key: result[key] for key in ("observation_proof", "observation_connection") if key in result}}
         for offset, result in enumerate(results, start=1)
     ]})
 
@@ -69,25 +157,35 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
             if not isinstance(call, dict) or not isinstance(result, dict):
                 break
             call_id, result_body = call.get("id"), result.get("content")
+            function = call.get("function")
             if (not isinstance(call_id, str) or not call_id or call_id in ids
+                    or call.get("type") != "function" or not isinstance(function, dict)
+                    or not isinstance(function.get("name"), str) or not isinstance(function.get("arguments"), str)
                     or result.get("tool_call_id") != call_id or result.get("step_seq") != step + offset
                     or not isinstance(result_body, str)):
                 break
             try:
-                json.loads(result_body)
+                body = json.loads(result_body)
+                if not isinstance(json.loads(function["arguments"]), dict):
+                    break
             except (ValueError, RecursionError):
                 break
             ids.add(call_id)
             result_step = step + offset
             replay_id = f"history-{turn_seq}-{result_step}"
             batch_calls.append({**call, "id": replay_id})
+            if (call["function"]["name"] == "ask_user" and isinstance(body, dict)
+                    and body.get("status") == "question" and body.get("call_id") == call_id):
+                result_body = encode_tool_result({**body, "call_id": replay_id})
             batch_results.append({"role": "tool", "tool_call_id": replay_id, "content": result_body,
                                   "id": f"trajectory:{turn_seq}:{result_step}", "historical_tool": True,
                                   "trajectory_position": (turn_id, result_step),
-                                  "observation_proof": result.get("observation_proof")})
+                                  "observation_proof": result.get("observation_proof"),
+                                  "observation_connection": result.get("observation_connection")})
         else:
             messages.append({"role": "assistant", "content": batch.get("content"), "tool_calls": batch_calls,
-                             "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True})
+                             "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True,
+                             "historical_turn_seq": turn_seq})
             messages.extend(batch_results)
     return messages
 
@@ -96,7 +194,7 @@ def disambiguate_replay(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remap history against any current wire IDs, without changing their identity."""
     occupied = {call["id"] for message in messages if not message.get("historical_tool")
                 for call in message.get("tool_calls", ())}
-    replacements: dict[str, str] = {}
+    replacements: dict[str, tuple[str, str]] = {}
     view = []
     for message in messages:
         if message.get("historical_tool"):
@@ -106,10 +204,16 @@ def disambiguate_replay(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     original = candidate = call["id"]
                     while candidate in occupied:
                         candidate = "h-" + candidate
-                    replacements[original] = candidate
+                    replacements[original] = candidate, call["function"]["name"]
                     occupied.add(candidate)
-                message["tool_calls"] = [{**call, "id": replacements[call["id"]]} for call in calls]
+                message["tool_calls"] = [{**call, "id": replacements[call["id"]][0]} for call in calls]
             else:
-                message["tool_call_id"] = replacements[message["tool_call_id"]]
+                original = message["tool_call_id"]
+                candidate, tool = replacements[original]
+                message["tool_call_id"] = candidate
+                if candidate != original and tool == "ask_user":
+                    receipt = json.loads(message["content"])
+                    if isinstance(receipt, dict) and receipt.get("call_id") == original:
+                        message["content"] = encode_tool_result({**receipt, "call_id": candidate})
         view.append(message)
     return view

@@ -195,27 +195,22 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert len(app.calls) == 2 and not app.reply_overflow
         assert {item["function"]["name"] for item in app.calls[0]["body"]["tools"]} == {
             "ask_user", "read_context_message", "submit_service_mapping",
-            "prometheus_discover", "prometheus_query", "prometheus_read_evidence",
+            "prometheus_discover", "prometheus_query",
         }
         failed_call, metric_call = [m for m in app.calls[1]["body"]["messages"] if m["role"] == "tool"]
         assert [failed_call["tool_call_id"], metric_call["tool_call_id"]] == ["invalid-metric", "metric-one"]
         failed = json.loads(failed_call["content"])
-        assert failed == {"status": "failed", "error_code": "invalid_promql", "evidence_ids": [], "requeried": False}
+        assert failed == {"status": "failed", "error_code": "invalid_promql", "requeried": False}
         payload = json.loads(metric_call["content"])
         assert payload["status"] == "success" and payload["completeness"] == "complete"
         sample, = payload["data"]["data"]["result"]
         assert sample == {"metric": {"job": "api", "private_field": "[REDACTED]", "trace": "[REDACTED]",
                                      "echoed_token": "[REDACTED]"}, "value": [1700000000, "1"]}
-        evidence_id, = payload["evidence_ids"]
+        assert 'evidence_ids' not in payload
         root = f"/api/investigations/{turn['investigation_id']}"
         detail = app.client.get(root)
         assert detail.status_code == 200 and detail.json()["report"] == report
-        card, = detail.json()["evidence"]
-        assert (card["id"], card["source"], card["target"], card["available"]) == (evidence_id, "prometheus", "query", True)
-        assert card["query"] is None and "value" not in card
-        assert app.client.get(f"{root}/evidence").json()["evidence"] == [card]
-        snapshot = app.client.get(f"{root}/evidence/{evidence_id}")
-        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"]["result"] == [sample]
+        assert detail.json()['evidence'] == [] and app.client.get(f'{root}/evidence').json()['evidence'] == []
         calls = detail.json()["tool_calls"]
         assert len(calls) == (0 if write_failure in {"progress", "notification"} else 2)
         terminal = "unknown" if write_failure == "terminal" else "completed"
@@ -226,15 +221,14 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         for index, (call, status) in enumerate(zip(calls, ("failed", terminal))):
             assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
                             "call_index": index, "status": status, "result": {}}
-        assert "metric-one" not in detail.text + snapshot.text
-        assert all(secret not in detail.text + snapshot.text + json.dumps(history) + app.log_text()
+        assert "metric-one" not in detail.text
+        assert all(secret not in detail.text + json.dumps(history) + app.log_text()
                    for secret in (private_label, source_token, "fixture field value"))
-        # Verify private ownership and WAL separately from the safe evidence DTO.
+        # Keep intent and archive persistence independent of the removed Evidence store.
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             assert conn.execute(
-                "SELECT id::text,source,model_turn,call_id,query,value,sensitive_processed FROM turn_evidence "
-                "WHERE conversation_id=%s AND turn_id=%s", (conversation, turn["id"]),
-            ).fetchall() == [(evidence_id, "prometheus", 1, "metric-one", "up", payload["data"], True)]
+                "SELECT id FROM turn_evidence WHERE conversation_id=%s AND turn_id=%s", (conversation, turn["id"]),
+            ).fetchall() == []
             records = conn.execute(
                 "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                 "WHERE conversation_id=%s AND turn_id=%s ORDER BY call_index", (conversation, turn["id"]),
@@ -665,131 +659,45 @@ def test_historical_evidence_read_auth_is_independent_of_model_egress(app: Harne
     assert not app.calls
 
 
-def test_conversation_series_discovery_pages_preserve_durable_evidence(app: Harness) -> None:
-    """The model gets a card and two explicit pages; storage keeps the 218 KiB discovery."""
+def test_large_series_discovery_is_bounded_without_an_original_readback(app: Harness) -> None:
     from faultlens.tokens import load_tokenizer
 
-    tokenizer = app.env["FAULTLENS_TOKENIZER_PATH"]
-    counter = load_tokenizer(tokenizer)
+    configure_budget = {
+        "FAULTLENS_MAX_INPUT_TOKENS": "9216", "FAULTLENS_MODEL_CONTEXT_TOKENS": "9344",
+        "FAULTLENS_MAX_CONTEXT_BYTES": "1048576", "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
+    }
     fixture = PrometheusFixture()
-    series = [
-        {"__name__": "http_requests_total", "job": "api", "instance": f"node-{index:04d}:8080",
-         "route": f"/synthetic/{index:04d}", "description": "synthetic-series-" * 6}
-        for index in range(800)
-    ]
-    payload = {"status": "success", "data": series, "warnings": [], "infos": []}
-    padding = 218 * 1024 - len(json.dumps(payload).encode())
-    assert padding > 0
-    series[-1]["description"] += "x" * padding
-    assert len(json.dumps(payload).encode()) == 218 * 1024
-    observed: dict[str, Any] = {}
-
-    def reply(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return {"choices": [{"finish_reason": "tool_calls", "message": {
-            "role": "assistant", "content": None, "tool_calls": [{
-                "id": call_id, "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
-            }],
-        }}]}
-
-    def read_first_page(body: dict[str, Any]) -> dict[str, Any]:
-        card = json.loads(body["messages"][-1]["content"])
-        assert card["kind"] == "evidence_reference"
-        assert card["read_tool"] == "prometheus_read_evidence"
-        assert card["requires_explicit_read"] is True and "data" not in card
-        observed["evidence_id"], = card["evidence_ids"]
-        return reply("read-series-first", card["read_tool"], {
-            "evidence_id": observed["evidence_id"], "limit": 800,
-        })
-
-    def continue_page(body: dict[str, Any]) -> dict[str, Any]:
-        result = json.loads(body["messages"][-1]["content"])
-        assert result["status"] == "success" and result["requeried"] is False
-        assert result["evidence_ids"] == [observed["evidence_id"]]
-        page = result["data"]
-        assert page["format"] == "json_records" and page["records"]
-        assert page["cursor"] == 0 and page["view_partial"] is True
-        assert isinstance(result["next_cursor"], str) and result["next_cursor"].startswith("v1.")
-        assert result["next_cursor"] == page["next_cursor"]
-        observed["first"] = result
-        return reply("read-series-next", "prometheus_read_evidence", {
-            "evidence_id": observed["evidence_id"], "cursor": result["next_cursor"], "limit": 800,
-        })
-
-    report = "Two explicit pages were read. Unread series remain; root cause is undetermined."
-
-    def finish_after_second_page(body: dict[str, Any]) -> dict[str, Any]:
-        result = json.loads(body["messages"][-1]["content"])
-        assert result["status"] == "success" and result["requeried"] is False
-        assert result["evidence_ids"] == [observed["evidence_id"]]
-        page = result["data"]
-        assert page["format"] == "json_records" and page["records"]
-        assert page["cursor"] == observed["first"]["next_cursor"]
-        assert page["view_partial"] is True and page["has_more"] is True
-        assert result["next_cursor"] == page["next_cursor"] != page["cursor"]
-        first_paths = {record["path"] for record in observed["first"]["data"]["records"]}
-        assert first_paths.isdisjoint(record["path"] for record in page["records"])
-        observed["second"] = result
-        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]}
-
     try:
-        fixture.payload = payload
-        app.env.update({
-            "FAULTLENS_PROMETHEUS_URL": fixture.url,
-            "FAULTLENS_TEST_TOKENIZER_PATH": tokenizer,
-            "FAULTLENS_TOKENIZER_PATH": tokenizer,
-            "FAULTLENS_MAX_INPUT_TOKENS": "9216",
-            "FAULTLENS_MAX_OUTPUT_TOKENS": "128",
-            "FAULTLENS_MODEL_CONTEXT_TOKENS": "9344",
-            "FAULTLENS_TOKEN_RESERVE": "32",
-            "FAULTLENS_MAX_CONTEXT_BYTES": "1048576",
-            "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
-            "FAULTLENS_MODEL_TIMEOUT_SECONDS": "30",
-        })
+        configure_conversation_metric(app, fixture)
+        app.env.update(configure_budget)
+        series = [{"job": "api", "instance": f"node-{index:04d}:8080",
+                   "description": "synthetic-series-" * 10} for index in range(800)]
+        fixture.payload = {"status": "success", "data": series, "warnings": [], "infos": []}
+        counter = load_tokenizer(app.env["FAULTLENS_TOKENIZER_PATH"])
+        assert counter.count_tool_body(json.dumps(fixture.payload)) > 8_000
+        report = "Series results were truncated; no root cause is established."
         app.replies = [
-            reply("discover-series", "prometheus_discover", {"operation": "series", "match": ['{job="api"}']}),
-            read_first_page, continue_page, finish_after_second_page,
+            {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
+                "id": "discover-series", "type": "function", "function": {"name": "prometheus_discover",
+                    "arguments": json.dumps({"operation": "series", "match": ['{job="api"}']}),
+                },
+            }]}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": report}}]},
         ]
         app.start(worker=True)
-        app.wait_for_worker_startup(timeout=30)
         conversation = app.create()
-        accepted = app.send(conversation, "Investigate API errors using saved series evidence.")
-        assert accepted.status_code == 202, accepted.text
+        assert app.send(conversation, "Inspect the bounded series discovery").status_code == 202
         turn, = app.history(conversation, "handed_off")["turns"]
-        assert turn["id"] == accepted.json()["id"] and turn["result_type"] == "report"
-        identifier = turn["investigation_id"]
-        detail = app.client.get(f"/api/investigations/{identifier}")
-        assert detail.status_code == 200 and detail.json()["report"] == report
-        card, = detail.json()["evidence"]
-        assert card["id"] == observed["evidence_id"] and card["available"] and "value" not in card
-        assert len(app.calls) == 4 and not app.reply_overflow
-        assert app.replies == []
-        for call in app.calls:
-            request = call["body"]
-            assert request["tools"] and request["messages"]
-            estimated = counter.estimate(request)
-            assert estimated + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= int(app.env["FAULTLENS_MAX_INPUT_TOKENS"])
-            assert estimated + request["max_tokens"] + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= int(app.env["FAULTLENS_MODEL_CONTEXT_TOKENS"])
+        detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
+        assert detail.status_code == 200 and detail.json()["report"] == report and not detail.json()["evidence"]
         assert len(fixture.calls) == 1 and fixture.calls[0].startswith("/api/v1/series?")
-        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-            evidence_rows = conn.execute(
-                "SELECT id,value FROM turn_evidence WHERE conversation_id=%s AND turn_id=%s",
-                (conversation, turn["id"]),
-            ).fetchall()
-            intents = conn.execute(
-                "SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
-                "WHERE conversation_id=%s AND turn_id=%s ORDER BY assistant_step_seq,call_index",
-                (conversation, turn["id"]),
-            ).fetchall()
-            context, = conn.execute("SELECT turn_checkpoint FROM turns WHERE id=%s", (turn["id"],)).fetchone()
-        assert len(evidence_rows) == 1
-        assert str(evidence_rows[0][0]) == observed["evidence_id"]
-        assert evidence_rows[0][1]["data"] == series
-        assert intents == [(0, 0, "prometheus_discover"), (2, 0, "prometheus_read_evidence"),
-                           (4, 0, "prometheus_read_evidence")]
-        assert context is None
-        snapshot = app.client.get(f"/api/investigations/{identifier}/evidence/{observed['evidence_id']}")
-        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"] == series
-        assert len(fixture.calls) == 1 and len(app.calls) == 4
+        assert len(app.calls) == 2 and not app.reply_overflow
+        request = app.calls[-1]["body"]
+        body, = [part["content"] for part in request["messages"] if part["role"] == "tool"]
+        result = json.loads(body)
+        assert result["status"] == "success" and result["truncated"] is True
+        assert result["truncation_reason"] == "tool_result_token_limit" and "evidence_ids" not in result
+        assert counter.count_tool_body(body) <= 8_000
+        assert counter.estimate(request) + int(app.env["FAULTLENS_TOKEN_RESERVE"]) <= 9216
     finally:
         fixture.close()

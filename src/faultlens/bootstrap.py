@@ -21,7 +21,7 @@ from faultlens.context.report_request import project_no_tool_request
 from faultlens.context.request import (
     ConversationContextPreparerAdapter, fit_optional_service_mappings, project_conversation_dialogue,
 )
-from faultlens.context.turn_trajectory import disambiguate_replay
+from faultlens.context.turn_trajectory import authorized_history, disambiguate_replay, observation_connection
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
@@ -109,6 +109,14 @@ def assemble_claimed_turn(
     observation_tools = {name: partial(executor, process=policy.process)
                          for name, (config, executor) in observation_bindings.items() if config is not None}
     observation_sources = {name: name.split("_", 1)[0] for name in observation_bindings} | READ_EVIDENCE_TOOLS
+
+    def project_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return authorized_history(messages, sources=observation_sources,
+                                  connections=connections if settings.allow_egress else {})
+
+    observation_tags = {name: observation_connection(source, connections[source])
+                        for name, source in observation_sources.items()
+                        if name in observation_tools and source in connections and settings.allow_egress}
     saved_reads = {} if archive_tool_history else {
         name: source for name, source in READ_EVIDENCE_TOOLS.items() if source in connections
     }
@@ -260,11 +268,11 @@ def assemble_claimed_turn(
 
     def model_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Coroutine[Any, Any, dict[str, Any]]:
         if temporary is None:
-            request = disambiguate_replay(messages)
+            request = disambiguate_replay(project_history(messages))
 
             async def send_archive_request() -> dict[str, Any]:
                 nonlocal last_visible
-                view = project_no_tool_request(request) if tools == [] else request
+                view = project_no_tool_request(request, distinguish_history=True) if tools == [] else request
                 view = fit_optional_service_mappings(settings, view, tools)
                 view = preparer.project_historical_topology(view, tools)
                 # Last request-shaping boundary: #85 must apply any batch
@@ -336,4 +344,6 @@ def assemble_claimed_turn(
         snapshot_preparer=preparer,
         count_tool_body=settings.token_counter.count_tool_body if archive_tool_history else None,
         observation_proof=mapping_proof if archive_tool_history else None,
+        observation_connections=observation_tags if archive_tool_history else {},
+        project_history=project_history if archive_tool_history else None,
     )

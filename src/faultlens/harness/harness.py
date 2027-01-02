@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Awaitable, Callable, Coroutine, Mapping
 from uuid import UUID
@@ -87,6 +87,8 @@ class ClaimedTurnInput:
     snapshot_preparer: SnapshotPreparer | None = None
     count_tool_body: Callable[[str], int] | None = None
     observation_proof: Callable[[ToolCall, str], dict[str, Any] | None] | None = None
+    observation_connections: Mapping[str, str] = field(default_factory=dict)
+    project_history: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None
 
 
 async def _assemble_turn(
@@ -106,6 +108,9 @@ async def _assemble_turn(
         history = replace(loaded.context, messages=session.messages(loaded.current), saved_summary=session.summary)
     else:
         history = await turn.context.load()
+
+    if turn.project_history is not None:
+        history = replace(history, messages=turn.project_history(history.messages))
 
     async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
@@ -188,6 +193,7 @@ async def _assemble_turn(
             after_batch=turn.bind_after_batch(selected_investigation_id) if turn.bind_after_batch else None,
             stage_temporary_result=turn.stage_temporary_result,
             trajectory=trajectory, observation_proof=turn.observation_proof,
+            observation_connections=turn.observation_connections,
             encode_result=(partial(bounded_tool_content, count_tokens=turn.count_tool_body)
                            if turn.count_tool_body is not None else encode_tool_result),
         ),

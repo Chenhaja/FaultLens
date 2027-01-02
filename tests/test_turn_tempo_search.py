@@ -633,20 +633,15 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     assert turn["id"] == turn_id and turn["result_type"] == "report"
     assert len(app.calls) == 2 and not app.reply_overflow
     tools = {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]}
-    assert tools == {"ask_user", "read_context_message", "submit_service_mapping"} | TEMPO_TOOLS
+    assert tools == {"ask_user", "read_context_message", "submit_service_mapping"} | (TEMPO_TOOLS - {"tempo_read_evidence"})
     tool_messages = [message for message in app.calls[1]["body"]["messages"] if message["role"] == "tool"]
     assert [message["tool_call_id"] for message in tool_messages] == ["invalid", "search"]
     failed, observed = [json.loads(message["content"]) for message in tool_messages]
-    assert failed == {"status": "failed", "error_code": "invalid_observation_arguments", "evidence_ids": [],
-                      "requeried": False}
+    assert failed == {"status": "failed", "error_code": "invalid_observation_arguments", "requeried": False}
     assert observed["status"] == "success" and observed["data"]["data"]["traces"][0]["private_field"] == "[REDACTED]"
-    evidence_id, = observed["evidence_ids"]
+    assert "evidence_ids" not in observed
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        # Ownership and WAL retain their storage contract separately from the public DTO.
-        assert conn.execute("SELECT id::text,value,sensitive_processed FROM turn_evidence "
-                            "WHERE turn_id=%s AND call_id='search'", (turn_id,)).fetchall() == [
-            (evidence_id, observed["data"], True),
-        ]
+        assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == []
         receipts = conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls "
                                 "WHERE turn_id=%s ORDER BY call_index", (turn_id,)).fetchall()
         assert receipts == ([] if wal_failure else [(0, 1, "tempo_search")])
@@ -656,7 +651,7 @@ def test_worker_delivers_ordered_tempo_search_and_reads_history_without_requery(
     detail = app.client.get(detail_url)
     assert detail.status_code == 200 and detail.json()["report"] == REPORT
     _assert_public_timeline(detail.json(), [("tempo_search", "failed"), ("tempo_search", "completed")])
-    _assert_public_evidence(app, detail_url, detail.json(), {evidence_id: ("search", observed["data"]["data"])})
+    assert detail.json()["evidence"] == []
     assert app.history(conversation) == history
     assert app.client.get(f"/api/investigations/{turn['investigation_id']}").json() == detail.json()
     assert tempo.calls == [SEARCH_REQUEST] and len(app.calls) == 2
@@ -776,11 +771,8 @@ def test_worker_publishes_committed_batch_while_topology_write_is_delayed(
                 assert len(requests) == 2
                 results = _observations((requests[1]["messages"], None))
                 assert [(call, result["status"]) for call, result in results] == [("trace", "success"), ("sibling", "success")]
-                for (_, observed), target in zip(results, ("trace", "tags"), strict=True):
-                    evidence_id, = observed["evidence_ids"]
-                    snapshot = client.get(f"{root}/evidence/{evidence_id}")
-                    assert snapshot.status_code == 200 and snapshot.json()["target"] == target
-                    assert snapshot.json()["value"]["data"] == observed["data"]["data"]
+                assert detail.json()["evidence"] == []
+                assert all("evidence_ids" not in observed for _, observed in results)
             # Give the unblocked background transaction time to finish before the later Turn.
             deadline = monotonic() + 5
             while gate.execute("SELECT 1 FROM pg_stat_activity WHERE pid=%s", waiting_writer).fetchone():
@@ -843,7 +835,7 @@ def test_native_worker_topology_write_failure_does_not_interrupt_committed_obser
     invalid, sample = _observations((app.calls[1]["body"]["messages"], None))
     assert invalid[0] == "invalid" and invalid[1]["error_code"] == "invalid_trace_id"
     assert sample[0] == "sample" and sample[1]["status"] == "success"
-    evidence_id, = sample[1]["evidence_ids"]
+    assert "evidence_ids" not in sample[1]
     assert tempo.calls == [("/api/traces/trace-1", {})]
 
     deadline = monotonic() + 5
@@ -857,14 +849,14 @@ def test_native_worker_topology_write_failure_does_not_interrupt_committed_obser
     assert (failure["turn_id"], failure["model_round"], failure["error_code"]) == (turn_id, 1, "refresh_failed")
     assert private not in app.log_text()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT id::text FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == [(evidence_id,)]
+        assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn_id,)).fetchall() == []
         assert conn.execute("SELECT count(*) FROM turn_topology_batches").fetchone() == (0,)
         assert conn.execute("SELECT count(*) FROM topology_refresh_evidence").fetchone() == (0,)
     detail_url = f"/api/investigations/{turn['investigation_id']}"
     detail = app.client.get(detail_url).json()
     assert detail["report"] == REPORT
     _assert_public_timeline(detail, [("tempo_read_trace", "failed"), ("tempo_read_trace", "completed")])
-    _assert_public_evidence(app, detail_url, detail, {evidence_id: ("trace", sample[1]["data"]["data"])})
+    assert detail["evidence"] == []
     assert tempo.calls == [("/api/traces/trace-1", {})] and len(app.calls) == 2
 
 
@@ -890,20 +882,17 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_e
     assert turn["id"] == accepted.json()["id"] and turn["result_type"] == "report"
     assert {schema["function"]["name"] for schema in app.calls[0]["body"]["tools"]} == {
         "ask_user", "read_context_message", "submit_service_mapping",
-    } | TEMPO_TOOLS
+    } | (TEMPO_TOOLS - {"tempo_read_evidence"})
     results = _observations((app.calls[1]["body"]["messages"], None))
     assert [call_id for call_id, _ in results] == ["invalid", "discovery", "trace"]
     failed, discovery, trace = (result for _, result in results)
-    assert failed["error_code"] == "invalid_trace_id" and failed["evidence_ids"] == []
+    assert failed["error_code"] == "invalid_trace_id"
+    assert all("evidence_ids" not in observed for _, observed in results)
     assert discovery["data"]["data"]["values"] == ["checkout"]
     spans = trace["data"]["data"]["batches"][0]["scopeSpans"][0]["spans"]
     assert spans[1]["parentSpanId"] == spans[0]["spanId"] == "span-root"
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-        assert conn.execute("SELECT target,id::text,value FROM turn_evidence WHERE turn_id=%s ORDER BY target",
-                            (turn["id"],)).fetchall() == [
-            ("tag_values:service.name", discovery["evidence_ids"][0], discovery["data"]),
-            ("trace:trace-1", trace["evidence_ids"][0], trace["data"]),
-        ]
+        assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn["id"],)).fetchall() == []
         assert conn.execute("SELECT assistant_step_seq,call_index,tool_name FROM tool_calls WHERE turn_id=%s ORDER BY call_index",
                             (turn["id"],)).fetchall() == [(0, 1, "tempo_discover"), (0, 2, "tempo_read_trace")]
     detail_url = f"/api/investigations/{turn['investigation_id']}"
@@ -912,10 +901,7 @@ def test_worker_delivers_tempo_discovery_and_trace_detail_without_exposing_raw_e
     _assert_public_timeline(detail.json(), [
         ("tempo_read_trace", "failed"), ("tempo_discover", "completed"), ("tempo_read_trace", "completed"),
     ])
-    _assert_public_evidence(app, detail_url, detail.json(), {
-        discovery["evidence_ids"][0]: ("tag_values", discovery["data"]["data"]),
-        trace["evidence_ids"][0]: ("trace", trace["data"]["data"]),
-    })
+    assert detail.json()["evidence"] == []
     assert app.history(conversation) == history
     assert app.client.get(detail_url).json() == detail.json()
     assert len(app.calls) == 2 and not app.reply_overflow
