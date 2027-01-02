@@ -207,6 +207,7 @@ export default function App() {
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [newMessages, setNewMessages] = useState(false);
+  const [includeHistoryTranscript, setIncludeHistoryTranscript] = useState(true);
   const [fragments, setFragments] = useState<Record<string, Fragment>>({});
   const refresh = useRef<{ id: string; read: () => Promise<void> } | null>(null);
   const viewGeneration = useRef(0);
@@ -586,7 +587,7 @@ export default function App() {
     setBusy(true);
     setError('');
     try {
-      const session = await request<ConversationSummary>('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const session = await request<ConversationSummary>('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ include_history_transcript: includeHistoryTranscript }) });
       setSessions(current => [session, ...current]);
       select(session.id);
     } catch (cause) {
@@ -679,6 +680,7 @@ export default function App() {
       <a className="brand" href="/">FaultLens<span>故障调查工作区</span></a>
       <button className="new-session" disabled={busy} onClick={() => void create()}>新建会话</button>
       <button className="subtle" disabled={busy} onClick={() => void create()}>新建独立调查</button>
+      <label><input type="checkbox" checked={includeHistoryTranscript} onChange={event => setIncludeHistoryTranscript(event.target.checked)} disabled={busy} />保留历史工具轨迹</label>
       <nav aria-label="会话列表">
         {sessions.map((session, index) => <button key={session.id} aria-current={selected === session.id ? 'page' : undefined}
           onClick={() => select(session.id)} disabled={busy}>

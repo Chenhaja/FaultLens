@@ -745,7 +745,8 @@ def test_only_delivered_turn_adopts_context_compaction(app: Harness, outcome: st
         }}]}
         app.replies = [conversation_metric_reply(query="old_metric"), question]
         assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
-        first = app.history(conversation, "handed_off")
+        first = app.history(conversation, "succeeded")
+        assert first["turns"][-1]["result_type"] == "handoff"
         investigation = first["active_investigation"]["id"]
         assert "synthetic-node-0000" in app.calls[-1]["body"]["messages"][-1]["content"]
 

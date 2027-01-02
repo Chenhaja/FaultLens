@@ -44,7 +44,7 @@ def _masked(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def _material(message: dict[str, Any]) -> dict[str, Any]:
-    material = {key: message[key] for key in ("context_position", "id", "role", "content", "tool_calls", "tool_call_id")
+    material: dict[str, Any] = {key: message[key] for key in ("context_position", "id", "role", "content", "tool_calls", "tool_call_id")
                 if key in message}
     position = _position(message.get("context_position"))
     if position is not None and position[1] == FINAL_STEP:
