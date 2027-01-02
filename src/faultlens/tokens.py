@@ -97,6 +97,11 @@ def _fields(value: Any, required: set[str], optional: set[str] | None = None) ->
         _invalid()
 
 
+def supports_text_only_content(text: str) -> bool:
+    """Whether text avoids the reserved multimodal markers of this profile."""
+    return not any(marker in text for marker in ("<image>", "</image>", "<｜deepseek_image｜>"))
+
+
 def _text(value: Any) -> None:
     """协议正文只能是字符串，不接受图片或内容块。"""
     if not isinstance(value, str):
@@ -258,7 +263,7 @@ def _validate(request: Any) -> None:
         _invalid()
     encoded = _json(request)
     encoded.encode("utf-8")
-    if any(marker in encoded for marker in ("<image>", "</image>", "<｜deepseek_image｜>")):
+    if not supports_text_only_content(encoded):
         _invalid()
 
 

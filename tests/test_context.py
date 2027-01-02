@@ -12,6 +12,22 @@ import pytest
 from faultlens.context import compact_messages, identify_context, prepare_context, protocol_messages
 
 
+def test_compacting_old_clarification_does_not_leave_an_orphan_tool_result() -> None:
+    call = {"id": "history-1-1", "type": "function", "function": {
+        "name": "ask_user", "arguments": '{"question":"[Delivered as the assistant message.]"}',
+    }}
+    current = {"role": "user", "content": "Current question"}
+    messages = [
+        {"role": "user", "content": "Initial inquiry"},
+        {"role": "assistant", "content": None, "tool_calls": [call], "historical_tool": True},
+        {"role": "tool", "content": '{"status":"question"}', "tool_call_id": call["id"], "historical_tool": True},
+        {"role": "assistant", "content": "Which region?"}, current,
+    ]
+    compacted = compact_messages(messages, anchor_message_id=None, recent_limit=2,
+                                 card_historical_tool_results=False)["messages"]
+    assert compacted == messages[-2:]
+
+
 @pytest.mark.parametrize("investigate", [False, True], ids=["direct-answer", "early-report"])
 def test_production_turn_request_guides_reports_without_requiring_one_for_direct_answers(investigate: bool) -> None:
     from faultlens.context.request import ConversationContextPreparerAdapter

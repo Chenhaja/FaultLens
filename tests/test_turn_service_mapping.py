@@ -47,7 +47,7 @@ def _answer():
     return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Mapping reviewed."}}]}
 
 
-def _claim(pool, model, *, conversation=None, display_independent=False, **settings_overrides):
+def _claim(pool, model, *, conversation=None, display_independent=False, archive_tool_history=False, **settings_overrides):
     conversation, _, turn = _seed_turn(pool, conversation)
     attempt = uuid4()
     with pool.connection() as conn:
@@ -77,7 +77,7 @@ def _claim(pool, model, *, conversation=None, display_independent=False, **setti
         pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=model, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
-        display_independent=display_independent,
+        display_independent=display_independent, archive_tool_history=archive_tool_history,
     )
 
 
@@ -217,6 +217,145 @@ def test_native_upgraded_snapshot_does_not_render_legacy_evidence_ids(app: Harne
     assert legacy_id not in json.dumps(request) and len(app.calls) == 1 and not loki.calls
     with psycopg.connect(app.env['FAULTLENS_DATABASE_DSN']) as conn:
         assert conn.execute('SELECT session_snapshot FROM conversations WHERE id=%s', (conversation,)).fetchone() == (snapshot,)
+
+
+def test_claimed_context_read_delivers_current_page_without_archiving_legacy_report_prose(delivery_db):
+    from faultlens.conversations import history
+    from faultlens.harness import Sessions
+    from faultlens.investigations import cleanup_reports
+    from faultlens.persistence.postgres.conversation_repository import deliver_turn
+    from faultlens.react_loop import AgentRunResult
+
+    source = 'A legacy report containing unique original prose.'
+    own_report = 'The original message was read; no observation was performed.'
+    conversation, _, origin = _seed_turn(delivery_db)
+    deliver_turn(delivery_db, conversation, origin, [], AgentRunResult(AgentRunStatus.REPORT, report=source))
+    source_id = str(history(delivery_db, conversation)['turns'][0]['assistant_message_id'])
+    requests = []
+
+    async def model(settings, messages, *, tools):
+        settings.token_counter.estimate({'model': settings.model_name, 'messages': messages,
+                                         'tools': tools, 'stream': True, 'thinking': {'type': settings.thinking},
+                                         'max_tokens': settings.max_output_tokens, 'tool_choice': 'auto'})
+        requests.append(messages)
+        if len(requests) == 1:
+            return _batch(_call('read', {'message_id': source_id, 'offset': 0}, 'read_context_message'))
+        if len(requests) == 2:
+            assert _tool_results(messages)['read']['content'] == source
+            return {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': own_report}}]}
+        return _answer()
+
+    settings = dict(conversation=conversation, display_independent=True, archive_tool_history=True,
+                    token_counter=load_tokenizer(os.environ['FAULTLENS_TEST_TOKENIZER_PATH']),
+                    model_name='deepseek-flash', max_input_tokens=8192)
+
+    async def conversation_run():
+        hot = Sessions()
+        first = _claim(delivery_db, model, **settings)
+        assert (await run_turn(first, sessions=hot)).status is AgentRunStatus.REPORT
+        still_available = _claim(delivery_db, model, **settings)
+        assert (await run_turn(still_available, sessions=hot)).status is AgentRunStatus.NONE
+        assert any(message['role'] == 'assistant' and message['content'] == source for message in requests[-1])
+        assert sum(source in message['content'] for message in requests[-1] if isinstance(message['content'], str)) == 1
+        archived = [json.loads(message['content']) for message in requests[-1] if message['role'] == 'tool']
+        assert archived == [{'status': 'read', 'archive_body_omitted': True, 'message_id': source_id}]
+        cleanup_reports(delivery_db, retention_seconds=3600, max_bytes=0)
+        cold = _claim(delivery_db, model, **settings)
+        assert (await run_turn(cold, sessions=Sessions())).status is AgentRunStatus.NONE
+        assert source not in json.dumps(requests[-1]) and own_report in json.dumps(requests[-1])
+        assert [json.loads(message['content']) for message in requests[-1] if message['role'] == 'tool'] == archived
+
+    asyncio.run(conversation_run())
+    assert len(requests) == 4
+
+
+@pytest.mark.parametrize('older_archive', [False, True], ids=['live-result', 'older-archive'])
+def test_claimed_text_only_request_keeps_protocol_for_unsupported_log_text(delivery_db, loki, older_archive):
+    from faultlens.model import build_request_payload
+    from psycopg.types.json import Jsonb
+    from test_turn_loki_queries import LOGS, _report_reply
+
+    text = 'A documentation example uses <image> for an inline illustration.'
+    loki.payload = {'status': 'success', 'data': {'resultType': 'streams', 'result': [
+        {'stream': {'app': 'api'}, 'values': [['1700000000000000000', 'ordinary log notice' if older_archive else text]]},
+    ]}}
+    requests = []
+
+    async def model(settings, messages, *, tools):
+        settings.token_counter.estimate(build_request_payload(settings, messages, tools))
+        requests.append(messages)
+        if len(requests) == 1:
+            return _batch(_call('log', LOGS, 'loki_query_logs'))
+        return _report_reply() if len(requests) == 2 else _answer()
+
+    settings = dict(display_independent=True, archive_tool_history=True, loki_url=loki.url, allow_egress=True,
+                    token_counter=load_tokenizer(os.environ['FAULTLENS_TEST_TOKENIZER_PATH']), model_name='deepseek-flash')
+
+    async def conversation_run():
+        first = _claim(delivery_db, model, **settings)
+        assert (await run_turn(first, sessions=Sessions())).status is AgentRunStatus.REPORT
+        if older_archive:
+            with delivery_db.connection() as conn:
+                row = conn.execute('SELECT tool_trajectory FROM turns WHERE id=%s', (first.turn_id,)).fetchone()
+                archive = row['tool_trajectory']
+                member = archive[0]['results'][0]
+                member['content'] = member['content'].replace('ordinary log notice', text)
+                conn.execute('UPDATE turns SET tool_trajectory=%s WHERE id=%s', (Jsonb(archive), first.turn_id))
+        followup = _claim(delivery_db, model, conversation=UUID(first.conversation_id), **settings)
+        assert (await run_turn(followup, sessions=Sessions())).status is AgentRunStatus.NONE
+
+    asyncio.run(conversation_run())
+    for messages in (requests[-1:] if older_archive else requests[-2:]):
+        call, = [m['tool_calls'][0] for m in messages if m.get('tool_calls')]
+        result, = [m for m in messages if m['role'] == 'tool']
+        assert result['tool_call_id'] == call['id']
+        body = json.loads(result['content'])
+        assert body['status'] == 'unknown' and body['error_code'] == 'tool_result_text_unsupported'
+        assert text not in result['content'] and 'data' not in body
+    assert len(requests) == 3 and len(loki.calls) == 1
+
+
+def test_claimed_archive_rejects_a_malformed_batch_and_locally_omits_deep_body(delivery_db, loki):
+    from faultlens.model import build_request_payload
+    from psycopg.types.json import Jsonb
+    from test_turn_loki_queries import LOGS, _report_reply
+
+    requests = []
+
+    async def model(settings, messages, *, tools):
+        settings.token_counter.estimate(build_request_payload(settings, messages, tools))
+        requests.append(messages)
+        if len(requests) <= 3:
+            return _batch(_call(f'log-{len(requests)}', LOGS, 'loki_query_logs'))
+        return _report_reply() if len(requests) == 4 else _answer()
+
+    settings = dict(display_independent=True, archive_tool_history=True, loki_url=loki.url, allow_egress=True,
+                    token_counter=load_tokenizer(os.environ['FAULTLENS_TEST_TOKENIZER_PATH']), model_name='deepseek-flash')
+
+    async def conversation_run():
+        first = _claim(delivery_db, model, **settings)
+        assert (await run_turn(first, sessions=Sessions())).status is AgentRunStatus.REPORT
+        with delivery_db.connection() as conn:
+            archive = conn.execute('SELECT tool_trajectory FROM turns WHERE id=%s', (first.turn_id,)).fetchone()['tool_trajectory']
+            archive[0]['tool_calls'][0]['function']['arguments'] = '{} malformed'
+            # A valid older archive body can exceed policy depth after the replay-envelope layers.
+            deep = 'past payload with extra nesting'
+            for _ in range(31):
+                deep = [deep]
+            archive[1]['results'][0]['content'] = json.dumps({'status': 'success', 'data': deep})
+            conn.execute('UPDATE turns SET tool_trajectory=%s WHERE id=%s', (Jsonb(archive), first.turn_id))
+        followup = _claim(delivery_db, model, conversation=UUID(first.conversation_id), **settings)
+        assert (await run_turn(followup, sessions=Sessions())).status is AgentRunStatus.NONE
+
+    asyncio.run(conversation_run())
+    request = requests[-1]
+    calls = [m['tool_calls'][0]['id'] for m in request if m.get('tool_calls')]
+    results = _tool_results(request)
+    assert calls == ['history-1-3', 'history-1-5'] and list(results) == calls
+    assert results[calls[0]] == {'status': 'unknown', 'error_code': 'tool_result_policy_unavailable'}
+    assert results[calls[1]]['status'] == 'success'
+    assert 'past payload with extra nesting' not in json.dumps(request)
+    assert len(requests) == 5 and len(loki.calls) == 3
 
 
 def test_mapping_only_turn_saves_a_candidate_without_creating_investigation(delivery_db):

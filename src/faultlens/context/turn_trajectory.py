@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from hashlib import sha256
 from typing import Any
 
+from faultlens.safety import SensitiveFailure, SensitivePolicy
+from faultlens.tokens import decode_history_tool_arguments, supports_text_only_content
 from faultlens.tool_pipeline import encode_tool_result
 
 
@@ -50,9 +53,66 @@ def authorized_history(messages: list[dict[str, Any]], *, sources: Mapping[str, 
     return view
 
 
+def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePolicy) -> tuple[list[dict[str, Any]], int]:
+    """Re-scrub replay locally, with the same depth as normal history messages."""
+    # Keep local metadata outside deployment rules. It is never model-visible.
+    # Formal mainline remains subject to the existing strict policy.
+    count = 0
+    view: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        if not message.get("historical_tool"):
+            safe, n = policy.process([message])
+            count += n
+            view.extend(safe)
+            continue
+        if not message.get("tool_calls"):
+            continue  # An orphan result must not be emitted.
+        results = []
+        while index < len(messages) and messages[index].get("role") == "tool":
+            results.append(messages[index])
+            index += 1
+        # Reassert protocol shape if a stricter policy has changed field
+        # values. A rejected batch must not suppress an unrelated sibling.
+        try:
+            safe_calls, n = policy.process([{"content": message["content"], "tool_calls": message["tool_calls"]}])
+            assistant = safe_calls[0]
+            if len(results) != len(assistant["tool_calls"]):
+                continue
+            for call, original in zip(assistant["tool_calls"], message["tool_calls"], strict=True):
+                if (call["id"] != original["id"] or call["type"] != "function"
+                        or call["function"]["name"] != original["function"]["name"]):
+                    raise ValueError("invalid replay call")
+                decode_history_tool_arguments(call["function"]["arguments"])
+        except (SensitiveFailure, KeyError, TypeError, ValueError):
+            continue
+        count += n
+        view.append({**message, **assistant})
+        for result in results:
+            try:
+                safe_body, n = policy.process([{"content": result["content"]}])
+                count += n
+                body = safe_body[0]["content"]
+                if not supports_text_only_content(body):
+                    body = _UNSUPPORTED_RESULT
+            except (SensitiveFailure, KeyError, TypeError, ValueError):
+                body = encode_tool_result({"status": "unknown", "error_code": "tool_result_policy_unavailable"})
+            view.append({**result, "content": body})
+    return view, count
+
+
+_UNSUPPORTED_RESULT = encode_tool_result({"status": "unknown", "error_code": "tool_result_text_unsupported"})
+
+
 def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str:
     """Keep structured status even when the full body cannot fit the archive bound."""
     content = encode_tool_result(result)
+    if not supports_text_only_content(content):
+        # The observation may have executed but this text cannot reach the
+        # model. Keep a paired unknown result, never a proof of success.
+        return _UNSUPPORTED_RESULT
     if count_tokens(content) <= MAX_RESULT_BODY_TOKENS:
         return content
 
@@ -113,6 +173,21 @@ def bounded_tool_content(result: Any, count_tokens: Callable[[str], int]) -> str
     return encode_tool_result(metadata)
 
 
+def _archived_read_receipt(body: Any) -> dict[str, Any] | None:
+    if not isinstance(body, dict) or body.get("kind") != "original_message":
+        return None  # A control/tool failure is a result in its own right.
+    receipt: dict[str, Any] = {"status": "read", "archive_body_omitted": True}
+    if isinstance(identifier := body.get("message_id"), str):
+        receipt["message_id"] = identifier
+    return receipt
+
+
+def _archive_result_body(name: str, encoded: str) -> str:
+    if name == "read_context_message" and (receipt := _archived_read_receipt(json.loads(encoded))) is not None:
+        return encode_tool_result(receipt)
+    return encoded
+
+
 def archive_batch(trajectory: TurnTrajectory, step_seq: int, model_turn: int,
                   assistant: dict[str, Any], results: list[dict[str, Any]]) -> None:
     """Copy only the assistant call and result protocol, not reasoning or dialogue."""
@@ -133,8 +208,9 @@ def archive_batch(trajectory: TurnTrajectory, step_seq: int, model_turn: int,
             })}]
             content = None
     trajectory.append({"step_seq": step_seq, "model_turn": model_turn, "content": content, "tool_calls": calls, "results": [
-        {"step_seq": step_seq + offset, "tool_call_id": result["tool_call_id"], "content": result["content"],
-        **{key: result[key] for key in ("observation_proof", "observation_connection") if key in result}}
+        {"step_seq": step_seq + offset, "tool_call_id": result["tool_call_id"],
+         "content": _archive_result_body(calls[offset - 1]["function"]["name"], result["content"]),
+         **{key: result[key] for key in ("observation_proof", "observation_connection") if key in result}}
         for offset, result in enumerate(results, start=1)
     ]})
 
@@ -146,6 +222,11 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
         if not isinstance(batch, dict):
             continue
         calls, results = batch.get("tool_calls"), batch.get("results")
+        content = batch.get("content")
+        if content is not None and not isinstance(content, str):
+            continue
+        if isinstance(content, str) and not supports_text_only_content(content):
+            content = None  # The call batch still carries its full structure.
         if not isinstance(calls, list) or not calls or not isinstance(results, list) or len(calls) != len(results):
             continue
         step = batch.get("step_seq")
@@ -161,21 +242,33 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
             function = call.get("function")
             if (not isinstance(call_id, str) or not call_id or call_id in ids
                     or call.get("type") != "function" or not isinstance(function, dict)
-                    or not isinstance(function.get("name"), str) or not isinstance(function.get("arguments"), str)
+                    or not isinstance(function.get("name"), str)
+                    or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", function["name"]) is None
+                    or not isinstance(function.get("arguments"), str)
+                    or not supports_text_only_content(function["arguments"])
                     or result.get("tool_call_id") != call_id or result.get("step_seq") != step + offset
                     or not isinstance(result_body, str)):
                 break
             try:
+                decode_history_tool_arguments(function["arguments"])
                 body = json.loads(result_body)
-                if not isinstance(json.loads(function["arguments"]), dict):
-                    break
+                # JSON can decode to values that the text-only profile or
+                # PostgreSQL text boundary cannot safely represent.
+                encode_tool_result(body)
+                if not supports_text_only_content(result_body):
+                    result_body = _UNSUPPORTED_RESULT
+                    body = None
             except (ValueError, RecursionError):
                 break
             ids.add(call_id)
             result_step = step + offset
             replay_id = f"history-{turn_seq}-{result_step}"
-            batch_calls.append({**call, "id": replay_id})
-            if (call["function"]["name"] == "ask_user" and isinstance(body, dict)
+            batch_calls.append({"id": replay_id, "type": "function", "function": {
+                "name": function["name"], "arguments": function["arguments"],
+            }})
+            if function["name"] == "read_context_message" and (receipt := _archived_read_receipt(body)) is not None:
+                result_body = encode_tool_result(receipt)
+            elif (function["name"] == "ask_user" and isinstance(body, dict)
                     and body.get("status") == "question" and body.get("call_id") == call_id):
                 result_body = encode_tool_result({**body, "call_id": replay_id})
             batch_results.append({"role": "tool", "tool_call_id": replay_id, "content": result_body,
@@ -185,7 +278,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                                   "observation_connection": result.get("observation_connection"),
                                   "trajectory_tool": function["name"]})
         else:
-            messages.append({"role": "assistant", "content": batch.get("content"), "tool_calls": batch_calls,
+            messages.append({"role": "assistant", "content": content, "tool_calls": batch_calls,
                              "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True,
                              "historical_turn_seq": turn_seq})
             messages.extend(batch_results)
