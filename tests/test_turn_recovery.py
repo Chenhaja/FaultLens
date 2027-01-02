@@ -1,78 +1,241 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from dataclasses import replace
+from uuid import uuid4
 
-from faultlens.harness import Checkpoint, TurnInput, recover_turn
-from faultlens.recovery import (
-    UNKNOWN_PROBE_MESSAGE,
-    RecoveryCall,
-    RecoveryDecision,
-    checkpoint_tool_calls,
-    reconcile_call,
+import pytest
+from psycopg.types.json import Jsonb
+
+from faultlens.harness import TurnInput, recover_turn
+from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn
+from faultlens.persistence.postgres.tool_wal import record_tool_wal
+from faultlens.persistence.postgres.turn_recovery import PostgresTurnRecovery
+from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus
+from faultlens.recovery import UNKNOWN_PROBE_MESSAGE, RecoveryFrontier
+from faultlens.tool_pipeline import (
+    CallState, ToolCall, ToolWalCallSpec, ToolWalEvent, ToolWalEventKind, ToolWalIdentity, execute_batch,
 )
-from faultlens.react_loop import AgentRunInput, AgentRunStatus
+from test_investigation_delivery_postgres import _row, _seed_turn, delivery_db, isolated_delivery_settings
 
 
-def test_recovery_reuses_saved_result_by_logical_call_identity() -> None:
-    call = RecoveryCall("c1", "lookup", {"query": "up"}, readonly=True)
-    decision = reconcile_call(
-        call,
-        wal_states={"c1": "running"},
-        domain_results={("lookup", '{"query":"up"}'): {"status": "success", "value": 1}},
-    )
-    assert decision.action is RecoveryDecision.REUSE
-    assert decision.result == {"status": "success", "value": 1}
+def _request(call_id, name="prometheus_query", args=None):
+    return {"id": call_id, "type": "function", "function": {
+        "name": name, "arguments": json.dumps({"query": "up"} if args is None else args),
+    }}
 
 
-def test_recovery_rereads_uncertain_read_only_call_once() -> None:
-    call = RecoveryCall("c1", "lookup", {"query": "up"}, readonly=True)
-    decision = reconcile_call(call, wal_states={"c1": "running"}, rereads_used=0)
-    assert decision.action is RecoveryDecision.REREAD
-    assert reconcile_call(call, wal_states={"c1": "running"}, rereads_used=1).action is RecoveryDecision.UNKNOWN
+def _assistant(*calls):
+    return {"role": "assistant", "content": None, "tool_calls": list(calls)}
 
 
-
-def test_checkpoint_recovery_extracts_latest_batch_and_distinguishes_read_only_tools() -> None:
-    messages = [{"role": "assistant", "tool_calls": [{
-        "id": "query", "function": {"name": "prometheus_query", "arguments": '{"query":"up"}'},
-    }, {"id": "probe", "function": {"name": "tcp_tls_check", "arguments": "{}"}}]}]
-    decisions = __import__("faultlens.recovery", fromlist=["reconcile_checkpoint"]).reconcile_checkpoint(
-        messages, readonly_tools={"prometheus_query"}, probe_tools={"tcp_tls_check"},
-    )
-    assert [call.call_id for call, _ in decisions] == ["query", "probe"]
-    assert decisions[0][1].action is RecoveryDecision.REREAD
-    assert decisions[1][1].result["message"] == UNKNOWN_PROBE_MESSAGE
+def _response():
+    return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Continued"}}]}
 
 
-def test_recover_turn_loads_checkpoint_once_and_delivers_through_normal_gate() -> None:
-    loads = 0
-    delivered = []
-    executed = []
+def _claimed_turn(pool, messages, model_turn=1, *, conversation_id=None):
+    conversation, _, turn = _seed_turn(pool, conversation_id)
+    attempt, worker = uuid4(), uuid4()
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute(
+            "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s,turn_checkpoint=%s,model_turn=%s WHERE id=%s",
+            (attempt, worker, Jsonb(messages) if messages is not None else None, model_turn, turn),
+        )
+    return conversation, turn, attempt, worker
 
-    async def load() -> Checkpoint:
-        nonlocal loads
-        loads += 1
-        return Checkpoint("session-1", "turn-1", [{"role": "user", "content": "continue"}], 1)
 
-    async def model(messages, tools):
-        assert messages == [{"role": "user", "content": "continue"}, {"role": "tool", "tool_call_id": "c1", "content": '{"status": "success"}'}]
-        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "continued"}}]}
+def _replace_owner(pool, claim):
+    conversation, turn, _, old_worker = claim
+    attempt, worker = uuid4(), uuid4()
+    # The runtime handoff is a fixture; no Worker process runs in this suite.
+    with pool.connection() as conn:
+        conn.execute("UPDATE worker_runs SET exited_at=now(),exit_code=1,reconciled_at=now() WHERE id=%s", (old_worker,))
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        conn.execute(
+            "UPDATE turns SET attempt_id=%s,worker_run_id=%s,recovery_count=1,recovered_run_id=%s WHERE id=%s",
+            (attempt, worker, old_worker, turn),
+        )
+    return conversation, turn, attempt, worker
 
-    async def execute(call):
-        executed.append(call)
-        return {"status": "success"}
+
+def _start(pool, claim, model_turn, *calls):
+    conversation, turn, _, worker = claim
+    record_tool_wal(pool, ToolWalEvent(
+        ToolWalEventKind.START, ToolWalIdentity(str(conversation), str(turn), model_turn, "", str(worker)), "batch",
+        calls=tuple(ToolWalCallSpec(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"]))
+                    for call in calls),
+    ))
+
+
+def _event(pool, claim, model_turn, call, kind, result=None):
+    conversation, turn, _, worker = claim
+    record_tool_wal(pool, ToolWalEvent(
+        kind, ToolWalIdentity(str(conversation), str(turn), model_turn, call["id"], str(worker)),
+        call["function"]["name"], CallState.COMPLETED if kind is ToolWalEventKind.END else None, result,
+    ))
+
+
+class _FixtureRecoverySource:
+    """Test-only independent frontier proof; PostgreSQL supplies no such proof today."""
+
+    def __init__(self, postgres, model_turn, messages, turn_start=0):
+        self.postgres = postgres
+        self.model_turn = model_turn
+        self.messages = messages
+        self.turn_start = turn_start
+        self.loads = 0
+
+    async def load(self):
+        self.loads += 1
+        snapshot = await self.postgres.load()
+        return replace(snapshot, frontier=RecoveryFrontier(
+            snapshot.claim, self.model_turn, self.messages, self.turn_start,
+        ))
+
+    def admit(self, claim):
+        return self.postgres.admit(claim)
+
+
+def _recover(pool, claim, model, *, fixture_proof=None, **kwargs):
+    conversation, turn, _, worker = map(str, claim)
+    repository = PostgresConversationRepository(pool, *claim)
+    recovery = PostgresTurnRecovery(pool, *claim)
+    if fixture_proof is not None:
+        recovery = _FixtureRecoverySource(recovery, *fixture_proof)
 
     async def deliver(messages, result):
-        delivered.append((messages, result))
+        await repository.deliver(messages, result, summary=None, sensitive_processed=False)
 
+    input_ = TurnInput(AgentRunInput([], model, conversation_id=conversation), deliver, turn_id=turn, worker_run_id=worker)
+    result = asyncio.run(recover_turn(input_, recovery, **kwargs))
+    if isinstance(recovery, _FixtureRecoverySource):
+        assert recovery.loads == 1
+    return result, input_
+
+
+def test_recovery_reuses_only_the_same_logical_call_and_never_resends_an_uncertain_probe(delivery_db):
+    reuse, same_args, probe = _request("reuse"), _request("fresh"), _request("probe", "tcp_tls_check", {})
+    messages = [{"role": "user", "content": "Inspect the service"}, _assistant(reuse, same_args, probe)]
+    original = _claimed_turn(delivery_db, messages)
+    _start(delivery_db, original, 1, reuse, same_args, probe)
+    # End without Running is still a committed result; Running without End is not.
+    _event(delivery_db, original, 1, reuse, ToolWalEventKind.END, {"status": "success", "sample": 41})
+    _event(delivery_db, original, 1, probe, ToolWalEventKind.RUNNING)
+    replacement = _replace_owner(delivery_db, original)
+    reread_ids = []
+
+    async def replay(call):
+        reread_ids.append(call.call_id)
+        return {"status": "success", "sample": 42}
+
+    async def model(messages, tools):
+        assert messages[1] == _assistant(reuse, same_args, probe)
+        assert [message["tool_call_id"] for message in messages[2:]] == ["reuse", "fresh", "probe"]
+        saved, fresh, uncertain = [json.loads(message["content"]) for message in messages[2:]]
+        assert saved == {"status": "success", "sample": 41}
+        assert fresh == {"status": "success", "sample": 42, "recovery_observation": "new"}
+        assert uncertain == {"status": "unknown", "message": UNKNOWN_PROBE_MESSAGE}
+        return _response()
+
+    result, input_ = _recover(
+        delivery_db, replacement, model, fixture_proof=(1, messages),
+        replay_read_only={"prometheus_query": replay, "tcp_tls_check": replay},
+    )
+    assert reread_ids == ["fresh"]
+    assert input_.run.execution_generation == (str(original[1]), 1)
+    assert result.status is AgentRunStatus.REPORT and result.model_turn == 2
+    history = asyncio.run(PostgresConversationRepository(delivery_db, *replacement).load())
+    assert history.messages[-1]["content"] == "Continued"
+
+
+@pytest.mark.parametrize("missing_start", ["all", "interior", "trailing"])
+def test_postgres_does_not_resume_a_wal_prefix_or_checkpoint_without_frontier_proof(delivery_db, missing_start):
+    first, missed, later = _request("first"), _request("missed"), _request("later")
+    conversation, _, older_turn = _seed_turn(delivery_db)
+    prior = [{"role": "user", "content": "Earlier question"}, {"role": "assistant", "content": "Earlier answer"}]
+    deliver_turn(delivery_db, conversation, older_turn, prior, AgentRunResult(AgentRunStatus.NONE, report="Earlier answer"))
+    plausible = [{"role": "user", "content": "Inspect the service"}, _assistant(first)]
+    original = _claimed_turn(delivery_db, plausible, conversation_id=conversation)
+    if missing_start != "all":
+        _start(delivery_db, original, 1, first)
+        _event(delivery_db, original, 1, first, ToolWalEventKind.END, {"status": "success", "sample": 41})
+    if missing_start == "interior":
+        _start(delivery_db, original, 3, later)
+    if missing_start == "trailing":
+        # Precisely reproduce the best-effort missing Start window: existing
+        # batch 1 remains intact even though batch 2 ran without a durable row.
+        with delivery_db.connection() as conn:
+            conn.execute("CREATE FUNCTION reject_start() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                         "BEGIN RAISE EXCEPTION 'fixture Start loss'; END $$")
+            conn.execute("CREATE TRIGGER reject_start BEFORE INSERT ON investigation_tool_calls "
+                         "FOR EACH ROW WHEN (NEW.model_turn = 2) EXECUTE FUNCTION reject_start()")
+        observations = []
+
+        async def original_observation(call):
+            observations.append(call.call_id)
+            return {"status": "success"}
+
+        asyncio.run(execute_batch(
+            [ToolCall(missed["id"], missed["function"]["name"], {"query": "up"})], original_observation,
+            wal=lambda event: record_tool_wal(delivery_db, event),
+            wal_identity=ToolWalIdentity(str(original[0]), str(original[1]), 2, "", str(original[3])),
+        ))
+        assert observations == ["missed"]
+
+    replacement = _replace_owner(delivery_db, original)
+    snapshot = asyncio.run(PostgresTurnRecovery(delivery_db, *replacement).load())
+    assert snapshot.session_checkpoint == prior
+    assert snapshot.turn_checkpoint == plausible
+    assert [receipt.call.model_turn for receipt in snapshot.wal] == {"all": [], "interior": [1, 3], "trailing": [1]}[missing_start]
+    assert snapshot.frontier is None
+
+    async def forbidden(*args):
+        pytest.fail("model or replay admitted despite missing frontier proof")
+
+    result, _ = _recover(delivery_db, replacement, forbidden, replay_read_only={"prometheus_query": forbidden})
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "turn_recovery_unproven"
+    assert _row(delivery_db, "SELECT status,error_code,model_turn,turn_checkpoint FROM turns WHERE id=%s", (original[1],)) == {
+        "status": "failed", "error_code": "turn_recovery_unproven", "model_turn": 1, "turn_checkpoint": plausible,
+    }
+    assert _row(delivery_db, "SELECT count(*) AS n FROM investigations")["n"] == 0
+
+
+@pytest.mark.parametrize("replay_needed", [False, True])
+def test_owner_replacement_after_snapshot_prevents_model_or_replay_and_delivery(delivery_db, replay_needed):
+    call = _request("query")
+    messages = [{"role": "user", "content": "Inspect the service"}, _assistant(call)]
+    original = _claimed_turn(delivery_db, messages)
+    _start(delivery_db, original, 1, call)
+    if not replay_needed:
+        _event(delivery_db, original, 1, call, ToolWalEventKind.END, {"status": "success"})
+    replacement = _replace_owner(delivery_db, original)
+    postgres = PostgresTurnRecovery(delivery_db, *replacement)
+    repository = PostgresConversationRepository(delivery_db, *replacement)
+    latest = None
+
+    class ReplacedAfterLoad(_FixtureRecoverySource):
+        async def load(self):
+            snapshot = await super().load()
+            nonlocal latest
+            latest = _replace_owner(delivery_db, replacement)
+            return snapshot
+
+    async def forbidden(*args):
+        pytest.fail("stale caller reached external work or delivery")
+
+    run = AgentRunInput([], forbidden, conversation_id=str(original[0]))
+    turn_input = TurnInput(run, forbidden, turn_id=str(original[1]), worker_run_id=str(replacement[3]))
     result = asyncio.run(recover_turn(
-        TurnInput(AgentRunInput([], model, execute_tool=execute), deliver, turn_id="turn-1"),
-        load,
-        recovery_calls=[RecoveryCall("c1", "lookup", {})],
-        saved_results={("lookup", "{}"): {"status": "success"}},
+        turn_input, ReplacedAfterLoad(postgres, 1, messages), replay_read_only={"prometheus_query": forbidden},
     ))
-    assert result.status is AgentRunStatus.REPORT
-    assert result.report == "continued"
-    assert loads == 1
-    assert executed == []
-    assert delivered[0][0][-1]["content"] == "continued"
+    assert result.status is AgentRunStatus.FAILED and result.error_code == "turn_recovery_owner_lost"
+
+    # The normal delivery seam also rejects an explicit write from the stale claim.
+    asyncio.run(repository.deliver(
+        [], AgentRunResult(AgentRunStatus.FAILED, error_code="stale"), summary=None, sensitive_processed=False,
+    ))
+    assert _row(delivery_db, "SELECT status,worker_run_id,error_code,turn_checkpoint FROM turns WHERE id=%s", (original[1],)) == {
+        "status": "running", "worker_run_id": latest[3], "error_code": None, "turn_checkpoint": messages,
+    }

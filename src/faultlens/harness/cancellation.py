@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AbstractContextManager, suppress
-from typing import Any, Callable, Coroutine, Protocol
+from typing import Any, Callable, Coroutine, Protocol, TypeVar
 
 from faultlens.model import ModelFailure
 
@@ -13,12 +13,15 @@ class ModelExecutionGate(Protocol):
     def watch(self) -> AbstractContextManager[str]: ...
 
 
+T = TypeVar("T")
+
+
 async def call_until_stopped(
     gate: ModelExecutionGate,
-    call: Callable[[], Coroutine[Any, Any, dict[str, Any]]],
+    call: Callable[[], Coroutine[Any, Any, T]],
     settle_cancel: Callable[[], None],
-) -> dict[str, Any] | None:
-    calling: asyncio.Task[dict[str, Any]] | None = None
+) -> T | None:
+    calling: asyncio.Task[T] | None = None
     try:
         # Task creation stays inside the same admission scope as the final check.
         with gate.admit_model() as admitted:

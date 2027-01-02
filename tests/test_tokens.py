@@ -364,6 +364,98 @@ def test_complete_preserves_text_with_streamed_tool_call(monkeypatch: pytest.Mon
     assert received == [request]
 
 
+@pytest.mark.parametrize(("finish", "content", "oversized"), [
+    pytest.param("length", "Partial report", False, id="truncated"),
+    pytest.param("stop", "", False, id="empty"),
+    pytest.param("stop", "", True, id="projected-input-over-limit"),
+])
+def test_report_adapter_compensates_once_without_relaxing_model_limits(
+    monkeypatch: pytest.MonkeyPatch, finish: str, content: str, oversized: bool,
+) -> None:
+    import json
+    from faultlens.harness import TurnInput, run_turn
+    from faultlens.react_loop import AgentRunInput, AgentRunStatus
+    from test_conversation_http import stream_reply
+
+    settings = Settings(
+        dsn="postgresql://localhost/faultlens_test", auth_user="test", auth_password="test",
+        model_url="https://model.invalid/chat/completions", model_name="deepseek-flash", model_key="test-only",
+        thinking="disabled", allow_egress=True, origins=("http://localhost",), model_timeout=10,
+        max_input=16384, max_context=65536, max_response=65536, max_input_tokens=4096,
+        max_output_tokens=128, model_context_tokens=8192, token_reserve=32, token_counter=load_tokenizer(DATA),
+        conversation_concurrency=1, sensitive_fields=(), sensitive_patterns=(), sensitive_secrets=(),
+        evidence_retention_seconds=2_592_000, evidence_retention_max_bytes=536_870_912,
+        report_retention_seconds=31_536_000, report_retention_max_bytes=134_217_728,
+    )
+    replies = iter([
+        {"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": content}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Please check upstream latency next."}}]},
+    ])
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(stream_reply(next(replies))))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs))
+
+    from faultlens.context.report_request import project_no_tool_request
+    from faultlens.prompt import request_context_message, runtime_item
+
+    async def model(messages, tools):
+        return await complete(settings, project_no_tool_request(messages), tools=tools, allow_truncated=True)
+
+    delivered = []
+
+    async def deliver(messages, result):
+        delivered.extend(messages)
+
+    reference = runtime_item("referenced_reports", "explicit_report_references", [])
+    original_history = [
+        request_context_message([reference]),
+        {"role": "user", "content": "Investigate upstream latency."},
+        {"role": "assistant", "content": "Check upstream latency.", "reasoning_content": "provider-internal text", "tool_calls": [{
+            "id": "call-evidence", "type": "function", "function": {
+                "name": "read_context_message", "arguments": '{"message_id":"source-1","offset":0}',
+            },
+        }]},
+        {"role": "tool", "tool_call_id": "call-evidence", "content": json.dumps({
+            "latency_ms": 420, "text": "</tool_result>" + (" evidence" * 5000 if oversized else ""),
+        })},
+    ]
+    messages = list(original_history)
+    result = asyncio.run(run_turn(TurnInput(AgentRunInput(messages, model, model_turn_start=29, recovered_tool_work=True), deliver)))
+    if oversized:
+        assert (result.status, result.error_code) == (AgentRunStatus.FAILED, "input_token_limit")
+        assert requests == []
+        assert delivered == original_history
+        return
+    assert result.status is AgentRunStatus.HANDOFF
+    assert result.report == "Please check upstream latency next."
+    assert result.model_turn == 30
+    assert [(request["tools"], request["max_tokens"]) for request in requests] == [([], 128), ([], 128)]
+    final_prompt, handoff_prompt = [request["messages"][0] for request in requests]
+    assert final_prompt["role"] == handoff_prompt["role"] == "system"
+    assert "final investigation report" in final_prompt["content"]
+    assert "brief handoff" in handoff_prompt["content"]
+    for request in requests:
+        wire = request["messages"]
+        assert len(wire) == 3
+        assert wire[-1] == original_history[1]
+        envelope = json.loads(wire[1]["content"])
+        assert envelope["type"] == "faultlens_request_context"
+        assert envelope["items"][0] == reference
+        assert envelope["items"][1]["kind"] == "turn_tool_history"
+        assert envelope["items"][1]["data"] == [
+            {key: value for key, value in item.items() if key != "reasoning_content"}
+            for item in original_history[2:]
+        ]
+        assert "provider-internal text" not in wire[1]["content"]
+        assert "</tool_result>" not in wire[1]["content"]
+    assert delivered == [*original_history, {"role": "assistant", "content": "Please check upstream latency next."}]
+
+
 def test_evaluator_final_report_wire_overhead_uses_separate_bounded_limit(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """SSE framing can exceed the ordinary byte cap even with small report arguments."""
     import json

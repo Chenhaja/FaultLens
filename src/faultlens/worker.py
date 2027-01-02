@@ -295,7 +295,7 @@ async def run() -> None:
             result = await run_turn(assemble_claimed_turn(
                 pool=pool, settings=settings, policy=policy, registry=_worker_tool_registry(),
                 conversation_id=conversation_id, turn_id=turn_id, attempt_id=attempt_id,
-                worker_run_id=worker_run_id, investigation_task=investigation_task,
+                worker_run_id=worker_run_id,
                 complete=complete, owned=owned, settle_cancel=settle_cancel,
                 publish_validated=lambda content: save_fragment(pool, turn_id, attempt_id, 2, content, "validated"),
             ))
@@ -370,6 +370,7 @@ async def run() -> None:
                 item["data"], data_count = policy.process(item["data"])
                 input_count += data_count
             toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL]
+            toolset.append(investigations.SUBMIT_REPORT_TOOL)
             historical_mappings: list[dict[str, Any]] = []
             historical_observations: list[dict[str, Any]] = []
             configured_connections = {value for value in (settings.tempo_url, settings.prometheus_url, settings.loki_url) if value}
@@ -402,7 +403,6 @@ async def run() -> None:
             repair_attempts = int(missing_report)
             model_round = claimed["model_round"]
             normal_model_turns = 0
-            handoff_attempted = False
             pending_tool_call = claimed["pending_tool_call"]
             observations_allowed = not missing_report or pending_tool_call is not None
             supplement_seq = claimed["supplement_seq"]
@@ -423,13 +423,15 @@ async def run() -> None:
             if READ_CONTEXT_TOOL not in toolset:
                 toolset.append(READ_CONTEXT_TOOL)
             # Configured advertisements can narrow, never expand, a flow's policy.
-            toolset = list(toolset_for_schemas(
-                "investigation", toolset,
-            ).schemas(tool_registry))
+            legacy_flow = "legacy_investigation"
+            toolset = list(toolset_for_schemas(legacy_flow, toolset).schemas(tool_registry))
 
             def report_repair_tools() -> list[dict[str, Any]]:
-                """Converge with no production tools; report is assistant正文."""
-                return []
+                """Keep old material reads and the report, never new observations."""
+                observations = (set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES)
+                                | set(investigations.TEMPO_TOOL_NAMES) | {"tcp_tls_check", "http_health_check"})
+                reads = {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}
+                return [tool for tool in toolset if tool["function"]["name"] not in observations - reads]
 
             async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
                 """Admit under the cancellation gate; stop the local HTTP task promptly."""
@@ -483,7 +485,7 @@ async def run() -> None:
                 runtime_data = [*snapshots, *topology_data, *(item["runtime_data"] for item in local_records)]
 
                 def investigation_request(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    return render_production_request(candidate, investigation=True, data=runtime_data)
+                    return render_production_request(candidate, investigation=True, data=runtime_data, legacy_report=True)
 
                 prepared, summary = await prepare_context(
                     original_history, settings=settings, generate=summarize_investigation,
@@ -562,11 +564,11 @@ async def run() -> None:
                         conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
                     return
                 if response["choices"][0]["finish_reason"] != "tool_calls":
-                    if handoff_attempted:
+                    if repair_attempts:
                         raise ModelFailure("missing_agent_report")
-                    handoff_attempted = True
+                    repair_attempts = 1
                     observations_allowed = False
-                    toolset = []
+                    toolset = report_repair_tools()
                     messages.extend([
                         response["choices"][0]["message"],
                         {"runtime_data": missing_report_event()},
@@ -586,7 +588,7 @@ async def run() -> None:
                 # Keep the owning declaration (schema, executor and execution mode)
                 # authoritative. Configuration selects names; it must not redeclare tools.
                 registry = tool_registry
-                active_set = toolset_for_schemas("investigation", toolset)
+                active_set = toolset_for_schemas(legacy_flow, toolset)
                 observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
 
                 async def execute_pipeline_domain(call: ToolCall) -> Any:
@@ -746,22 +748,41 @@ async def run() -> None:
                 if name == "ask_user":
                     if set(arguments) != {"question", "missing_information_significance"} or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in ("question", "missing_information_significance")):
                         raise ModelFailure("invalid_ask_user_arguments")
-                    receipt = validate_tool_call(registry, active_set, name, arguments).executor(
-                        arguments, call["id"],
-                    )
-                    investigations.record_user_progress(
-                        pool, identifier, model_round, call["id"], name, receipt,
-                        job_id=job_id, worker_run_id=worker_run_id,
-                    )
-                    messages = tool_result_transition(messages, agent_message, call["id"], receipt)
+                    # This queue still owns the legacy wait/answer transaction.
+                    # Canonical ask_user stays a receipt handled by ReAct Turn delivery.
+                    late_supplements = unrepresented_supplements(messages)
+                    if not late_supplements:
+                        question_result = investigations.wait_for_user(
+                            pool, identifier, job_id, arguments["question"], arguments["missing_information_significance"],
+                            agent_message, call["id"], worker_run_id=worker_run_id,
+                        )
+                        if question_result != "supplement_pending":
+                            logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
+                            return
+                        investigations.record_user_progress(
+                            pool, identifier, model_round, call["id"], name, {"status": "question_deferred"},
+                            job_id=job_id, worker_run_id=worker_run_id,
+                        )
+                        late_supplements = unrepresented_supplements(messages)
+                        if not late_supplements:
+                            raise ModelFailure("pending_supplement_not_loaded")
+                    messages = tool_result_transition(messages, agent_message, call["id"], {
+                        "status": "question_deferred", "reason": "新补充到达，先交由 Agent 纳入判断",
+                    })
+                    safe_supplements, supplement_count = policy.process([
+                        {"role": item["role"], "content": item["content"]} for item in late_supplements
+                    ])
+                    for safe_supplement, original in zip(safe_supplements, late_supplements):
+                        safe_supplement["id"] = str(original["user_message_id"])
+                    messages.extend(safe_supplements)
+                    input_count += supplement_count
+                    supplement_seq = max(item["seq"] for item in late_supplements)
                     investigations.save_tool_transition(
-                        pool, identifier, job_id, messages, call["id"], supplement_seq,
-                        lifecycle_state="completed", lifecycle_result=receipt,
-                        worker_run_id=worker_run_id,
+                        pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id,
                     )
                     pending_tool_call = None
                     model_round += 1
-                    return
+                    continue
                 if name == "http_health_check":
                     if not observations_allowed:
                         raise ModelFailure("observation_not_allowed")
@@ -995,7 +1016,7 @@ async def run() -> None:
                 execution_config(investigation_id),
             )
 
-    queue, _, investigation_task = create_queue(settings, execute, execute_investigation)
+    queue, _, _ = create_queue(settings, execute, execute_investigation)
     try:
         async with queue.open_async():
             await queue.run_worker_async(

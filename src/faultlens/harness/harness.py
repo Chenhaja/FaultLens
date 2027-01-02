@@ -1,32 +1,23 @@
 """Harness-owned ReAct Turn execution and result delivery seam."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
 import copy
-import json
-from typing import Any, Awaitable, Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Awaitable, Callable, Coroutine, Mapping
 
 from faultlens.context.request import ConversationContextPreparer
 from faultlens.model import ModelFailure
 from faultlens.persistence.contracts.conversation_repository import ConversationContextSource, ConversationDelivery
-from faultlens.recovery import RecoveryCall, RecoveryDecision, reconcile_checkpoint, reconcile_call
+from faultlens.recovery import (
+    ReadOnlyReplay, RecoveryDecision, RecoveryFenceLost, RecoveryRefused, RecoverySource, encode_result, plan_recovery,
+)
 from faultlens.react_loop import AgentRunInput, AgentRunResult, AgentRunStatus, react_loop
 
 from .cancellation import ModelExecutionGate, call_until_stopped
 
 
 DeliverResult = Callable[[list[dict[str, Any]], AgentRunResult], Awaitable[None]]
-CheckpointLoader = Callable[[], Awaitable["Checkpoint"]]
-
-
-@dataclass(frozen=True, slots=True)
-class Checkpoint:
-    """Durable session/turn material loaded only at recovery entry."""
-
-    session_id: str
-    turn_id: str
-    messages: list[dict[str, Any]]
-    model_turn: int
 
 
 @dataclass(slots=True)
@@ -41,8 +32,8 @@ class TurnInput:
 
 
 ModelRequest = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Coroutine[Any, Any, dict[str, Any]]]
-ResponsePreparation = Callable[[dict[str, Any]], tuple[dict[str, Any], int]]
-LegacyHandoff = Callable[[dict[str, Any], list[dict[str, Any]], bool], Awaitable[Any]]
+ResponsePreparation = Callable[[dict[str, Any], list[dict[str, Any]] | None], tuple[dict[str, Any], int]]
+PreparedToolExecutor = Callable[[dict[str, Any]], Coroutine[Any, Any, tuple[Any, int]]]
 
 
 @dataclass(slots=True)
@@ -58,7 +49,7 @@ class ClaimedTurnInput:
     gate: ModelExecutionGate
     settle_cancel: Callable[[], None]
     delivery: ConversationDelivery
-    handoff: LegacyHandoff
+    execute_tool: PreparedToolExecutor
     publish_validated: Callable[[str], None] | None = None
 
 
@@ -67,6 +58,8 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         return await call_until_stopped(turn.gate, lambda: turn.model(messages, tools), turn.settle_cancel)
 
     history = await turn.context.load()
+    running = history.running_investigation
+    selected_investigation_id = running.investigation_id if running is not None else None
     prepared = await turn.preparer.prepare(history, lambda messages: complete(messages, []))
     messages = prepared.messages
     sensitive_processed = prepared.sensitive_processed
@@ -76,14 +69,18 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
         response = await complete(messages, tools)
         if response is None:
             raise ModelFailure("context_cancelled")
-        response, output_count = turn.prepare_response(response)
+        response, output_count = turn.prepare_response(response, tools)
         sensitive_processed = sensitive_processed or output_count > 0
         return response
 
     async def execute_tool(call: dict[str, Any]) -> Any:
-        # Keep stable source IDs and local context records for the independent
-        # investigation, with only this Turn's tool request added to that history.
-        return await turn.handoff(call, [*prepared.handoff_context, messages[-1]], sensitive_processed)
+        nonlocal sensitive_processed
+        result = await call_until_stopped(turn.gate, lambda: turn.execute_tool(call), turn.settle_cancel)
+        if result is None:
+            raise ModelFailure("context_cancelled")
+        value, count = result
+        sensitive_processed = sensitive_processed or count > 0
+        return value
 
     async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
         if result.status is AgentRunStatus.NONE and turn.publish_validated is not None:
@@ -92,6 +89,7 @@ async def _assemble_turn(turn: ClaimedTurnInput) -> TurnInput:
             turn.publish_validated(result.assistant_content)
         await turn.delivery.deliver(
             messages, result, summary=prepared.summary, sensitive_processed=sensitive_processed,
+            selected_investigation_id=selected_investigation_id,
         )
 
     return TurnInput(
@@ -137,63 +135,109 @@ async def _run_and_deliver(turn: TurnInput, *, propagate_delivery_error: bool = 
 
 async def recover_turn(
     turn: TurnInput,
-    load_checkpoint: CheckpointLoader,
+    source: RecoverySource,
     *,
-    recovery_calls: Sequence[RecoveryCall] = (),
-    saved_results: Mapping[tuple[str, str], Any] | None = None,
-    wal_states: Mapping[str, str] | None = None,
-    readonly_tools: set[str] | frozenset[str] = frozenset(),
-    probe_tools: set[str] | frozenset[str] = frozenset(),
+    replay_read_only: Mapping[str, ReadOnlyReplay] | None = None,
 ) -> AgentRunResult:
-    """Resume the same Turn from its latest checkpoint and use normal delivery.
+    """Resume only at an independently bounded frontier under the current claim."""
+    replay = dict(replay_read_only or {})
+    try:
+        snapshot = await source.load()
+    except RecoveryFenceLost:
+        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_recovery_owner_lost")
+    claim = snapshot.claim
+    if ((turn.run.conversation_id, turn.turn_id, turn.worker_run_id) != (
+            claim.conversation_id, claim.turn_id, claim.worker_run_id,
+        ) or (turn.run.turn_id and turn.run.turn_id != claim.turn_id)
+        or (turn.run.worker_run_id and turn.run.worker_run_id != claim.worker_run_id)
+        or claim.recovery_count <= 0):
+        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_recovery_owner_lost")
 
-    ``worker_run_id`` is intentionally not part of recovery identity. It fences
-    execution in persistence; ``turn_id`` and ``recovery_count`` identify the
-    ReAct execution generation.
-    """
-    checkpoint = await load_checkpoint()
-    if turn.turn_id and checkpoint.turn_id != turn.turn_id:
-        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_checkpoint_mismatch")
-    turn.turn_id = checkpoint.turn_id
-    turn.recovery_count += 1
-    turn.run.turn_id = checkpoint.turn_id
-    turn.run.recovery_count = turn.recovery_count
-    turn.run.model_turn_start = checkpoint.model_turn
-    turn.run.messages[:] = copy.deepcopy(checkpoint.messages)
-    results = saved_results or {}
-    decisions = list(reconcile_checkpoint(
-        turn.run.messages,
-        wal_states=wal_states,
-        domain_results=results,
-        readonly_tools=readonly_tools,
-        probe_tools=probe_tools,
-    )) if not recovery_calls else []
-    if recovery_calls:
-        from faultlens.recovery import reconcile_call
-        rereads = 0
-        decisions = []
-        for call in recovery_calls:
-            decision = reconcile_call(call, wal_states=wal_states, domain_results=results, rereads_used=rereads)
-            if decision.action is RecoveryDecision.REREAD:
-                rereads += 1
-            decisions.append((call, decision))
-    for call, decision in decisions:
-        if decision.action is RecoveryDecision.REREAD:
-            if turn.run.execute_tool is None:
-                decision = type(decision)(RecoveryDecision.UNKNOWN, {"status": "unknown", "error_code": "tool_execution_unavailable"})
-            else:
+    turn.recovery_count = turn.run.recovery_count = claim.recovery_count
+    turn.run.turn_id = claim.turn_id
+    turn.run.worker_run_id = claim.worker_run_id
+
+    def owner_lost() -> AgentRunResult:
+        return AgentRunResult(AgentRunStatus.FAILED, error_code="turn_recovery_owner_lost")
+
+    async def deliver(messages: list[dict[str, Any]], result: AgentRunResult) -> None:
+        with source.admit(claim):
+            pass
+        # Terminal delivery has its own transactional owner fence, including
+        # any race between this preflight and the persistence call itself.
+        await turn.deliver(messages, result)
+
+    async def refuse() -> AgentRunResult:
+        result = AgentRunResult(
+            AgentRunStatus.FAILED, error_code="turn_recovery_unproven", preserve_checkpoint=True,
+        )
+        try:
+            await deliver([], result)
+        except RecoveryFenceLost:
+            return owner_lost()
+        return result
+
+    async def admit(operation: Callable[[], Awaitable[Any]]) -> Any:
+        async def invoke() -> Any:
+            return await operation()
+
+        # Task creation shares the owner/cancel check's short lock scope. The
+        # coroutine does not execute external I/O until after that scope exits.
+        task = None
+        try:
+            with source.admit(claim):
+                task = asyncio.create_task(invoke())
+            result = await task
+            # A late result must not drive another model round or formal delivery.
+            with source.admit(claim):
+                return result
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        messages, decisions = plan_recovery(snapshot, replay)
+    except (RecoveryRefused, TypeError, ValueError):
+        return await refuse()
+    if any(decision is RecoveryDecision.CANNOT_CONTINUE for _, decision, _ in decisions):
+        return await refuse()
+
+    assert snapshot.frontier is not None  # plan_recovery requires verified frontier material
+    if snapshot.frontier.model_turn >= turn.run.max_model_turns:
+        return await refuse()
+    recovered = copy.deepcopy(messages)
+    try:
+        for call, decision, saved in decisions:
+            if decision is RecoveryDecision.REREAD:
                 try:
-                    reread_result = await turn.run.execute_tool({
-                        "id": call.call_id,
-                        "name": call.tool_name,
-                        "arguments": call.arguments,
-                    })
+                    saved = await admit(lambda: replay[call.tool_name](call))
+                    # Do not let a reread masquerade as the original observation.
+                    saved = {**saved, "recovery_observation": "new"} if isinstance(saved, dict) else {
+                        "recovery_observation": "new", "result": saved,
+                    }
+                    encode_result(saved)
+                except (RecoveryFenceLost, ModelFailure):
+                    raise
                 except Exception:
-                    reread_result = {"status": "unknown", "error_code": "tool_reread_failed"}
-                decision = type(decision)(RecoveryDecision.REREAD, reread_result)
-        turn.run.messages.append({
-            "role": "tool",
-            "tool_call_id": call.call_id,
-            "content": json.dumps(decision.result, ensure_ascii=False),
-        })
-    return await _run_and_deliver(turn)
+                    saved = {"status": "unknown", "error_code": "tool_reread_failed"}
+            recovered.append({"role": "tool", "tool_call_id": call.call_id, "content": encode_result(saved)})
+
+        prepared = turn.run
+
+        async def complete(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> Any:
+            return await admit(lambda: prepared.model_call(messages, tools))
+
+        async def execute(call: dict[str, Any]) -> Any:
+            assert prepared.execute_tool is not None
+            return await admit(lambda: prepared.execute_tool(call))
+
+        turn.run.messages[:] = recovered
+        turn.run.model_turn_start = snapshot.frontier.model_turn
+        turn.run.recovered_tool_work = True
+        resumed = replace(turn, deliver=deliver, run=replace(
+            prepared, model_call=complete, execute_tool=execute if prepared.execute_tool is not None else None,
+        ))
+        return await _run_and_deliver(resumed, propagate_delivery_error=True)
+    except RecoveryFenceLost:
+        return owner_lost()
