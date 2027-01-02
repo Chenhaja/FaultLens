@@ -15,7 +15,7 @@ from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS, Settings
 from faultlens.context.evidence_request import (
     EvidenceRef, TemporaryEvidence, project_available_evidence, project_temporary_evidence,
 )
-from faultlens.context.request import ConversationContextPreparerAdapter, project_conversation_dialogue
+from faultlens.context.request import ConversationContextPreparerAdapter
 from faultlens.conversations import read_context_message
 from faultlens.harness import ClaimedTurnInput
 from faultlens.llm.response import prepare_turn_response
@@ -190,8 +190,7 @@ def assemble_claimed_turn(
             # Fit optional redacted data after leaving SQL admission, just like
             # transport. Only the local claim/availability check fences task creation.
             view = project_temporary_evidence(settings, request, tools, pending)
-            view = preparer.project_historical_topology(view, tools)
-            return await complete(settings, project_conversation_dialogue(settings, view, tools), tools=tools)
+            return await complete(settings, preparer.project_historical_topology(view, tools), tools=tools)
 
         return send()
 
