@@ -134,6 +134,7 @@ class AgentRunInput:
     after_batch: AfterBatch | None = None
     stage_temporary_result: Callable[[dict[str, Any], TemporaryToolResult], None] | None = None
     trajectory: TurnTrajectory | None = None
+    turn_seq: int | None = None
     encode_result: Callable[[Any], str] = encode_tool_result
     observation_proof: Callable[[ToolCall, str], dict[str, Any] | None] | None = None
     observation_connections: Mapping[str, str] = field(default_factory=dict)
@@ -262,6 +263,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     body = runtime.encode_result(call.result)
                     tool_message: dict[str, Any] = {"role": "tool", "tool_call_id": call.call_id, "content": body}
                     if runtime.trajectory is not None:
+                        if runtime.turn_seq is not None:
+                            tool_message["context_position"] = (runtime.turn_seq, assistant_step_seq + index)
                         tool_message["trajectory_position"] = (runtime.turn_id, assistant_step_seq + index)
                         tool_message["trajectory_round"] = model_turn
                         if (tag := runtime.observation_connections.get(call.name)) is not None:

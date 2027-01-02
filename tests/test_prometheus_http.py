@@ -659,6 +659,67 @@ def test_historical_evidence_read_auth_is_independent_of_model_egress(app: Harne
     assert not app.calls
 
 
+def test_context_compaction_keeps_parallel_tool_pairing_and_does_not_restore_bodies(app: Harness) -> None:
+    from test_recovery_http import ONCE, supervised
+
+    removed = "[此工具调用的输出已被移除，以便适应上下文窗口。如果仍然需要该输出，请重新调用此工具。]"
+    first_user, followup = "Run two synthetic metric queries", "Compare with the previous observations"
+    report = "The observations were incomplete; no root cause was established."
+    fixture = PrometheusFixture()
+    try:
+        configure_conversation_metric(app, fixture)
+        app.env.update(FAULTLENS_MAX_INPUT_TOKENS="6000", FAULTLENS_MODEL_CONTEXT_TOKENS="6128",
+                       FAULTLENS_MAX_CONTEXT_BYTES="1048576")
+        fixture.payload = {"status": "success", "data": {"resultType": "vector", "result": [
+            {"metric": {"job": "api", "instance": f"synthetic-node-{index:04d}"}, "value": [1700000000, "1"]}
+            for index in range(115)
+        ]}, "warnings": [], "infos": []}
+        batch = conversation_metric_reply(query="first_metric", call_id="first")
+        batch["choices"][0]["message"]["tool_calls"].extend(
+            conversation_metric_reply(query="second_metric", call_id="second")["choices"][0]["message"]["tool_calls"]
+        )
+        app.replies = [batch, {"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": report,
+        }}]}]
+        app.start()
+        conversation = app.create()
+        accepted = app.send(conversation, first_user)
+        assert accepted.status_code == 202
+        assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
+        delivered = app.history(conversation)
+        turn, = delivered["turns"]
+        assert turn.get("result_type") == "report", (turn.get("error_code"), len(app.calls), len(fixture.calls))
+        assert [m["content"] for m in delivered["messages"]] == [first_user, report]
+        assert len(app.calls) == 2 and len(fixture.calls) == 2
+        first_request = app.calls[1]["body"]
+        user, assistant, *results = first_request["messages"][2:]
+        assert user == {"role": "user", "content": first_user}
+        assert [m["tool_call_id"] for m in results] == [call["id"] for call in assistant["tool_calls"]] == ["first", "second"]
+        evicted, = [index for index, result in enumerate(results) if result["content"] == removed]
+        assert "synthetic-node-0000" in results[1 - evicted]["content"]
+        with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+            archive, checkpoint = conn.execute("SELECT tool_trajectory,turn_checkpoint FROM turns WHERE id=%s",
+                                               (turn["id"],)).fetchone()
+        assert checkpoint is None
+        assert all("synthetic-node-0000" in result["content"] for result in archive[0]["results"])
+
+        # A truly cold Worker has room to replay both raw bodies, but the adopted
+        # removal belongs to the archived step, not to the previous wire ID.
+        app.env.update(FAULTLENS_MAX_INPUT_TOKENS="12000", FAULTLENS_MODEL_CONTEXT_TOKENS="12128")
+        app.replies = [app.reply]
+        assert app.send(conversation, followup).status_code == 202
+        assert supervised(app, ONCE + "worker.main()").wait(25) == 0, app.log_text()
+        assert app.history(conversation)["turns"][-1]["status"] == "succeeded"
+        assert len(app.calls) == 3 and len(fixture.calls) == 2 and not app.reply_overflow
+        user, historical, first, second, answer, current = app.calls[-1]["body"]["messages"][2:]
+        assert user["content"] == first_user and answer["content"] == report and current["content"] == followup
+        assert [first["tool_call_id"], second["tool_call_id"]] == [call["id"] for call in historical["tool_calls"]]
+        for index, result in enumerate((first, second)):
+            assert result["content"] == (removed if index == evicted else results[index]["content"])
+    finally:
+        fixture.close()
+
+
 def test_large_series_discovery_is_bounded_without_an_original_readback(app: Harness) -> None:
     from faultlens.tokens import load_tokenizer
 

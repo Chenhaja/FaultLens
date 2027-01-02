@@ -110,9 +110,7 @@ def scrub_replayed_history(messages: list[dict[str, Any]], policy: SensitivePoli
         except (KeyError, TypeError, ValueError, RecursionError):
             continue
         count += n
-        view.append({"role": "assistant", "content": content, "tool_calls": clean_calls,
-                     "historical_tool": True, "id": message["id"],
-                     "historical_turn_seq": message["historical_turn_seq"]})
+        view.append({**message, "content": content, "tool_calls": clean_calls})
         for result in results:
             try:
                 safe_body, n = policy.process([{"content": result["content"]}])
@@ -308,6 +306,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
                 result_body = encode_tool_result({**body, "call_id": replay_id})
             batch_results.append({"role": "tool", "tool_call_id": replay_id, "content": result_body,
                                   "id": f"trajectory:{turn_seq}:{result_step}", "historical_tool": True,
+                                  "context_position": (turn_seq, result_step),
                                   "trajectory_position": (turn_id, result_step), "trajectory_round": batch.get("model_turn"),
                                   "observation_proof": result.get("observation_proof"),
                                   "observation_connection": result.get("observation_connection"),
@@ -316,7 +315,7 @@ def replay_trajectory(turn_seq: int, trajectory: TurnTrajectory, *, turn_id: str
             next_step = step + 1 + len(calls)
             messages.append({"role": "assistant", "content": content, "tool_calls": batch_calls,
                              "id": f"trajectory:{turn_seq}:{step}", "historical_tool": True,
-                             "historical_turn_seq": turn_seq})
+                             "historical_turn_seq": turn_seq, "context_position": (turn_seq, step)})
             messages.extend(batch_results)
     return messages
 

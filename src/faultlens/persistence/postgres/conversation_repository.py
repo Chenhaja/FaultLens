@@ -111,6 +111,7 @@ class PostgresConversationRepository:
         return replace(loaded.context, messages=Session.project(
             loaded.segments, loaded.legacy_messages, loaded.current,
             include_history_transcript=bool(loaded.snapshot and loaded.snapshot.include_history_transcript),
+            native=self.formal_results,
         ))
 
     def _load_turn_context(
