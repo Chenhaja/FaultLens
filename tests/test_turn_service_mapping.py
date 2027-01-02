@@ -219,7 +219,9 @@ def test_native_upgraded_snapshot_does_not_render_legacy_evidence_ids(app: Harne
         assert conn.execute('SELECT session_snapshot FROM conversations WHERE id=%s', (conversation,)).fetchone() == (snapshot,)
 
 
-@pytest.mark.parametrize('case', ['ordinary', 'masked-kind', 'older-masked-kind'])
+@pytest.mark.parametrize('case', ['ordinary', 'masked-kind', 'older-masked-kind',
+                                  'older-unsupported-text', 'normalized-unsupported-receipt',
+                                  'older-token-truncated', 'older-unknown-truncation-reason'])
 def test_claimed_context_read_delivers_current_page_without_archiving_legacy_report_prose(delivery_db, case):
     from faultlens.conversations import history
     from faultlens.harness import Sessions
@@ -258,20 +260,34 @@ def test_claimed_context_read_delivers_current_page_without_archiving_legacy_rep
         hot = Sessions()
         first = _claim(delivery_db, model, **settings)
         assert (await run_turn(first, sessions=hot)).status is AgentRunStatus.REPORT
-        if case == 'older-masked-kind':
+        expected = {'status': 'read' if case == 'ordinary' else 'unknown',
+                    'archive_body_omitted': True, 'message_id': source_id}
+        if case.startswith('older-') or case == 'normalized-unsupported-receipt':
+            fixture = {'kind': '[REDACTED]', 'message_id': source_id, 'content': source}
+            if case == 'older-unsupported-text':
+                fixture['content'] = 'A documentation example uses <image> for an inline illustration.'
+            if case in {'older-unsupported-text', 'normalized-unsupported-receipt'}:
+                trusted_error = {'status': 'unknown', 'error_code': 'tool_result_text_unsupported'}
+                expected = {**trusted_error, 'archive_body_omitted': True}
+                if case == 'normalized-unsupported-receipt':
+                    fixture = {**trusted_error, 'archive_body_omitted': True}
+            if case in {'older-token-truncated', 'older-unknown-truncation-reason'}:
+                fixture = {'status': 'unknown', 'truncated': True, 'body_preview': {'content': source},
+                           'truncation_reason': 'tool_result_token_limit' if case == 'older-token-truncated' else 'unknown'}
+                expected = {'status': 'unknown', 'archive_body_omitted': True, 'truncated': True}
+                if case == 'older-token-truncated':
+                    expected['truncation_reason'] = 'tool_result_token_limit'
             with delivery_db.connection() as conn:
                 archive = conn.execute('SELECT tool_trajectory FROM turns WHERE id=%s', (first.turn_id,)).fetchone()['tool_trajectory']
-                archive[0]['results'][0]['content'] = json.dumps({
-                    'kind': '[REDACTED]', 'message_id': source_id, 'content': source,
-                })
+                archive[0]['results'][0]['content'] = json.dumps(fixture)
                 conn.execute('UPDATE turns SET tool_trajectory=%s WHERE id=%s', (Jsonb(archive), first.turn_id))
+            hot = Sessions()
         still_available = _claim(delivery_db, model, **settings)
-        assert (await run_turn(still_available, sessions=Sessions() if case == 'older-masked-kind' else hot)).status is AgentRunStatus.NONE
+        assert (await run_turn(still_available, sessions=hot)).status is AgentRunStatus.NONE
         assert any(message['role'] == 'assistant' and message['content'] == source for message in requests[-1])
         assert sum(source in message['content'] for message in requests[-1] if isinstance(message['content'], str)) == 1
         archived = [json.loads(message['content']) for message in requests[-1] if message['role'] == 'tool']
-        assert archived == [{'status': 'read' if case == 'ordinary' else 'unknown',
-                             'archive_body_omitted': True, 'message_id': source_id}]
+        assert archived == [expected]
         cleanup_reports(delivery_db, retention_seconds=3600, max_bytes=0)
         cold = _claim(delivery_db, model, **settings)
         assert (await run_turn(cold, sessions=Sessions())).status is AgentRunStatus.NONE
