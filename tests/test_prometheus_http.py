@@ -164,19 +164,24 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert sample == {"metric": {"job": "api", "private_field": "[REDACTED]", "trace": "[REDACTED]",
                                      "echoed_token": "[REDACTED]"}, "value": [1700000000, "1"]}
         evidence_id, = payload["evidence_ids"]
-        detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
+        root = f"/api/investigations/{turn['investigation_id']}"
+        detail = app.client.get(root)
         assert detail.status_code == 200 and detail.json()["report"] == report
-        assert detail.json()["evidence"] == []
+        card, = detail.json()["evidence"]
+        assert (card["id"], card["source"], card["target"], card["available"]) == (evidence_id, "prometheus", "query", True)
+        assert card["query"] is None and "value" not in card
+        assert app.client.get(f"{root}/evidence").json()["evidence"] == [card]
+        snapshot = app.client.get(f"{root}/evidence/{evidence_id}")
+        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"]["result"] == [sample]
         calls = detail.json()["tool_calls"]
         assert len(calls) == (0 if wal_failure else 2)
         for index, (call, status) in enumerate(zip(calls, ("failed", "completed"))):
             assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
                             "call_index": index, "status": status, "result": {}}
-        assert evidence_id not in detail.text and "metric-one" not in detail.text
-        assert all(secret not in detail.text + json.dumps(history) + app.log_text()
+        assert "metric-one" not in detail.text + snapshot.text
+        assert all(secret not in detail.text + snapshot.text + json.dumps(history) + app.log_text()
                    for secret in (private_label, source_token, "fixture field value"))
-        # The public read model deliberately does not expose raw artifacts. Use
-        # persisted ownership rows to verify the private evidence/WAL contract.
+        # Verify private ownership and WAL separately from the safe evidence DTO.
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             assert conn.execute(
                 "SELECT id::text,source,model_turn,call_id,query,value,sensitive_processed FROM turn_evidence "
@@ -1209,9 +1214,11 @@ def test_large_series_discovery_cards_and_explicit_pages_preserve_durable_eviden
             "FAULTLENS_PROMETHEUS_URL": fixture.url,
             "FAULTLENS_TEST_TOKENIZER_PATH": tokenizer,
             "FAULTLENS_TOKENIZER_PATH": tokenizer,
-            "FAULTLENS_MAX_INPUT_TOKENS": "8192",
+            # Keep both explicit pages below the compaction threshold; this
+            # fixture scripts evidence paging, not a summary round.
+            "FAULTLENS_MAX_INPUT_TOKENS": "9216",
             "FAULTLENS_MAX_OUTPUT_TOKENS": "128",
-            "FAULTLENS_MODEL_CONTEXT_TOKENS": "8320",
+            "FAULTLENS_MODEL_CONTEXT_TOKENS": "9344",
             "FAULTLENS_TOKEN_RESERVE": "32",
             "FAULTLENS_MAX_CONTEXT_BYTES": "1048576",
             "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
