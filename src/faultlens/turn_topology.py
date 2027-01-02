@@ -11,7 +11,8 @@ from typing import Any
 from uuid import UUID
 
 from faultlens.refresh import RefreshRequest, _parse
-from faultlens.tool_pipeline import CallState, PipelineResult, ToolBatchIdentity
+from faultlens.tool_pipeline import CallState, PipelineResult, ToolBatchIdentity, encode_tool_result
+from faultlens.tools.observation import ObservationSnapshot
 
 MAX_CALLS = 32
 MAX_EVIDENCE_BYTES = 256 * 1024
@@ -29,11 +30,13 @@ _TRACE = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
 
 @dataclass(frozen=True, slots=True)
 class Acquisition:
-    evidence_id: UUID
+    evidence_id: UUID | None
     call_id: str = field(repr=False)
     tool: str
     source: str
     connection: str = field(repr=False)
+    step_seq: int | None = None
+    live_value: Mapping[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,11 +49,14 @@ class TurnTopologyBatch:
     selected_investigation_id: UUID | None
     operation_key: str
     acquisitions: tuple[Acquisition, ...]
+    display_independent: bool = False
 
     @classmethod
     def from_accepted_results(
         cls, identity: ToolBatchIdentity, batch: PipelineResult, *, attempt_id: UUID, worker_run_id: UUID,
         selected_investigation_id: UUID | None, connections: Mapping[str, str],
+        display_independent: bool = False,
+        live_observations: Mapping[tuple[str, str, int, str], ObservationSnapshot] | None = None,
     ) -> TurnTopologyBatch | None:
         if not 1 <= len(batch.calls) <= MAX_CALLS or identity.model_turn < 1:
             return None
@@ -73,6 +79,27 @@ class TurnTopologyBatch:
                     or result.get("requeried") is not True or result.get("returned_after_cancel")
                     or result.get("used_for_analysis") is False):
                 continue
+            if live_observations is not None:
+                snapshot = live_observations.get(executed.logical_key)
+                position = call.execution_identity
+                if (snapshot is None or position is None
+                        or (position.conversation_id, position.turn_id, position.attempt_id, position.worker_run_id,
+                            position.call_id, position.call_index) != (identity.conversation_id, identity.turn_id,
+                            str(attempt_id), str(worker_run_id), call.call_id, index)
+                        or snapshot.source != source or snapshot.connection_id != connections[source]
+                        or snapshot.result.get("status") != "success"
+                        or snapshot.result.get("completeness") != result["completeness"]):
+                    continue
+                value = snapshot.result["data"]
+                if len(encode_tool_result(value).encode()) > MAX_EVIDENCE_BYTES:
+                    continue
+                acquisitions.append(Acquisition(None, call.call_id, call.name, source, connections[source],
+                    position.assistant_step_seq + index + 1, {
+                        "value": value, "target": snapshot.target, "observed_start": snapshot.start,
+                        "observed_end": snapshot.end, "observed_at": snapshot.observed_at,
+                        "completeness": result["completeness"],
+                    }))
+                continue
             refs = result.get("evidence_ids")
             if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], str):
                 continue
@@ -85,7 +112,7 @@ class TurnTopologyBatch:
             return None
         key = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("ascii")).hexdigest()
         return cls(UUID(identity.conversation_id), UUID(identity.turn_id), identity.model_turn, attempt_id,
-                   worker_run_id, selected_investigation_id, key, tuple(acquisitions))
+                   worker_run_id, selected_investigation_id, key, tuple(acquisitions), display_independent)
 
 
 @dataclass(frozen=True, slots=True)

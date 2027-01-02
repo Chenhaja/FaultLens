@@ -36,8 +36,9 @@ def retire_canonical_reports(conn: Any, retention_seconds: int, max_bytes: int) 
             JOIN messages am ON am.id=t.assistant_message_id AND am.conversation_id=t.conversation_id
             LEFT JOIN canonical_report_retirements retired
               ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
-            WHERE i.status='completed' AND it.result_type='report' AND t.status IN ('handed_off','succeeded')
+            WHERE i.status='completed' AND COALESCE(t.result_type,it.result_type)='report' AND t.status IN ('handed_off','succeeded')
               AND am.role='assistant' AND am.content ~ '[^[:space:]]' AND retired.report_id IS NULL
+              AND t.tool_trajectory IS NULL
         ), legacy AS (
             SELECT COALESCE(sum(pg_column_size(content)),0) AS retained_bytes FROM investigation_reports
         ), saved AS (
@@ -76,7 +77,7 @@ CANONICAL_REPORT_JOIN = """
         LEFT JOIN canonical_report_retirements retired
           ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
         WHERE i.status='completed' AND it.investigation_id=i.id AND it.conversation_id=i.conversation_id
-          AND it.result_type='report' AND t.status IN ('handed_off','succeeded')
+          AND COALESCE(t.result_type,it.result_type)='report' AND t.status IN ('handed_off','succeeded')
           AND am.role='assistant' AND am.content ~ '[^[:space:]]'
           AND EXISTS (SELECT 1 FROM investigation_turns origin WHERE origin.investigation_id=i.id
                       AND origin.conversation_id=i.conversation_id AND origin.turn_id=i.source_turn_id)

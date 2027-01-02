@@ -147,7 +147,7 @@ def test_tempo_refuses_egress_when_not_authorized() -> None:
         adapter.tags()
 
 
-def test_conversation_tempo_search_and_trace_expose_only_safe_saved_evidence(app: Harness) -> None:
+def test_conversation_tempo_search_and_trace_keep_tool_observations_private(app: Harness) -> None:
     fixture = TempoFixture()
     try:
         app.env.update(FAULTLENS_TEMPO_URL=fixture.url, FAULTLENS_MAX_INPUT_TOKENS="8192",
@@ -192,28 +192,22 @@ def test_conversation_tempo_search_and_trace_expose_only_safe_saved_evidence(app
         url = f"/api/investigations/{turn['investigation_id']}"
         detail = app.client.get(url).json()
         assert detail["report"] == report
-        cards = {item["target"]: item for item in detail["evidence"]}
-        assert set(cards) == {"search", "trace"}
-        for target, card in cards.items():
-            assert (card["source"], card["id"], card["available"]) == ("tempo", observed[target]["evidence_ids"][0], True)
-            assert card["query"] is None and "value" not in card
-        search = app.client.get(f"{url}/evidence/{cards['search']['id']}").json()
+        assert detail["evidence"] == [] and app.client.get(f"{url}/evidence").json()["evidence"] == []
+        assert all("evidence_ids" not in value for value in observed.values())
+        search = observed["search"]
         assert datetime.fromisoformat(search["observed_start"]) == datetime.fromisoformat(start)
         assert datetime.fromisoformat(search["observed_end"]) == datetime.fromisoformat(end)
         assert "tempo_search_range_rounded_outward_to_seconds" in search["warnings"]
-        assert search["value"]["data"]["traces"][0]["traceID"] == "trace-1"
-        trace = app.client.get(f"{url}/evidence/{cards['trace']['id']}")
-        assert trace.status_code == 200 and "db-password" not in trace.text and fixture.url not in trace.text
-        root, child = trace.json()["value"]["data"]["batches"][0]["scopeSpans"][0]["spans"]
+        assert search["data"]["data"]["traces"][0]["traceID"] == "trace-1"
+        assert search["data"]["search_range"] == {
+            "start": "1699999980", "end": "1700000041", "rounding": "floor_start_ceil_end",
+        }
+        root, child = observed["trace"]["data"]["data"]["batches"][0]["scopeSpans"][0]["spans"]
         assert (child["traceId"], child["spanId"], child["parentSpanId"]) == ("trace-1", "span-child", root["spanId"])
         assert child["attributes"][0]["value"]["stringValue"] == "SELECT * FROM cart WHERE [REDACTED]"
         assert child["attributes"][1]["value"]["stringValue"] == note
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
-            assert conn.execute("SELECT target,value->'search_range' FROM turn_evidence WHERE turn_id=%s ORDER BY target",
-                                (turn["id"],)).fetchall() == [
-                ("search", {"start": "1699999980", "end": "1700000041", "rounding": "floor_start_ceil_end"}),
-                ("trace:trace-1", None),
-            ]
+            assert conn.execute("SELECT id FROM turn_evidence WHERE turn_id=%s", (turn["id"],)).fetchall() == []
         assert app.history(conversation) == history and app.client.get(url).json() == detail
         assert fixture.calls == [("/api/search", {"query": [query], "start": ["1699999980"],
                                                    "end": ["1700000041"], "limit": ["10"]}),

@@ -10,6 +10,7 @@ from psycopg_pool import ConnectionPool
 from faultlens.config import DEFAULT_EVIDENCE_RETENTION_SECONDS
 from faultlens.investigation_title import investigation_display_name as _display_name
 from faultlens.persistence.postgres.reference_reports import CANONICAL_ORIGIN_JOIN
+from faultlens.persistence.postgres.tool_progress import PUBLIC_TOOL_STATUS
 from faultlens.safety import MASK, SensitiveFailure, SensitivePolicy
 from faultlens.tool_registry import INVESTIGATION_TOOLSET
 
@@ -31,12 +32,24 @@ def _retired_origin_title(turns: list[dict[str, Any]], origin_id: UUID) -> bool:
     return any(turn["id"] == origin_id and turn["report_unavailable_reason"] is not None for turn in turns)
 
 
+def _formal_origin_title(investigation: dict[str, Any], turns: list[dict[str, Any]]) -> str | None:
+    origin = next((turn for turn in turns if turn["id"] == investigation["source_turn_id"] and turn["formal"]), None)
+    if origin is None:
+        return None
+    # Derive from the origin, not a later member. The scoped projection has
+    # already hidden any retired report body; titles cannot restore it.
+    return _display_name(origin["assistant_content"], investigation["source_content"] or "Investigation")
+
+
 def canonical_turn_results(
     conn: Connection[dict[str, Any]], conversation_id: UUID, *, investigation_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
     """Project only formal delivery fields from linked, conversation-owned Turns."""
     return conn.execute(f"""
-        SELECT t.id,it.investigation_id,it.result_type,t.user_message_id,t.assistant_message_id,
+        SELECT t.id,it.investigation_id,t.id=i.source_turn_id AS origin,t.result_type IS NOT NULL AS formal,
+               CASE WHEN t.result_type='error' THEN 'failed'
+               ELSE COALESCE(t.result_type,it.result_type) END AS result_type,
+               t.user_message_id,t.assistant_message_id,
                CASE WHEN retired.report_id IS NULL THEN am.content END AS assistant_content,
                t.error_code,t.error_message,retired.report_id AS retired_report_id,
                retired.reason AS report_unavailable_reason
@@ -46,9 +59,10 @@ def canonical_turn_results(
         JOIN turns t ON t.id=it.turn_id AND t.conversation_id=it.conversation_id
         JOIN messages um ON um.id=t.user_message_id AND um.conversation_id=t.conversation_id
         LEFT JOIN messages am ON am.id=t.assistant_message_id AND am.conversation_id=t.conversation_id
-          AND am.role='assistant' AND it.result_type IN ('report','handoff')
+          AND am.role='assistant' AND COALESCE(t.result_type,it.result_type) IN ('report','handoff')
         LEFT JOIN canonical_report_retirements retired
-          ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id AND it.result_type='report'
+          ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
+           AND COALESCE(t.result_type,it.result_type)='report'
         WHERE i.conversation_id=%s AND (%s::uuid IS NULL OR i.id=%s)
         ORDER BY um.seq,t.attempt_number,t.id
     """, (conversation_id, investigation_id, investigation_id)).fetchall()
@@ -215,14 +229,15 @@ def canonical_investigation_detail(
         turns = canonical_turn_results(conn, conversation_id, investigation_id=investigation_id)
         # New calls use the independent display adapter; historical Calls keep
         # their old shape. Neither branch reads arguments, results, or intent.
-        tool_calls = conn.execute("""
-            SELECT c.id,c.tool_name,c.model_turn,c.call_index,c.status,'{}'::jsonb AS result
+        tool_calls = conn.execute(f"""
+            SELECT c.id,c.tool_name,c.model_turn,c.call_index,
+                   CASE c.status WHEN 'not_executed' THEN 'failed' ELSE c.status END AS status,
+                   '{{}}'::jsonb AS result
             FROM investigation_turns it
             JOIN turns t ON t.id=it.turn_id AND t.conversation_id=it.conversation_id
             JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=t.conversation_id
             JOIN LATERAL (
-                SELECT p.id,p.tool_name,p.model_turn,p.call_index,
-                       CASE p.status WHEN 'not_executed' THEN 'failed' ELSE p.status END AS status
+                SELECT p.id,p.tool_name,p.model_turn,p.call_index,{PUBLIC_TOOL_STATUS} AS status
                 FROM tool_progress p WHERE p.turn_id=t.id AND p.conversation_id=t.conversation_id
                   AND p.attempt_id=t.attempt_id
                 UNION ALL
@@ -244,14 +259,19 @@ def canonical_investigation_detail(
         """, (investigation_id, conversation_id)).fetchall()
         evidence = _canonical_evidence_index(conn, investigation_id, retention_seconds, policy)
     report, report_id, reason = _report_availability(turns)
-    display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
-    first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
+    display_name = _formal_origin_title(investigation, turns)
+    if display_name is None:
+        display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
+        if not display_name:
+            first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
+            display_name = _display_name(first_body, investigation["source_content"])
     results = [{key: value for key, value in turn.items()
-                if key not in {"investigation_id", "retired_report_id", "report_unavailable_reason"}} for turn in turns]
+                if key not in {"investigation_id", "origin", "formal", "retired_report_id", "report_unavailable_reason"}}
+               for turn in turns]
     return {
         "id": investigation["id"], "conversation_id": investigation["conversation_id"],
         "source_message_id": investigation["source_message_id"], "status": investigation["status"],
-        "display_name": display_name or _display_name(first_body, investigation["source_content"]),
+        "display_name": display_name,
         "report": report, "report_available": report is not None, "report_id": report_id,
         "report_unavailable_reason": reason, "turns": results, "related_investigations": references,
         "tool_calls": tool_calls, "evidence": evidence,
@@ -272,17 +292,20 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
             return None
         turns = conn.execute(
             """
-            SELECT t.id,t.status,COALESCE(it.result_type, CASE t.status
+            SELECT t.id,t.status,COALESCE(CASE WHEN t.result_type='error' THEN 'failed' ELSE t.result_type END,
+                       it.result_type, CASE t.status
                        WHEN 'handed_off' THEN 'handoff' WHEN 'failed' THEN 'failed' ELSE 'report' END) AS result_type,
                    um.content AS user_content,CASE WHEN retired.report_id IS NULL THEN am.content END AS assistant_content,
                    t.error_code,t.error_message,it.investigation_id IS NOT NULL AS linked,
+                   t.result_type IS NOT NULL AS formal,
                    retired.report_id AS retired_report_id,retired.reason AS report_unavailable_reason
             FROM turns t
             LEFT JOIN investigation_turns it ON it.turn_id=t.id AND it.conversation_id=t.conversation_id
             LEFT JOIN messages um ON um.id=t.user_message_id AND um.conversation_id=t.conversation_id
             LEFT JOIN messages am ON am.id=t.assistant_message_id AND am.conversation_id=t.conversation_id
             LEFT JOIN canonical_report_retirements retired
-              ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id AND it.result_type='report'
+              ON retired.conversation_id=am.conversation_id AND retired.report_id=am.id
+           AND COALESCE(t.result_type,it.result_type)='report'
             WHERE t.conversation_id=%s AND COALESCE(it.investigation_id,t.investigation_id)=%s
             ORDER BY um.seq,t.attempt_number,t.id
             """, (investigation["conversation_id"], investigation_id),
@@ -327,7 +350,9 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
         report = conn.execute("SELECT content FROM investigation_reports WHERE investigation_id=%s", (investigation_id,)).fetchone()
         legacy_report = report["content"] if report else None
         delivered_report, report_id, reason = _report_availability([turn for turn in turns if turn["linked"]])
-        title = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
+        title = _formal_origin_title(investigation, turns)
+        if title is None and not _retired_origin_title(turns, investigation["source_turn_id"]):
+            title = investigation["display_name"]
         if title is None:
             title_body = next((turn["assistant_content"] for turn in turns
                                if turn["result_type"] in {"report", "handoff"} and turn["assistant_content"]), None)
@@ -335,7 +360,7 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
                 title_body = legacy_report
             title = _display_name(title_body, investigation["source_content"] or "Investigation")
         for turn in turns:
-            del turn["linked"], turn["retired_report_id"], turn["report_unavailable_reason"]
+            del turn["linked"], turn["formal"], turn["retired_report_id"], turn["report_unavailable_reason"]
         report = delivered_report if delivered_report is not None or reason is not None else legacy_report
         return {"id": investigation["id"], "conversation_id": investigation["conversation_id"], "display_name": title,
                 "status": investigation["status"], "turns": turns, "report": report,

@@ -37,12 +37,20 @@ class ObservationSnapshot:
 class ObservationAccess:
     admit: Callable[[], None]
     save: Callable[[ToolWalIdentity, ObservationSnapshot], None]
+    archive_only: bool = False
 
     def finish(
         self, identity: ToolWalIdentity, snapshot: ObservationSnapshot, redaction_count: int,
     ) -> NormalizedToolResult:
         """Settle a bounded, already redacted observation without retrying I/O."""
         result = snapshot.result
+        if self.archive_only:
+            result = {key: value for key, value in result.items() if key != "evidence_ids"}
+            result["source"] = snapshot.source
+            for field, date in (("observed_start", snapshot.start), ("observed_end", snapshot.end),
+                                ("observed_at", snapshot.observed_at)):
+                if date is not None:
+                    result[field] = date.isoformat()
         try:
             self.save(identity, snapshot)
         except ObservationDenied:

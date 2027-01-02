@@ -51,6 +51,7 @@ class TurnSegment:
     input_note: dict[str, Any] | None = None
     include_user: bool = True
     trajectory: TurnTrajectory = field(default_factory=list)
+    turn_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,8 @@ class SessionLoad:
     current: TurnSegment
     context: ConversationHistory
     snapshot: ConversationSnapshot | None
+    # Snapshot of the display selection, used only by fenced delivery.
+    selected_investigation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

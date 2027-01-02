@@ -1,4 +1,4 @@
-"""Verify linked-evidence mapping through the product API and Worker."""
+"""Verify trajectory-backed mapping through the product API and Worker."""
 from __future__ import annotations
 
 import psycopg
@@ -31,12 +31,12 @@ def test_worker_saves_a_mapping_from_an_earlier_handoff_without_requery(app: Har
     investigation = first["active_investigation"]
     assert investigation["status"] == "running"
     (_, observation), = _observations(app.calls[1]["body"]["messages"])
-    evidence_id, = observation["evidence_ids"]
+    assert "evidence_ids" not in observation
 
     batch = _tool_reply(
         ("invalid", mapping_tool, {}),
         ("verified", mapping_tool, {"service": "checkout", "source": "loki", "query_identifier": "app",
-                                   "status": "verified", "evidence_id": evidence_id,
+                                   "status": "verified",
                                    "uncertainty": "Deployment scope unknown"}),
     )
     batch["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "{malformed"
@@ -61,9 +61,9 @@ def test_worker_saves_a_mapping_from_an_earlier_handoff_without_requery(app: Har
     assert receipt["status"] == "saved" and receipt["mapping_status"] == "verified"
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute(
-            "SELECT connection_id, evidence_turn_id::text, evidence_id::text, status, version "
+            "SELECT connection_id, evidence_turn_id::text, evidence_id, observation_step_seq, status, version "
             "FROM service_mapping_versions WHERE id=%s", (receipt["mapping_id"],),
-        ).fetchall() == [(loki.url, initial.json()["id"], evidence_id, "verified", 1)]
+        ).fetchall() == [(loki.url, initial.json()["id"], None, 1, "verified", 1)]
         assert conn.execute(
             "SELECT call_id,mapping_id::text,error_code FROM turn_service_mapping_receipts "
             "WHERE conversation_id=%s AND turn_id=%s ORDER BY call_id", (conversation, next_turn.json()["id"]),

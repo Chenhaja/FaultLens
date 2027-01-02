@@ -377,6 +377,40 @@ def test_migration_is_idempotent_at_current_schema(app: Harness) -> None:
         assert conn.execute("SELECT investigation_id, result FROM rcaeval_case_results").fetchall() == []
 
 
+def test_upgrade_preserves_queued_turns_and_accepts_new_submission(app: Harness) -> None:
+    from procrastinate.schema import SchemaManager
+
+    conversation_id, message_id, turn_id = (uuid4() for _ in range(3))
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version(version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for migration in sorted((ROOT / "migrations").glob("*.sql")):
+            version = int(migration.name.split("_", 1)[0])
+            if version > 55:
+                break
+            conn.execute(migration.read_text(encoding="utf-8"))
+            conn.execute("UPDATE faultlens_schema_version SET version=%s", (version,))
+        conn.execute("INSERT INTO conversations(id,next_seq) VALUES (%s,2)", (conversation_id,))
+        conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) VALUES (%s,%s,'user','Queued at 055',1)",
+                     (message_id, conversation_id))
+        job_id, = conn.execute(
+            "INSERT INTO procrastinate_jobs(queue_name,task_name,args) VALUES ('conversations','faultlens.answer', %s) RETURNING id",
+            (psycopg.types.json.Jsonb({"turn_id": str(turn_id)}),),
+        ).fetchone()
+        conn.execute("INSERT INTO turns(id,conversation_id,user_message_id,job_id,status) VALUES (%s,%s,%s,%s,'queued')",
+                     (turn_id, conversation_id, message_id, job_id))
+
+    app.start()
+    previous = app.history(str(conversation_id), "queued")
+    assert previous["turns"][0]["id"] == str(turn_id)
+    assert previous["messages"][0]["content"] == "Queued at 055"
+    fresh = app.create()
+    assert app.send(fresh, "Queued after the upgrade").status_code == 202
+    assert app.history(fresh, "queued")["messages"][0]["content"] == "Queued after the upgrade"
+    assert not app.calls
+
+
 def test_upgrade_preserves_a_legacy_handoff_without_assistant_body(app: Harness) -> None:
     """Upgrading from before ReAct recovery keeps existing independent handoffs readable."""
     from procrastinate.schema import SchemaManager
@@ -1529,12 +1563,24 @@ def test_structured_logs_have_context_and_no_content(app: Harness) -> None:
     response = app.send(conversation, "独特输入不得出现在日志ABC")
     assert response.status_code == 202
     app.history(conversation, "succeeded")
-    lines = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+    turn_id = response.json()["id"]
+    deadline = time.monotonic() + 2
+    while True:
+        lines = [json.loads(line) for line in app.log_text().splitlines() if line.startswith("{")]
+        if any(line.get("turn_id") == turn_id and line["event"] == "turn_completed" for line in lines):
+            break
+        assert time.monotonic() < deadline, "Worker did not log completion of the delivered Turn"
+        threading.Event().wait(0.05)
     required = {"timestamp", "level", "service", "environment", "logger", "event", "message"}
     assert all(required <= line.keys() for line in lines)
     request_events = [line for line in lines if line.get("request_id") == response.headers["x-request-id"]]
     assert {line["event"] for line in request_events} >= {"http_started", "http_completed"}
     assert {line["event"] for line in lines} >= {"turn_started", "turn_completed", "model_started", "model_completed"}
+    lifecycle = [line for line in lines if line["event"] in {"turn.started", "turn.finished"}]
+    assert [line["event"] for line in lifecycle] == ["turn.started", "turn.finished"]
+    assert all(line["logger"] == "faultlens.harness.harness" and line["turn_id"] == response.json()["id"]
+               and line["attempt_id"] == lifecycle[0]["attempt_id"] for line in lifecycle)
+    assert next(i for i, line in enumerate(lines) if line["event"] == "turn_completed") > lines.index(lifecycle[1])
     assert any(line["event"] == "model_completed" and line["output_bytes"] > 0 and line["duration_ms"] >= 0 for line in lines)
     estimate = next(line for line in lines if line["event"] == "model_input_estimated")
     assert estimate["token_count_method"] == "estimated_deepseek_v41_text_tools_reference_v1"
@@ -1670,7 +1716,9 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness, re
     # Queue, WAL and checkpoint ownership are durable invariants without an HTTP read model.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
         assert conn.execute("SELECT task_name FROM procrastinate_jobs").fetchall() == [("faultlens.answer",)]
-        assert conn.execute("SELECT result_type FROM investigation_turns WHERE investigation_id=%s AND turn_id=%s",
+        assert conn.execute("SELECT t.result_type FROM investigation_turns it JOIN turns t "
+                            "ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id) "
+                            "WHERE it.investigation_id=%s AND it.turn_id=%s",
                             (investigation, turn["id"])).fetchone() == ("handoff",)
         checkpoint, receipt = conn.execute(
             "SELECT turn_checkpoint,response->'question_receipt' FROM turns WHERE id=%s", (turn["id"],),
@@ -1679,7 +1727,7 @@ def test_conversation_turn_delivers_question_without_second_job(app: Harness, re
             "SELECT assistant_step_seq, call_index FROM tool_calls WHERE turn_id=%s AND tool_name='ask_user'", (turn["id"],),
         ).fetchall()
     assert checkpoint is None and receipt["call_id"] == "same-turn-question"
-    assert receipt["question"] == question
+    assert "question" not in receipt
     assert receipt["missing_information_significance"] == "集群范围决定查询目标。"
     UUID(receipt["question_id"])
     if rejected_arguments is not None:
@@ -1767,8 +1815,7 @@ def test_native_split_cancellation_preserves_history_and_starts_a_distinct_inves
         assert [turn["id"] for turn in new_view["turns"]] == [successor.json()["id"]]
         assert app.client.get(investigation_url).json() == cancelled_view
         assert len(app.calls) == 4 and not app.reply_overflow
-        assert all(runtime_items(call["body"], "running_investigation") for call in app.calls[1:3])
-        assert runtime_items(app.calls[3]["body"], "running_investigation") == []
+        assert all(not runtime_items(call["body"], "running_investigation") for call in app.calls)
     finally:
         first_release.set()
         second_release.set()
@@ -1849,11 +1896,17 @@ def test_conversation_handoff_and_cancel_share_the_turn_gate(app: Harness, winne
                 gate.execute("SELECT pg_advisory_lock(%s)", (key,))
                 gate.execute(f"""
                     CREATE FUNCTION pause_handoff_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NEW; END $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM turns WHERE conversation_id=NEW.conversation_id
+                                   AND id=NEW.turn_id AND result_type='handoff') THEN
+                            PERFORM pg_advisory_xact_lock({key});
+                        END IF;
+                        RETURN NEW;
+                    END $$
                 """)
                 gate.execute("""
                     CREATE TRIGGER pause_handoff_delivery AFTER INSERT ON investigation_turns
-                    FOR EACH ROW WHEN (NEW.result_type = 'handoff') EXECUTE FUNCTION pause_handoff_delivery()
+                    FOR EACH ROW EXECUTE FUNCTION pause_handoff_delivery()
                 """)
                 app.worker()
                 assert model_started.wait(10), app.log_text()
@@ -2064,7 +2117,9 @@ def test_conversation_turn_reads_scoped_original_and_delivers_report(app: Harnes
         assert conn.execute("SELECT task_name FROM procrastinate_jobs ORDER BY id").fetchall() == [
             ("faultlens.answer",), ("faultlens.answer",),
         ]
-        assert conn.execute("SELECT result_type FROM investigation_turns WHERE investigation_id=%s AND turn_id=%s",
+        assert conn.execute("SELECT t.result_type FROM investigation_turns it JOIN turns t "
+                            "ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id) "
+                            "WHERE it.investigation_id=%s AND it.turn_id=%s",
                             (investigation["id"], turn["id"])).fetchone() == ("report",)
 
 
@@ -2129,7 +2184,8 @@ def test_conversation_report_commit_fault_leaves_no_formal_delivery(app: Harness
         conn.execute("""
             CREATE FUNCTION reject_report_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                IF NEW.result_type = 'report' THEN
+                IF EXISTS (SELECT 1 FROM turns WHERE conversation_id=NEW.conversation_id
+                           AND id=NEW.turn_id AND result_type='report') THEN
                     RAISE EXCEPTION 'fixture report delivery rollback';
                 END IF;
                 RETURN NEW;
@@ -2505,6 +2561,99 @@ def test_message_without_open_investigation_is_ordinary_turn(app: Harness) -> No
     assert len(app.calls) == 1
 
 
+def test_investigation_is_a_display_group_not_model_context(app: Harness) -> None:
+    app.env.update(FAULTLENS_MAX_INPUT_TOKENS="4096", FAULTLENS_MODEL_CONTEXT_TOKENS="4224",
+                   FAULTLENS_MAX_CONTEXT_BYTES="16384")
+    app.start()
+    conversation = app.create()
+
+    def ask(wire_id: str, question: str) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "tool_calls": [{"id": wire_id, "type": "function", "function": {
+                "name": "ask_user", "arguments": json.dumps({
+                    "question": question, "missing_information_significance": "Scope the investigation",
+                }),
+            }}],
+        }}]}
+
+    def prose(body: str) -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": body}}]}
+
+    def send(body: str, replies: list[Any], status: str) -> dict[str, Any]:
+        app.replies.extend(replies)
+        response = app.send(conversation, body)
+        assert response.status_code == 202, response.text
+        history = app.history(conversation, status)
+        assert history["turns"][-1]["id"] == response.json()["id"]
+        return history
+
+    def group(investigation_id: str) -> dict[str, Any]:
+        response = app.client.get(f"/api/investigations/{investigation_id}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    app.replies = []
+    app.worker()
+    baseline = send("Ordinary question before an investigation", [prose("Earlier answer")], "succeeded")
+    assert baseline["active_investigation"] is None
+    first = send("Investigate the slow service", [ask("group-first", "Which region?")], "handed_off")
+    first_turn = first["turns"][-1]
+    investigation = first["active_investigation"]["id"]
+    assert first["active_investigation"]["status"] == "running"
+
+    ordinary = send("A related definition, please", [prose("A short definition")], "succeeded")
+    assert ordinary["active_investigation"] == first["active_investigation"]
+    assert ordinary["turns"][-1]["investigation_id"] is None
+    request = app.calls[-1]["body"]
+    assert not runtime_items(request, "running_investigation")
+    assert investigation not in json.dumps(request)
+    dialogue = [m for m in request["messages"] if m["role"] != "tool" and not m.get("tool_calls")]
+    assert [(m["role"], m["content"]) for m in dialogue[-5:]] == [
+        ("user", "Ordinary question before an investigation"), ("assistant", "Earlier answer"),
+        ("user", "Investigate the slow service"), ("assistant", "Which region?"),
+        ("user", "A related definition, please"),
+    ]
+
+    second = send("In the EU", [ask("group-second", "Since when?")], "succeeded")
+    second_turn = second["turns"][-1]
+    assert second["active_investigation"] == first["active_investigation"]
+    assert second_turn["investigation_id"] == investigation
+    assert group(investigation)["status"] == "running"
+
+    failure = send("An unavailable response", [{"choices": []}], "failed")
+    failed_turn = failure["turns"][-1]
+    assert failed_turn["investigation_id"] == investigation
+    assert failure["active_investigation"] == first["active_investigation"]
+
+    report = "## Regional findings\nThe region and time window are user statements."
+    read = {"id": "group-read", "type": "function", "function": {"name": "read_context_message",
+            "arguments": json.dumps({"message_id": first_turn["user_message_id"], "offset": 0})}}
+    completed = send("Since 14:00, please finish the report", [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [read]}}]},
+        prose(report),
+    ], "succeeded")
+    report_turn = completed["turns"][-1]
+    assert completed["active_investigation"]["id"] == investigation
+    assert completed["active_investigation"]["status"] == "completed"
+    assert completed["messages"][-1]["id"] == report_turn["assistant_message_id"]
+    assert completed["messages"][-1]["content"] == report
+    detail = group(investigation)
+    assert detail["report"] == report and detail["status"] == "completed"
+    assert [(turn["id"], turn["result_type"]) for turn in detail["turns"]] == [
+        (first_turn["id"], "handoff"), (second_turn["id"], "handoff"),
+        (failed_turn["id"], "failed"), (report_turn["id"], "report"),
+    ]
+
+    unlinked_failure = send("Another unavailable response", [{"choices": []}], "failed")
+    assert unlinked_failure["turns"][-1]["investigation_id"] is None
+    assert unlinked_failure["active_investigation"] == completed["active_investigation"]
+    next_group = send("Investigate another symptom", [ask("group-next", "Which service?")], "handed_off")
+    assert next_group["active_investigation"]["status"] == "running"
+    assert next_group["active_investigation"]["id"] != investigation
+    assert group(investigation) == detail
+    assert len(app.calls) == 9 and not app.reply_overflow
+
+
 def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness) -> None:
     """A native handoff uses ordinary message admission, not an investigation job or supplement."""
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="2048", FAULTLENS_MODEL_CONTEXT_TOKENS="2176",
@@ -2583,19 +2732,47 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     safe_history = [("user", opening), ("assistant", question), ("user", followup)]
     assert [(item["role"], item["content"]) for item in history["messages"]] == [*safe_history, ("assistant", report)]
     assert detail["status"] == "completed" and detail["report_available"] and detail["report"] == report
+    # The origin's one-line handoff remains the title after later delivery.
+    assert detail["display_name"] == question
     assert [(turn["id"], turn["assistant_content"]) for turn in detail["turns"]] == [
         (origin["id"], question), (accepted["id"], report),
     ]
+    selector = app.client.get("/api/investigations/references")
+    assert selector.status_code == 200, selector.text
+    assert selector.json()["investigations"] == [{
+        "id": investigation_id, "status": "completed",
+        "report_id": history["turns"][-1]["assistant_message_id"], "report": report,
+    }]
+    # Unlike the public views, this assertion guards the storage contract:
+    # only the assistant message owns prose; links carry no copied result.
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
+        rows = conn.execute("""
+            SELECT t.response,it.result_type,t.result_type,t.investigation_id FROM investigation_turns it
+            JOIN turns t ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id)
+            WHERE it.investigation_id=%s ORDER BY t.turn_seq
+        """, (investigation_id,)).fetchall()
+        assert conn.execute("SELECT display_name FROM investigations WHERE id=%s", (investigation_id,)).fetchone() == (None,)
+    assert [stored[1:] for stored in rows] == [(None, "handoff", None), (None, "report", None)]
+    assert question not in json.dumps(rows[0][0], ensure_ascii=False)
+    assert report not in json.dumps(rows[1][0], ensure_ascii=False)
+    receipt = rows[0][0]["question_receipt"]
+    assert receipt["status"] == "question" and receipt["call_id"] == "handoff-private-call"
+    UUID(receipt["question_id"])
 
     first_request, continuation, report_round = [call["body"] for call in app.calls]
     assert not app.reply_overflow
     assert runtime_items(first_request, "running_investigation") == []
-    scope, = runtime_items(continuation, "running_investigation")
-    assert scope["source"] == "linked_turn_history"
-    assert scope["data"] == {"investigation_id": investigation_id, "evidence": []}
+    assert runtime_items(continuation, "running_investigation") == []
     assert runtime_items(continuation, "referenced_reports") == []
-    assert continuation["messages"][-3:] == [{"role": role, "content": content} for role, content in safe_history]
-    assert all(message["role"] != "tool" and not message.get("tool_calls") for message in continuation["messages"])
+    previous, calls, tool, question_message, latest = continuation["messages"][-5:]
+    assert [previous, question_message, latest] == [{"role": role, "content": content} for role, content in safe_history]
+    control, = calls["tool_calls"]
+    assert control["function"]["name"] == "ask_user"
+    assert json.loads(control["function"]["arguments"])["question"] == "[Delivered as the assistant message.]"
+    assert tool["tool_call_id"] == control["id"]
+    assert json.loads(tool["content"]) == {"status": "question", "question_id": receipt["question_id"],
+                                           "call_id": control["id"]}
+    assert json.dumps(continuation, ensure_ascii=False).count(question) == 1
     assert {tool["function"]["name"] for tool in continuation["tools"]} == {"ask_user", "read_context_message"}
     tool_result = report_round["messages"][-1]
     assert tool_result["role"] == "tool" and tool_result["tool_call_id"] == read["id"]
@@ -2634,10 +2811,11 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     for kind in ("running_investigation", "referenced_reports", "turn_tool_history"):
         assert runtime_items(fresh_request, kind) == []
     fresh_history = [*safe_history, ("assistant", report), ("user", ordinary)]
-    assert fresh_request["messages"][-len(fresh_history):] == [
+    fresh_dialogue = [m for m in fresh_request["messages"] if m["role"] != "tool" and not m.get("tool_calls")]
+    assert fresh_dialogue[-len(fresh_history):] == [
         {"role": role, "content": content} for role, content in fresh_history
     ]
-    assert all(message["role"] != "tool" and "tool_calls" not in message for message in fresh_request["messages"])
+    assert any(m.get("tool_call_id") == tool["tool_call_id"] for m in fresh_request["messages"])
 
     # The queue has no HTTP read model: inspect the actual submitted jobs, including any stray ones.
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -2707,6 +2885,13 @@ def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history
     assert report_request["max_tokens"] == compensation["max_tokens"] == 128
     assert report_request["messages"][-1]["tool_call_id"] == read["id"]
     assert runtime_items(compensation, "turn_tool_history")[0]["data"][-1]["tool_call_id"] == read["id"]
+    historical, = runtime_items(compensation, "historical_turn_tool_history")
+    assert historical["source"] == "earlier_turns"
+    prior, = historical["data"]
+    assert prior["turn_seq"] == 1
+    old_assistant, old_result = prior["messages"]
+    assert old_assistant["tool_calls"][0]["function"]["name"] == "ask_user"
+    assert old_assistant["tool_calls"][0]["id"] == old_result["tool_call_id"]
     prompt = "下一步可以怎么处理？"
     app.replies = [{"choices": [{"finish_reason": "stop", "message": {
         "role": "assistant", "content": "核对超时发生前后的队列指标。",
@@ -2722,14 +2907,17 @@ def test_failed_report_compensation_reply_reaches_next_turn_as_assistant_history
     assert continued["turns"][-2] == {**turn, "can_retry": False}
     assert len(app.calls) == 5 and not app.reply_overflow
     next_request = app.calls[-1]["body"]
-    assert next_request["messages"][-3:] == [
+    next_dialogue = [m for m in next_request["messages"] if m["role"] != "tool" and not m.get("tool_calls")]
+    assert next_dialogue[-3:] == [
         {"role": "user", "content": followup},
         {"role": "assistant", "content": notice["content"]},
         {"role": "user", "content": "Retry the original user input associated with this attempt." if retry else prompt},
     ]
     if retry:
         assert sum(m.get("content") == followup for m in next_request["messages"]) == 1
-    assert all(message["role"] != "tool" and "tool_calls" not in message for message in next_request["messages"])
+    earlier_pair = [m for m in next_request["messages"] if m.get("tool_calls")]
+    assert earlier_pair[0]["tool_calls"][0]["function"]["name"] == "ask_user"
+    assert len(earlier_pair) == 2  # The failed Turn delivered its safe notice and prior complete batch.
     for payload in (detail.text, *(json.dumps(body, ensure_ascii=False) for body in (failed, compensation, next_request))):
         assert report_fragment not in payload and handoff_fragment not in payload
 
