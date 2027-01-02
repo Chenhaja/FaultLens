@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from faultlens.config import Settings
 from faultlens.context.manager import prepare_context, protocol_messages
+from faultlens.context.turn_trajectory import scrub_replayed_history
 from faultlens.model import ModelFailure, build_request_payload, validate_response
 from faultlens.persistence.contracts.conversation_repository import ConversationHistory, ConversationSnapshot
 from faultlens.prompt import (
@@ -92,7 +93,8 @@ class ConversationContextPreparerAdapter:
 
     async def _prepare(self, history: ConversationHistory, summarize: Summarize,
                        snapshot: ConversationSnapshot | None) -> PreparedConversation:
-        messages, input_count = self.policy.process(history.messages)
+        messages, input_count = (scrub_replayed_history(history.messages, self.policy)
+                                 if self.archive_tool_history else self.policy.process(history.messages))
         reference_data: list[dict[str, Any]] = []
         if history.referenced_reports:
             safe_reports, reference_count = self.policy.process(history.referenced_reports)

@@ -762,7 +762,8 @@ def test_worker_keeps_control_receipts_scoped_to_their_conversation_turn(deliver
                         "WHERE r.turn_id=%s AND r.model_turn=1 AND r.call_id='candidate' AND m.id=%s",
                         (next_turn["id"], mapping_receipt["mapping_id"]),
                     ).fetchone()
-                    assert saved == {"status": "candidate", "uncertainty": "Unconfirmed [REDACTED]", "selected": investigation}
+                    # A native mapping receipt belongs to its Turn and call, not the display group.
+                    assert saved == {"status": "candidate", "uncertainty": "Unconfirmed [REDACTED]", "selected": None}
             finally:
                 consumer.cancel()
                 with suppress(asyncio.CancelledError):

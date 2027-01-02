@@ -16,8 +16,9 @@ def _digest(*parts: str) -> str:
 
 def observation_proof(snapshot: ObservationSnapshot, *, turn_id: str, step_seq: int,
                       model_turn: int, body: str) -> dict[str, Any] | None:
+    outcome = json.loads(body)
     if (snapshot.result.get("status") != "success" or snapshot.result.get("completeness") != "complete"
-            or json.loads(body).get("truncated")):
+            or outcome.get("status") != "success" or outcome.get("truncated")):
         return None
     identifiers = {snapshot.target, snapshot.query}
     if snapshot.source == "tempo" and snapshot.target.startswith("trace:"):
