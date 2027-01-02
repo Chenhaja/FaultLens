@@ -998,7 +998,8 @@ worker.main()
         conn.execute("UPDATE worker_runs SET exited_at=clock_timestamp(),exit_code=%s,reconciled_at=clock_timestamp()",
                      (worker.returncode,))
         if not durable_source:
-            conn.execute("UPDATE turns SET status='failed',result_type=NULL,assistant_message_id=NULL WHERE id=%s",
+            conn.execute("UPDATE turns SET status='failed',result_type='error',assistant_message_id=NULL,"
+                         "response=NULL,error_code='model_http_error',error_message='Test source was not available' WHERE id=%s",
                          (first["turns"][0]["id"],))
             conn.execute("DELETE FROM messages WHERE id=%s", (first["messages"][-1]["id"],))
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS="6000", FAULTLENS_MODEL_CONTEXT_TOKENS="6128")
