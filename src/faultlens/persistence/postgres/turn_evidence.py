@@ -52,13 +52,14 @@ class PostgresTurnEvidence:
         on_dispatch: Callable[[Any], None] | None = None,
     ) -> dict[str, Any] | None:
         with self.claim.active_transaction() as conn:
+            prior_scope = self.claim.prior_evidence_scope(conn)
             lock_turn_evidence_availability(conn)
             admitted = conn.execute(f"""
                 SELECT e.id FROM turn_evidence e LEFT JOIN turn_evidence_retired r ON r.id=e.id
                 WHERE e.id=%s AND e.source=%s AND e.connection_id=%s AND {_VISIBLE}
                 FOR SHARE OF e
             """, (evidence_id, source, connection_id, self.claim.conversation_id, self.retention_seconds,
-                  self.claim.turn_id, self.claim.selected_investigation_id)).fetchone()
+                  self.claim.turn_id, prior_scope)).fetchone()
             if admitted is None:
                 return None
             if on_dispatch is not None:

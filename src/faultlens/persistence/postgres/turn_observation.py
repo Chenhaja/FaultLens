@@ -64,6 +64,22 @@ class PostgresTurnObservation:
             raise ObservationDenied("observation_not_allowed")
         return row
 
+    def prior_evidence_scope(self, conn: Any) -> UUID | None:
+        """Limit only old saved reads/proofs; a mismatch does not revoke the live claim."""
+        selected = self.selected_investigation_id
+        if selected is None or not self.display_independent:
+            return selected  # Legacy admission already checked its selection.
+        # The caller holds the exact live claim and conversation lock. A new
+        # pointer cannot grant access to a different group mid-Turn.
+        row = conn.execute(
+            "SELECT active_investigation_id FROM conversations WHERE id=%s", (self.conversation_id,),
+        ).fetchone()
+        if row is not None and row["active_investigation_id"] == selected and observation_selection_matches(
+            conn, self.conversation_id, selected, selected,
+        ):
+            return selected
+        return None
+
     def check_late_admission(self, conn: Any) -> None:
         """Fence a late synchronous result without reopening analysis admission."""
         self._lock_conversation(conn)

@@ -206,8 +206,8 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Ha
     assert identifier not in json.dumps(origin_calls) and saved_payload not in json.dumps(original_detail)
 
     def read_linked(body):
-        scope, = runtime_items(body, 'running_investigation')
-        assert [item['evidence_id'] for item in scope['data']['evidence']] == [identifier]
+        assert not runtime_items(body, 'running_investigation')
+        assert investigation not in json.dumps(body) and identifier not in json.dumps(body)
         return _tool_reply(('read', 'loki_read_evidence', {'evidence_id': identifier}))
 
     def retire_after_page(body):
@@ -228,8 +228,8 @@ def test_native_worker_reads_and_retires_linked_evidence_without_requery(app: Ha
     def report_without_retired(body):
         assert [result['status'] for _, result in _observations(body['messages'])] == ['unavailable', 'unavailable']
         assert saved_payload not in json.dumps(body)
-        scope, = runtime_items(body, 'running_investigation')
-        assert scope['data']['evidence'] == []
+        assert not runtime_items(body, 'running_investigation')
+        assert investigation not in json.dumps(body)
         return _report_reply()
 
     app.replies.extend([read_linked, retire_after_page, report_without_retired])

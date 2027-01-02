@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
-from faultlens.harness import run_turn
+from faultlens.harness import Sessions, run_turn
 from faultlens.investigation_view import investigation_view
 from faultlens.investigations import cleanup_evidence
 from faultlens.persistence.postgres.conversation_repository import running_investigation_context
@@ -46,7 +46,7 @@ def _answer():
     return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Mapping reviewed."}}]}
 
 
-def _claim(pool, model, *, conversation=None, **settings_overrides):
+def _claim(pool, model, *, conversation=None, display_independent=False, **settings_overrides):
     conversation, _, turn = _seed_turn(pool, conversation)
     attempt = uuid4()
     with pool.connection() as conn:
@@ -76,6 +76,7 @@ def _claim(pool, model, *, conversation=None, **settings_overrides):
         pool=pool, settings=settings, policy=SensitivePolicy(settings), registry=build_default_registry(),
         conversation_id=conversation, turn_id=str(turn), attempt_id=attempt, worker_run_id=worker,
         complete=model, owned=owned, settle_cancel=lambda *_: None, publish_validated=lambda _: None,
+        display_independent=display_independent,
     )
 
 
@@ -263,6 +264,80 @@ def test_mapping_only_can_use_prior_successful_formal_link_without_closing_inves
 
     assert asyncio.run(run_turn(_claim(delivery_db, use_history, conversation=conversation, loki_url=loki.url))).status is AgentRunStatus.NONE
     assert len(loki.calls) == 1
+
+
+@pytest.mark.parametrize("scope", ["same", "stale", "other"])
+def test_production_keeps_prior_saved_observation_scope_without_exposing_the_group(
+    delivery_db, loki, scope,
+):
+    tokenizer = load_tokenizer(os.environ["FAULTLENS_TEST_TOKENIZER_PATH"])
+    loki.payload = {"status": "success", "data": ["checkout"]}
+    proof_ids = []
+
+    async def collect(_settings, messages, *, tools):
+        tool_results = _tool_results(messages)
+        if not tool_results:
+            return _batch(_call("proof", {"operation": "label_values", "label": "app"}, "loki_discover"))
+        proof_ids.extend(tool_results["proof"]["evidence_ids"])
+        return _batch(_call("ask", {"question": "Which environment?", "missing_information_significance": "Scope"},
+                            "ask_user"))
+
+    sessions = Sessions()
+    origin = _claim(delivery_db, collect, loki_url=loki.url, allow_egress=True, display_independent=True)
+    assert asyncio.run(run_turn(origin, sessions=sessions)).status is AgentRunStatus.HANDOFF
+    prior_id, = proof_ids
+    conversation = UUID(origin.conversation_id)
+    prior_group = running_investigation_context(delivery_db, conversation)
+    assert prior_group is not None
+    if scope == "other":
+        from faultlens.investigations import cancel
+
+        assert cancel(delivery_db, prior_group)["status"] == "cancelled"
+
+        async def question(_settings, messages, *, tools):
+            return _batch(_call("new-question", {"question": "Which endpoint?",
+                                                "missing_information_significance": "Scope"}, "ask_user"))
+
+        another = _claim(delivery_db, question, conversation=conversation, loki_url=loki.url, display_independent=True)
+        assert asyncio.run(run_turn(another, sessions=sessions)).status is AgentRunStatus.HANDOFF
+        assert running_investigation_context(delivery_db, conversation) != prior_group
+
+    requests, receipts = [], []
+
+    async def observe(_settings, messages, *, tools):
+        requests.append(messages)
+        if len(requests) == 1:
+            wire = json.dumps(messages)
+            assert str(prior_group) not in wire and prior_id not in wire
+            assert not runtime_items({"messages": messages}, "running_investigation")
+            if scope == "stale":
+                with delivery_db.connection() as conn:
+                    conn.execute("UPDATE conversations SET active_investigation_id=NULL WHERE id=%s", (conversation,))
+            return _batch(_call("fresh", {"operation": "label_values", "label": "app"}, "loki_discover"))
+        results = _tool_results(messages)
+        if len(requests) == 2:
+            own_id, = results["fresh"]["evidence_ids"]
+            return _batch(
+                _call("read-prior", {"evidence_id": prior_id}, "loki_read_evidence"),
+                _call("map-prior", {**MAPPING, "status": "verified", "evidence_id": prior_id}),
+                _call("map-own", {**MAPPING, "status": "verified", "evidence_id": own_id}),
+            )
+        assert len(requests) == 3
+        receipts.append(results)
+        return _answer()
+
+    follow_up = _claim(delivery_db, observe, conversation=conversation, loki_url=loki.url, allow_egress=True,
+                       display_independent=True, token_counter=tokenizer, model_name="deepseek-flash")
+    assert asyncio.run(run_turn(follow_up, sessions=sessions)).status is AgentRunStatus.REPORT
+    results, = receipts
+    assert results["map-own"]["mapping_status"] == "verified"
+    assert len(loki.calls) == 2  # The two fresh discoveries only; saved reads never requery.
+    if scope == "same":
+        assert results["read-prior"]["status"] == "success"
+        assert results["map-prior"]["mapping_status"] == "verified"
+    else:
+        assert results["read-prior"]["status"] == "unavailable"
+        assert results["map-prior"] == {"status": "rejected", "error_code": "service_mapping_evidence_unavailable"}
 
 
 @pytest.mark.parametrize("disposition", ["repeat-saved", "repeat-rejected", "changed-input", "changed-order", "rollback"])

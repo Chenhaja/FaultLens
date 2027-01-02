@@ -464,11 +464,13 @@ def _deliver_turn(
                             (investigation_status, checkpoint, checkpoint, result.model_turn, investigation_id),
                         )
                 else:
-                    user = conn.execute(
-                        "SELECT content FROM messages WHERE id=%s AND conversation_id=%s",
-                        (turn["user_message_id"], conversation_id),
-                    ).fetchone()
-                    fallback = user["content"] if user else "Investigation"
+                    title = None
+                    if not formal_results:
+                        user = conn.execute(
+                            "SELECT content FROM messages WHERE id=%s AND conversation_id=%s",
+                            (turn["user_message_id"], conversation_id),
+                        ).fetchone()
+                        title = investigation_display_name(content or None, user["content"] if user else "Investigation")
                     investigation_id = uuid4()
                     investigation_status = (
                         "completed" if result.status is AgentRunStatus.REPORT else "running"
@@ -481,8 +483,7 @@ def _deliver_turn(
                         "VALUES (%s,%s,%s,%s,%s,%s,NULL,NULL,%s,%s,%s,%s,%s)",
                         (investigation_id, conversation_id, turn["user_message_id"],
                          turn_id, turn_id, uuid4(), investigation_status, checkpoint if checkpoint is not None else Jsonb([]),
-                         investigation_display_name(content or None, fallback), checkpoint,
-                         0 if formal_results else result.model_turn),
+                         title, checkpoint, 0 if formal_results else result.model_turn),
                     )
                     conn.execute(
                         "UPDATE conversations SET active_investigation_id=%s WHERE id=%s",

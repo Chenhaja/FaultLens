@@ -32,12 +32,22 @@ def _retired_origin_title(turns: list[dict[str, Any]], origin_id: UUID) -> bool:
     return any(turn["id"] == origin_id and turn["report_unavailable_reason"] is not None for turn in turns)
 
 
+def _formal_origin_title(investigation: dict[str, Any], turns: list[dict[str, Any]]) -> str | None:
+    origin = next((turn for turn in turns if turn["id"] == investigation["source_turn_id"] and turn["formal"]), None)
+    if origin is None:
+        return None
+    # Derive from the origin, not a later member. The scoped projection has
+    # already hidden any retired report body; titles cannot restore it.
+    return _display_name(origin["assistant_content"], investigation["source_content"] or "Investigation")
+
+
 def canonical_turn_results(
     conn: Connection[dict[str, Any]], conversation_id: UUID, *, investigation_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
     """Project only formal delivery fields from linked, conversation-owned Turns."""
     return conn.execute(f"""
-        SELECT t.id,it.investigation_id,t.id=i.source_turn_id AS origin,CASE WHEN t.result_type='error' THEN 'failed'
+        SELECT t.id,it.investigation_id,t.id=i.source_turn_id AS origin,t.result_type IS NOT NULL AS formal,
+               CASE WHEN t.result_type='error' THEN 'failed'
                ELSE COALESCE(t.result_type,it.result_type) END AS result_type,
                t.user_message_id,t.assistant_message_id,
                CASE WHEN retired.report_id IS NULL THEN am.content END AS assistant_content,
@@ -249,14 +259,19 @@ def canonical_investigation_detail(
         """, (investigation_id, conversation_id)).fetchall()
         evidence = _canonical_evidence_index(conn, investigation_id, retention_seconds, policy)
     report, report_id, reason = _report_availability(turns)
-    display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
-    first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
+    display_name = _formal_origin_title(investigation, turns)
+    if display_name is None:
+        display_name = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
+        if not display_name:
+            first_body = next((turn["assistant_content"] for turn in turns if turn["assistant_content"]), None)
+            display_name = _display_name(first_body, investigation["source_content"])
     results = [{key: value for key, value in turn.items()
-                if key not in {"investigation_id", "origin", "retired_report_id", "report_unavailable_reason"}} for turn in turns]
+                if key not in {"investigation_id", "origin", "formal", "retired_report_id", "report_unavailable_reason"}}
+               for turn in turns]
     return {
         "id": investigation["id"], "conversation_id": investigation["conversation_id"],
         "source_message_id": investigation["source_message_id"], "status": investigation["status"],
-        "display_name": display_name or _display_name(first_body, investigation["source_content"]),
+        "display_name": display_name,
         "report": report, "report_available": report is not None, "report_id": report_id,
         "report_unavailable_reason": reason, "turns": results, "related_investigations": references,
         "tool_calls": tool_calls, "evidence": evidence,
@@ -282,6 +297,7 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
                        WHEN 'handed_off' THEN 'handoff' WHEN 'failed' THEN 'failed' ELSE 'report' END) AS result_type,
                    um.content AS user_content,CASE WHEN retired.report_id IS NULL THEN am.content END AS assistant_content,
                    t.error_code,t.error_message,it.investigation_id IS NOT NULL AS linked,
+                   t.result_type IS NOT NULL AS formal,
                    retired.report_id AS retired_report_id,retired.reason AS report_unavailable_reason
             FROM turns t
             LEFT JOIN investigation_turns it ON it.turn_id=t.id AND it.conversation_id=t.conversation_id
@@ -334,7 +350,9 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
         report = conn.execute("SELECT content FROM investigation_reports WHERE investigation_id=%s", (investigation_id,)).fetchone()
         legacy_report = report["content"] if report else None
         delivered_report, report_id, reason = _report_availability([turn for turn in turns if turn["linked"]])
-        title = None if _retired_origin_title(turns, investigation["source_turn_id"]) else investigation["display_name"]
+        title = _formal_origin_title(investigation, turns)
+        if title is None and not _retired_origin_title(turns, investigation["source_turn_id"]):
+            title = investigation["display_name"]
         if title is None:
             title_body = next((turn["assistant_content"] for turn in turns
                                if turn["result_type"] in {"report", "handoff"} and turn["assistant_content"]), None)
@@ -342,7 +360,7 @@ def investigation_view(pool: ConnectionPool[Any], investigation_id: UUID) -> dic
                 title_body = legacy_report
             title = _display_name(title_body, investigation["source_content"] or "Investigation")
         for turn in turns:
-            del turn["linked"], turn["retired_report_id"], turn["report_unavailable_reason"]
+            del turn["linked"], turn["formal"], turn["retired_report_id"], turn["report_unavailable_reason"]
         report = delivered_report if delivered_report is not None or reason is not None else legacy_report
         return {"id": investigation["id"], "conversation_id": investigation["conversation_id"], "display_name": title,
                 "status": investigation["status"], "turns": turns, "report": report,

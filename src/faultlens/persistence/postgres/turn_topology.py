@@ -42,13 +42,16 @@ def _matches(acquisition: Acquisition, row: Any) -> bool:
     ))
 
 
-_LINKED = """
+_FORMALLY_DELIVERED = """
     COALESCE(t.result_type,it.result_type) IN ('report','handoff')
-    AND t.status IN ('handed_off','succeeded') AND t.error_code IS NULL
-    AND m.role='assistant' AND i.status IN ('running','completed') AND i.job_id IS NULL
+    AND t.status IN ('handed_off','succeeded') AND t.error_code IS NULL AND m.role='assistant'
+"""
+_HISTORICAL_ORIGIN = """
+    i.job_id IS NULL
     AND EXISTS (SELECT 1 FROM investigation_turns origin WHERE origin.conversation_id=i.conversation_id
                 AND origin.investigation_id=i.id AND origin.turn_id=i.source_turn_id)
 """
+_LINKED = f"{_FORMALLY_DELIVERED} AND {_HISTORICAL_ORIGIN} AND i.status IN ('running','completed')"
 
 
 def _owner(conn: Any, batch: TurnTopologyBatch) -> tuple[bool, UUID | None]:
@@ -178,8 +181,18 @@ def _append(conn: Any, batch_id: UUID, turn_id: UUID, investigation_id: UUID | N
 
 
 def load_historical_turn_topology(pool: Any, conversation_id: UUID, turn_id: UUID,
-                                  tempo_connection: str) -> list[dict[str, Any]]:
+                                  tempo_connection: str, *, display_independent: bool = False) -> list[dict[str, Any]]:
     """Return bounded same-conversation observations from earlier formal delivery."""
+    # A migrated row has its formal result kind only on the historical link.
+    # Keep that provenance and its original batch link identity; the old
+    # group's later status is not an eligibility condition for production.
+    migrated_proof = f"""
+        {_FORMALLY_DELIVERED} AND {_HISTORICAL_ORIGIN}
+        AND ((b.selected_investigation_id IS NOT NULL AND i.id=b.selected_investigation_id)
+             OR (b.selected_investigation_id IS NULL AND i.source_turn_id=b.turn_id))
+    """
+    if not display_independent:
+        migrated_proof += " AND i.status IN ('running','completed')"
     with pool.connection(timeout=0.25) as conn:
         conn.execute("SET LOCAL statement_timeout='250ms'")
         rows = conn.execute(f"""
@@ -198,9 +211,7 @@ def load_historical_turn_topology(pool: Any, conversation_id: UUID, turn_id: UUI
               AND o.scope IS NULL AND t.model_turn>=b.model_turn
               AND ((t.result_type IN ('report','handoff') AND t.status IN ('handed_off','succeeded')
                     AND t.error_code IS NULL AND m.role='assistant')
-                   OR (t.result_type IS NULL AND {_LINKED}
-                       AND ((b.selected_investigation_id IS NOT NULL AND i.id=b.selected_investigation_id)
-                            OR (b.selected_investigation_id IS NULL AND i.source_turn_id=b.turn_id))))
+                   OR (t.result_type IS NULL AND {migrated_proof}))
             ORDER BY o.recorded_at DESC,o.id LIMIT 12
         """, (turn_id, conversation_id, tempo_connection)).fetchall()
     return [{"observed_start": row["observed_start"].isoformat(), "observed_end": row["observed_end"].isoformat(),

@@ -73,7 +73,6 @@ def assemble_claimed_turn(
     store = PostgresConversationRepository(pool, conversation_id, turn_uuid, attempt_id, worker_run_id,
                                            formal_results=display_independent)
     gate = PostgresTurnGate(pool, turn_id, attempt_id, worker_run_id, owned)
-    selected: UUID | None = None
     observation: PostgresTurnObservation | None = None
     temporary = TemporaryEvidence()
     prometheus = PrometheusToolConfig.configured(settings)
@@ -122,11 +121,10 @@ def assemble_claimed_turn(
         submit_mapping=submit_turn_mapping if connections else None, dispatch_question=dispatch_question,
     )
 
-    def bind_tool_context(selected_investigation_id: UUID | None) -> ToolContextFactory:
-        nonlocal selected, observation
-        selected = None if display_independent else selected_investigation_id
+    def bind_tool_context(prior_scope: UUID | None) -> ToolContextFactory:
+        nonlocal observation
         observation = PostgresTurnObservation(pool, conversation_id, turn_uuid, attempt_id,
-                                              worker_run_id, selected, display_independent=display_independent)
+                                              worker_run_id, prior_scope, display_independent=display_independent)
         mapping = PostgresTurnServiceMapping(observation, retention_seconds)
         evidence = PostgresTurnEvidence(observation, retention_seconds)
 
@@ -161,7 +159,10 @@ def assemble_claimed_turn(
 
     async def historical_topology() -> list[dict[str, Any]]:
         try:
-            return await asyncio.to_thread(load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"])
+            return await asyncio.to_thread(
+                load_historical_turn_topology, pool, conversation_id, turn_uuid, connections["tempo"],
+                display_independent=display_independent,
+            )
         except (PostgresError, PoolTimeout):
             logging.getLogger(__name__).warning("Historical topology unavailable", extra={
                 "event": "historical_turn_topology_unavailable", "turn_id": turn_id,
@@ -203,7 +204,8 @@ def assemble_claimed_turn(
         except ObservationDenied:
             return set()
         return available_evidence(conn, refs, connections, conversation_id=conversation_id, turn_id=turn_uuid,
-                                  selected_investigation_id=selected, retention_seconds=retention_seconds)
+                                  selected_investigation_id=observation.prior_evidence_scope(conn),
+                                  retention_seconds=retention_seconds)
 
     def admit_temporary_evidence() -> None:
         # Recheck even when no retained evidence IDs caused a lookup. Share

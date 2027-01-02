@@ -111,10 +111,10 @@ async def _assemble_turn(
         loaded.selected_investigation_id if loaded is not None else
         running.investigation_id if running is not None else None
     )
-    # The old adapter may still use historical Investigation context. A
-    # production Session only hands its captured selection to delivery.
+    # Until the old saved-observation readers are retired, their lookups still
+    # need the original group scope. It is not model context or dispatch authority.
     legacy_selection = running.investigation_id if running is not None else None
-    tool_context = turn.bind_tool_context(legacy_selection) if turn.bind_tool_context is not None else None
+    tool_context = turn.bind_tool_context(selected_investigation_id) if turn.bind_tool_context is not None else None
     if session is not None and turn.snapshot_preparer is not None:
         prepared = await turn.snapshot_preparer.prepare_session(history, lambda messages: complete(messages, []), session.snapshot)
     else:

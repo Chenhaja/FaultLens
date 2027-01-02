@@ -24,7 +24,7 @@ from faultlens import migrate
 from faultlens.context.request import ConversationContextPreparerAdapter
 from faultlens.conversations import cancel_turn, create_conversation, eligible_references, history, submit
 from faultlens.db import create_pool
-from faultlens.harness import ClaimedTurnInput, TurnInput, run_turn
+from faultlens.harness import ClaimedTurnInput, Sessions, TurnInput, run_turn
 from faultlens.investigation_view import canonical_investigation_detail, investigation_view
 from faultlens.investigations import cancel, claim, cleanup_evidence, cleanup_reports, create_independent, detail
 from faultlens.persistence.postgres.conversation_repository import PostgresConversationRepository, deliver_turn, running_investigation_context
@@ -960,6 +960,31 @@ def test_legacy_investigation_cancel_waits_for_its_worker_and_does_not_cancel_an
     assert history(delivery_db, conversation)["turns"][-1]["status"] == "queued"
 
 
+@pytest.mark.parametrize("kind", [AgentRunStatus.HANDOFF, AgentRunStatus.REPORT])
+def test_formal_origin_derives_one_line_public_title_without_storing_prose_twice(delivery_db, kind) -> None:
+    conversation, _, turn = _seed_turn(delivery_db, content="Original question fallback")
+    from faultlens.persistence.postgres.turn_gate import claim_queued_turn
+
+    worker, attempt = uuid4(), uuid4()
+    with delivery_db.connection() as conn:
+        conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        job_id = conn.execute("SELECT job_id FROM turns WHERE id=%s", (turn,)).fetchone()["job_id"]
+    assert claim_queued_turn(delivery_db, str(turn), job_id, attempt, worker) is not None
+    repository = PostgresConversationRepository(delivery_db, conversation, turn, attempt, worker, formal_results=True)
+    body = "One line of assistant prose."
+    asyncio.run(repository.deliver([], AgentRunResult(kind, report=body), summary=None, sensitive_processed=False))
+
+    current = history(delivery_db, conversation)
+    investigation_id = current["active_investigation"]["id"]
+    detail = canonical_investigation_detail(delivery_db, investigation_id)
+    assert detail["display_name"] == body and current["messages"][-1]["content"] == body
+    assert detail["turns"][0]["assistant_content"] == body
+    assert detail["report"] == (body if kind is AgentRunStatus.REPORT else None)
+    assert _row(delivery_db, "SELECT display_name FROM investigations WHERE id=%s", (investigation_id,)) == {
+        "display_name": None,
+    }
+
+
 def test_open_legacy_job_blocks_only_formal_group_creation_until_terminal(delivery_db) -> None:
     conversation, source, source_turn = _seed_turn(delivery_db)
     deliver_turn(delivery_db, conversation, source_turn, [], AgentRunResult(AgentRunStatus.NONE, report="Original answer"))
@@ -1634,6 +1659,74 @@ def test_upgrade_and_legacy_retention_preserve_turn_owned_artifacts(isolated_del
         assert view["report_id"] == history(pool, conversation)["turns"][0]["assistant_message_id"]
         assert [row["id"] for row in view["tool_calls"]] == calls
         assert [row["id"] for row in view["evidence"]] == [turn_evidence]
+
+
+def test_upgraded_topology_uses_formal_delivery_not_the_later_display_status(isolated_delivery_settings) -> None:
+    from test_turn_tempo_search import _claimed_search
+
+    with psycopg.connect(isolated_delivery_settings.dsn) as conn:
+        conn.execute(SchemaManager.get_schema())
+        conn.execute("CREATE TABLE faultlens_schema_version (version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO faultlens_schema_version VALUES (0)")
+        for number in range(1, 56):
+            path, = (ROOT / "migrations").glob(f"{number:03d}_*.sql")
+            conn.execute(path.read_text(encoding="utf-8"))
+        conn.execute("UPDATE faultlens_schema_version SET version=55")
+
+    configured = "http://127.0.0.1:1"
+    with ConnectionPool(isolated_delivery_settings.dsn, kwargs={"row_factory": dict_row}, open=True) as old:
+        conversation, user, turn = _seed_turn(old)
+        investigation, assistant = uuid4(), uuid4()
+        _, _, orphan = _seed_turn(old)
+        with old.connection() as conn:
+            conn.execute("INSERT INTO investigations(id,conversation_id,source_message_id,source_turn_id,turn_id,status,model_context) "
+                         "VALUES (%s,%s,%s,%s,%s,'cancelled','[]')", (investigation, conversation, user, turn, turn))
+            conn.execute("INSERT INTO messages(id,conversation_id,role,content,seq) "
+                         "VALUES (%s,%s,'assistant','Which service?',2)", (assistant, conversation))
+            conn.execute("UPDATE turns SET status='handed_off',investigation_id=%s,assistant_message_id=%s,"
+                         "response='{}',model_turn=2 WHERE id=%s", (investigation, assistant, turn))
+            conn.execute("INSERT INTO investigation_turns(investigation_id,conversation_id,turn_id,result_type) "
+                         "VALUES (%s,%s,%s,'handoff')", (investigation, conversation, turn))
+            conn.execute("UPDATE conversations SET next_seq=3,active_investigation_id=%s WHERE id=%s", (investigation, conversation))
+            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s", (orphan,))
+
+        _, _, unfinished = _seed_turn(old, conversation)
+        with old.connection() as conn:
+            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s", (unfinished,))
+            for index, (source_turn, connection, callee) in enumerate((
+                (turn, configured, "payments"), (turn, configured + "/other", "wrong-connection"),
+                (unfinished, configured, "undelivered"), (orphan, configured, "foreign"),
+            )):
+                batch = uuid4()
+                conn.execute("INSERT INTO turn_topology_batches(id,conversation_id,turn_id,model_turn,operation_key) "
+                             "SELECT %s,conversation_id,id,1,%s FROM turns WHERE id=%s", (batch, str(index) * 64, source_turn))
+                conn.execute("INSERT INTO topology_observations(id,evidence_id,connection_id,source,trace_id,"
+                             "observed_start,observed_end,completeness,trigger,reason,edges,limitations,turn_topology_batch_id) "
+                             "VALUES (%s,%s,%s,'tempo','sample',now()-interval '1 minute',now(),'partial',"
+                             "'investigation','migration fixture',%s,'[]',%s)",
+                             (uuid4(), uuid4(), connection, Jsonb([{"caller": "checkout", "callee": callee}]), batch))
+
+    migrate.main()
+    with create_pool(isolated_delivery_settings) as pool:
+        async def model(_settings, messages, *, tools):
+            from test_conversation_http import runtime_items
+
+            items = runtime_items({"messages": messages}, "historical_topology")
+            if production:
+                item, = items
+                edges, = [relationship["edges"] for relationship in item["data"]]
+                assert edges == [{"caller": "checkout", "callee": "payments"}]
+            else:
+                assert items == []
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Understood."}}]}
+
+        worker = uuid4()
+        with pool.connection() as conn:
+            conn.execute("INSERT INTO worker_runs(id) VALUES (%s)", (worker,))
+        for production in (False, True):
+            next_turn = _claimed_search(pool, model, conversation_id=conversation, worker_id=worker,
+                                        tempo_url=configured, display_independent=production)
+            assert asyncio.run(run_turn(next_turn, sessions=Sessions() if production else None)).status is AgentRunStatus.NONE
 
 
 def test_delivery_failure_rolls_back_all_turn_side_effects(delivery_db) -> None:

@@ -2683,6 +2683,8 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
     safe_history = [("user", opening), ("assistant", question), ("user", followup)]
     assert [(item["role"], item["content"]) for item in history["messages"]] == [*safe_history, ("assistant", report)]
     assert detail["status"] == "completed" and detail["report_available"] and detail["report"] == report
+    # The origin's one-line handoff remains the title after later delivery.
+    assert detail["display_name"] == question
     assert [(turn["id"], turn["assistant_content"]) for turn in detail["turns"]] == [
         (origin["id"], question), (accepted["id"], report),
     ]
@@ -2700,6 +2702,7 @@ def test_ordinary_message_continues_running_handoff_in_its_own_turn(app: Harness
             JOIN turns t ON (t.conversation_id,t.id)=(it.conversation_id,it.turn_id)
             WHERE it.investigation_id=%s ORDER BY t.turn_seq
         """, (investigation_id,)).fetchall()
+        assert conn.execute("SELECT display_name FROM investigations WHERE id=%s", (investigation_id,)).fetchone() == (None,)
     assert [stored[1:] for stored in rows] == [(None, "handoff", None), (None, "report", None)]
     assert question not in json.dumps(rows[0][0], ensure_ascii=False)
     assert report not in json.dumps(rows[1][0], ensure_ascii=False)
