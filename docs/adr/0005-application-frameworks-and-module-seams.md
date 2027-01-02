@@ -72,3 +72,13 @@ Agent 仍负责调查策略、判断与报告内容，程序不代写结论。�
 上下文组织与报告校验修正已由[调查上下文与报告校验修正如何形成最小执行合同的最终决议](https://github.com/Chenhaja/FaultLens/issues/16#issuecomment-7413745691)确认，规范合同见 [ADR 0006](0006-investigation-context-and-report-validation.md)。[普通会话执行与模型接入的补充决议](https://github.com/Chenhaja/FaultLens/issues/17#issuecomment-7429980702)进一步收口恢复、重试、取消、普通会话压缩及模型支持范围；本轮未再发现必须开工前决定的重大选择。
 
 沿用[最终验收合同](https://github.com/Chenhaja/FaultLens/issues/10#issuecomment-7406784467)，新增会话路径仍须验证创建调查前／交接后的崩溃、已保存回答复用、发送／重试双向竞争与网络幂等、旧消息重试资格、取消与创建竞争、无调查压缩及转入调查。模型按实际配置组合验证工具往返、流式完整保存、思考模式和无工具压缩，不支持的配置与必要产物缺失须明确失败。既有 PostgreSQL 局部探针不等于这些路径或完整产品可靠性通过，本轮未新增运行验证。
+
+## Issue #64 当前重构补充（2026-12-28）
+
+- Harness 为 ReAct Turn 和能力装配的边界；ReAct Loop 只调用模型、Tool Pipeline、推进 Harness 提供的 `messages` 并返回 `AgentRunResult`。持久化组件只负责会话、Turn、Investigation、`investigation_turns`、`active_investigation_id`、checkpoint 和 Tool WAL 的持久化，不管理 Harness 内存状态或执行控制流。
+- 工具执行入口按单次调用创建 `AgentToolContext`，只提供该工具所需的连接字典、集成配置和专用能力。具体数据源集成自行解析自己的连接配置；`AgentToolContext` 不包含完整 Harness、模型 messages、WAL、checkpoint 或 Investigation View，不作为通用 Service Locator。Tool Pipeline 管理生命周期和结果归集，工具返回领域结果。
+- Turn 结束交付使用面向结果的持久化接口。按业务必要性，assistant/handoff 消息、Turn 结果、Investigation 物化或更新、Turn 关联及 active 指针可以在同一持久化事务中提交；提交前失败整体回滚，提交后事件发布失败不回滚。该接口不是通用 Repository 或 Harness Facade，而是持久化组件拥有的领域交付边界。
+- Investigation 展示由独立查询/展示组件组合，不由 Harness 或 Context Manager 拼接。Context Manager 只组织模型可见请求上下文；Harness 持有当前 Turn 的内存 messages，checkpoint 只在恢复时读取，Turn 执行前可生成压缩快照。
+- 保留普通 HTTP、持久变化游标和 API/SSE 接续；不引入 PostgreSQL LISTEN/NOTIFY。Worker 事件经 Harness 和持久化路径形成正式持久变化，API 按现有游标读取并通过 SSE 推送。
+
+本节补充 Issue #64 的重构合同，不代表新增运行验收；与旧调查专用队列、LangGraph 作为运行时真源或调查模块包办所有交付的表述冲突时，以本节和 Issue #64 当前规格为准。
