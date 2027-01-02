@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from uuid import uuid4
 
 import pytest
 
@@ -21,6 +20,7 @@ SCORER_DEPS = Path(os.environ.get(
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 
 
@@ -74,11 +74,7 @@ def test_worker_reads_frozen_blind_case_and_persists_official_prediction(app: Ha
         }),
     ]
     app.start()
-    created = app.client.post("/api/investigations", json={
-        "submission_id": str(uuid4()), "question": "请检查匿名开发案例的运行遥测。",
-    })
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "请检查匿名开发案例的运行遥测。")
     app.env["FAULTLENS_RCAEVAL_INVESTIGATION"] = investigation_id
     app.worker()
 

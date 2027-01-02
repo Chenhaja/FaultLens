@@ -3,10 +3,10 @@ import hashlib
 import os
 import time
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 from faultlens.investigations import SUBMIT_REPORT_TOOL
 
@@ -39,8 +39,7 @@ def run_case(app, tmp_path, responses, *, max_input_tokens=8192, topology_artifa
         FAULTLENS_TOKEN_RESERVE="1", FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768",
         FAULTLENS_TOKENIZER_PATH=os.environ.get("FAULTLENS_TEST_TOKENIZER_PATH", "D:/Repo/FaultLens/.local/deepseek-v41"))
     app.start()
-    created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
-    iid = created.json()["id"]
+    iid = seed_legacy_independent_job(app, "匿名评测")
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split),
         FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm" if topology_artifact else "cold",
@@ -215,9 +214,7 @@ def test_case_timeout_is_terminal_without_retry_or_submission(app: Harness, tmp_
         FAULTLENS_MAX_RESPONSE_BYTES="32768",
     )
     app.start()
-    created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
-    assert created.status_code == 202, created.text
-    iid = created.json()["id"]
+    iid = seed_legacy_independent_job(app, "匿名评测")
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
     app.worker("import inspect, time; import faultlens.rcaeval_worker as worker; "
@@ -265,9 +262,7 @@ def test_blind_worker(app: Harness, tmp_path: Path, ranking):
     app.replies = [reply('describe_case'), reply('search_logs'), reply('submit_report', coverage='仅案例描述', certainty='inconclusive', conclusion='无法确定', evidence=[], alternatives=['未知'], gaps=['缺日志'], recommendations=['补充日志'], risks=['未验证'], recovery_status='未知', **({} if ranking is None else {'service_ranking': ranking}))]
     app.env.update(FAULTLENS_MAX_INPUT_TOKENS='8192', FAULTLENS_MODEL_CONTEXT_TOKENS='8320', FAULTLENS_MAX_CONTEXT_BYTES='32768', FAULTLENS_MAX_RESPONSE_BYTES='32768')
     app.start()
-    result = app.client.post('/api/investigations', json={'submission_id': str(uuid4()), 'question': 'PRIVATE_ANSWER_SENTINEL'})
-    assert result.status_code == 202
-    iid = result.json()['id']
+    iid = seed_legacy_independent_job(app, 'PRIVATE_ANSWER_SENTINEL')
     split = tmp_path / 'split.private.json'
     split.write_text(json.dumps({'splits': {'development': [cid], 'validation': [], 'test': []}}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case), FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
@@ -361,8 +356,7 @@ def test_decision_limit_requires_final_report_tool_call(app: Harness, tmp_path: 
         FAULTLENS_MODEL_CONTEXT_TOKENS=str(max_input_tokens + 128), FAULTLENS_MAX_CONTEXT_BYTES="262144",
         FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
-    iid = created.json()["id"]
+    iid = seed_legacy_independent_job(app, "匿名评测")
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),
         FAULTLENS_RCAEVAL_ID=cid, FAULTLENS_RCAEVAL_SPLIT=str(split))
     app.worker("import faultlens.rcaeval_worker as worker; worker.main()")
@@ -411,8 +405,7 @@ def test_decision_round_limit_allows_only_one_report_call(app: Harness, tmp_path
     app.env.update(FAULTLENS_MAX_INPUT_BYTES="131072", FAULTLENS_MAX_INPUT_TOKENS=str(max_input_tokens), FAULTLENS_MODEL_CONTEXT_TOKENS=str(max_input_tokens + 128),
         FAULTLENS_MAX_CONTEXT_BYTES="262144", FAULTLENS_MAX_RESPONSE_BYTES="32768")
     app.start()
-    created = app.client.post("/api/investigations", json={"submission_id": str(uuid4()), "question": "匿名评测"})
-    iid = created.json()["id"]
+    iid = seed_legacy_independent_job(app, "匿名评测")
     split = tmp_path / "split.json"
     split.write_text(json.dumps({"splits": {"development": [cid], "validation": [], "test": []}, "smoke": [cid]}))
     app.env.update(FAULTLENS_RCAEVAL_INVESTIGATION=iid, FAULTLENS_RCAEVAL_CASE=str(case),

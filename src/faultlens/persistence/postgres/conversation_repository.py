@@ -42,7 +42,10 @@ class PostgresConversationRepository:
                 SELECT m.id,m.role,m.content
                 FROM messages m LEFT JOIN canonical_report_retirements retired
                   ON retired.conversation_id=m.conversation_id AND retired.report_id=m.id
-                WHERE m.conversation_id=%s AND retired.report_id IS NULL ORDER BY m.seq
+                WHERE m.conversation_id=%s AND retired.report_id IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM investigation_supplements s WHERE s.user_message_id=m.id
+                      AND s.turn_id IS NOT NULL AND s.status<>'included'
+                ) ORDER BY m.seq
             """, (self.conversation_id,)).fetchall()
             # Compacted prose is indivisible. Ignore only summaries with known
             # retired inputs and reconstruct from the safe formal history above.
@@ -130,11 +133,8 @@ def deliver_turn(
     """
     investigation_id: UUID | None = None
     content = result.assistant_content if result.assistant_content.strip() else ""
-    failure_notice = None
     if result.status is AgentRunStatus.FAILED:
         content = ""
-        if not result.preserve_checkpoint:
-            failure_notice = result.failure_assistant_content
     # The notice belongs to the conversation and checkpoint, not a model response.
     legacy_response = (
         dict(result.model_response) if result.model_response and result.status is not AgentRunStatus.FAILED else None
@@ -235,7 +235,7 @@ def deliver_turn(
                 )
 
             assistant_id: UUID | None = None
-            assistant_body = failure_notice or content
+            assistant_body = result.failure_notice or content
             if assistant_body:
                 assistant_id = uuid4()
                 conn.execute(

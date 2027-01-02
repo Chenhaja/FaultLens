@@ -108,7 +108,7 @@ class PrometheusAdapter:
             ))) from exc
         try:
             value = json.loads(body)
-        except (ValueError, UnicodeError) as exc:
+        except (ValueError, UnicodeError, RecursionError) as exc:
             raise PrometheusFailure("invalid_response") from exc
         if not isinstance(value, dict) or value.get("status") != "success" or "data" not in value:
             raise PrometheusFailure("prometheus_query_failed")

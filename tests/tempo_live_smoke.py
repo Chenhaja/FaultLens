@@ -1,7 +1,8 @@
 """Explicitly opt-in, GET-only Tempo smoke; never collected by the default suite.
 
 Run with pytest against this file and FAULTLENS_RUN_TEMPO_SSH_SMOKE=1.
-Uses the ordinary HTTP API/Worker harness, a stub model, and real PostgreSQL.
+Uses the native legacy Worker with a pre-cutover job fixture, historical HTTP reads,
+a stub model, and real PostgreSQL.
 At most five remote GETs; no remote writes, tunnels, retries, or paid model calls.
 Persistent results: <repository root>/.scratch/tempo-smoke-summary.json.
 """
@@ -20,11 +21,11 @@ import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
 
 import httpx
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness
 
 
@@ -166,9 +167,9 @@ def test_real_tempo_persisted_snapshot(tmp_path: Path) -> None:
         app.env.update(FAULTLENS_TEMPO_URL=url, FAULTLENS_TEMPO_TIMEOUT_SECONDS="30", FAULTLENS_MAX_INPUT_TOKENS="16384", FAULTLENS_MODEL_CONTEXT_TOKENS="16544", FAULTLENS_MAX_CONTEXT_BYTES="65536", FAULTLENS_MAX_RESPONSE_BYTES="65536")
         app.replies = [tool("tempo_discover", {"operation": "tags"}, "tags"), values, search, read_selected_trace, report]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={"question": "Read one Tempo trace with metadata and bounded search; do not infer microservice coverage", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(
+            app, "Read one Tempo trace with metadata and bounded search; do not infer microservice coverage",
+        )
         summary["investigation_id"] = investigation_id
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline:

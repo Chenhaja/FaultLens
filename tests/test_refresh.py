@@ -20,6 +20,8 @@ import psycopg
 from psycopg.rows import dict_row
 import pytest
 
+from faultlens.topology import query_observations
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, ROOT
 from test_topology import trace_payload
 
@@ -495,10 +497,9 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
                 "gaps": ["current evidence unavailable"], "recommendations": ["collect current trace"],
                 "risks": ["historical sample"], "recovery_status": "not verified"})},
         }]}}]}]
-    created = app.client.post("/api/investigations", json={"question": "blind evaluation", "submission_id": str(uuid4())})
-    assert created.status_code == 202, created.text
+    investigation_id = seed_legacy_independent_job(app, "blind evaluation")
     app.env.update(
-        FAULTLENS_RCAEVAL_INVESTIGATION=created.json()["id"], FAULTLENS_RCAEVAL_CASE=str(case_dir),
+        FAULTLENS_RCAEVAL_INVESTIGATION=investigation_id, FAULTLENS_RCAEVAL_CASE=str(case_dir),
         FAULTLENS_RCAEVAL_ID=eval_id, FAULTLENS_RCAEVAL_SPLIT=str(split),
         FAULTLENS_RCAEVAL_TOPOLOGY_CONDITION="warm",
         FAULTLENS_RCAEVAL_TOPOLOGY_ARTIFACT=str(artifact_path),
@@ -506,7 +507,7 @@ def test_refresh_output_is_the_warm_topology_source(refresh_app: Any, tmp_path: 
     app.spawn("rcaeval-worker", ["-m", "faultlens.rcaeval_worker"])
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        detail = app.client.get(f"/api/investigations/{created.json()['id']}").json()
+        detail = app.client.get(f"/api/investigations/{investigation_id}").json()
         if detail["status"] not in {"queued", "running"}:
             break
         threading.Event().wait(0.05)
@@ -529,15 +530,16 @@ def start_gated_worker_refresh(app: Harness) -> tuple[str, threading.Event]:
     app.replies[0] = wait_for_gate
     app.env["FAULTLENS_MODEL_TIMEOUT_SECONDS"] = "15"
     app.start(worker=True)
-    response = app.client.post("/api/investigations", json={"question": "check checkout", "submission_id": str(uuid4())})
-    assert response.status_code == 202, response.text
+    investigation_id = seed_legacy_independent_job(app, "check checkout")
     assert model_ready.wait(30), app.log_text()
-    return response.json()["id"], release_reply
+    return investigation_id, release_reply
 
 
-def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(refresh_app: Any) -> None:
+@pytest.mark.parametrize("callee", ["database", "checkout"], ids=["inter-service", "same-service"])
+def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(refresh_app: Any, callee: str) -> None:
     app, telemetry = refresh_app
     telemetry.failed.add("loki")
+    telemetry.callee = callee
     app.replies = [tool_reply([
         ("trace", "tempo_read_trace", {"trace_id": "trace-1"}),
         ("series", "prometheus_discover", {"operation": "series", "match": ['{service_name="checkout"}'], "start": request_body()["start"], "end": request_body()["end"]}),
@@ -564,7 +566,10 @@ def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(r
         assert app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json() == {"refreshes": []}
         prompt_tools = [item for item in app.calls[1]["body"]["messages"] if item["role"] == "tool"]
         assert [item["tool_call_id"] for item in prompt_tools] == ["trace", "series", "logs"]
-        assert [json.loads(item["content"])["status"] for item in prompt_tools] == ["success", "success", "failed"]
+        results = [json.loads(item["content"]) for item in prompt_tools]
+        assert [result["status"] for result in results] == ["success", "success", "failed"]
+        assert results[2] == {"status": "failed", "error_code": "loki_http_error",
+                              "evidence_ids": [], "requeried": False}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         history = app.client.get("/api/topology/refreshes", params={"investigation_id": identifier}).json()["refreshes"]
@@ -583,8 +588,24 @@ def test_worker_refresh_reuses_saved_evidence_across_sources_and_keeps_partial(r
     assert "loki_http_error" in {source["error"] for source in runs[0]["result"]["sources"].values()}
     assert len(telemetry.calls) == 3  # No repeat collection for refresh.
     assert {call[0] for call in telemetry.calls} == {"/api/traces/trace-1", "/api/v1/series", "/loki/api/v1/query_range"}
-    observations = read_rows(app, "topology_observations")
-    assert len(observations) == 1
+    assert len(read_rows(app, "topology_observations")) == 1
+    with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"], row_factory=dict_row) as conn:
+        observation, = query_observations(conn, connection_id=telemetry.url, scope=None)
+        assert query_observations(conn, connection_id=telemetry.url, scope="production") == []
+    tempo_snapshot, = (item for item in detail["evidence"] if item["source"] == "tempo")
+    assert tempo_snapshot["target"] == "trace:trace-1"
+    assert str(observation["investigation_id"]) == identifier
+    assert str(observation["evidence_id"]) == tempo_snapshot["id"]
+    assert observation["evidence_available"] is True
+    assert observation["connection_id"] == telemetry.url and observation["scope"] is None
+    assert observation["source"] == "tempo" and observation["trigger"] == "investigation"
+    assert observation["trace_id"] == "trace-1" and observation["absence"] == "unknown"
+    assert "sampled_trace_not_complete_topology" in observation["limitations"]
+    if callee == "checkout":
+        assert observation["edges"] == []
+    else:
+        assert observation["edges"] == [{"caller": "checkout", "callee": callee, "trace_id": "trace-1",
+                                         "caller_span_id": "root", "callee_span_id": "child"}]
     evidence = read_rows(app, "topology_refresh_evidence")
     assert {row["source"] for row in evidence} == {"tempo", "prometheus"}
     assert all(row["investigation_evidence_id"] for row in evidence)

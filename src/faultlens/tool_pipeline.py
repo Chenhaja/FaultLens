@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+from faultlens.tokens import decode_history_tool_arguments
 from faultlens.tool_registry import AgentTool, ExecutionMode, ToolRegistry, ToolSet, finite_json, validate_tool_call
 
 
@@ -105,6 +107,57 @@ class ToolCall:
     result: Any = None
     error: str | None = None
     identity: ToolWalIdentity | None = None
+
+
+class _MalformedToolArguments(dict[str, str]):
+    """An admission rejection that still has a safe JSON identity for WAL."""
+
+
+def prepare_model_tool_batch(
+    raw_calls: Any, execution_mode: Callable[[str], ExecutionMode] | None,
+) -> tuple[list[ToolCall], list[dict[str, Any]]]:
+    """Prepare calls and their replayable history before any WAL or execution.
+
+    Call identity is batch-critical. Arguments that cannot be represented in
+    tool history become a safe rejection marker for admission, never raw WAL.
+    """
+    if not isinstance(raw_calls, list) or not raw_calls:
+        raise ValueError("invalid tool call batch")
+    calls: list[ToolCall] = []
+    history: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    for raw_call in raw_calls:
+        if not isinstance(raw_call, dict) or not isinstance((function := raw_call.get("function")), dict):
+            raise ValueError("invalid tool call identity")
+        call_id = raw_call.get("id")
+        name = function.get("name")
+        if not isinstance(call_id, str) or not call_id or call_id in ids or not isinstance(name, str) or not name:
+            raise ValueError("invalid tool call identity")
+        ids.add(call_id)
+        raw = function.get("arguments", "{}")
+        try:
+            if not isinstance(raw, str) or "\x00" in raw:
+                raise ValueError
+            raw.encode("utf-8")
+            args = decode_history_tool_arguments(raw)
+            encode_tool_result(args)
+        except (ValueError, RecursionError):
+            # Keep the existing mapping receipt fingerprint representation.
+            payload = raw.encode("utf-8", errors="surrogatepass") if isinstance(raw, str) else b""
+            args = _MalformedToolArguments(invalid_arguments_digest=hashlib.sha256(payload).hexdigest())
+            raw = json.dumps(args)
+        mode = execution_mode(name) if execution_mode is not None else ExecutionMode.SERIAL
+        calls.append(ToolCall(call_id, name, args, mode=mode))
+        history.append({**raw_call, "function": {**function, "arguments": raw}})
+    return calls, history
+
+
+def invalid_arguments_result() -> dict[str, str]:
+    return {"status": "failed", "error_code": "invalid_arguments"}
+
+
+def is_invalid_arguments_result(value: Any) -> bool:
+    return isinstance(value, dict) and value == invalid_arguments_result()
 
 
 @dataclass(frozen=True)
@@ -319,6 +372,8 @@ def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
 
 
 def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, arguments: Any) -> AgentTool:
+    if isinstance(arguments, _MalformedToolArguments):
+        raise ValueError("invalid tool arguments")
     tool = validate_tool_call(registry, toolset, name, arguments)
     if not tool.schema_validation:
         return tool
@@ -326,6 +381,10 @@ def validate_arguments(registry: ToolRegistry, toolset: ToolSet, name: str, argu
     if not _valid(arguments, parameters):
         raise ValueError("invalid tool arguments")
     return tool
+
+
+class ToolBatchRejected(ValueError):
+    """The batch cannot execute safely, independently of per-call arguments."""
 
 
 class BoundToolPipeline:
@@ -347,8 +406,11 @@ class BoundToolPipeline:
     def contains(self, name: str) -> bool:
         return self._selected.contains(name)
 
-    def validate(self, name: str, arguments: Any) -> None:
-        validate_arguments(self._registry, self._selected, name, arguments)
+    def validate_batch_names(self, names: Sequence[str], advertised: frozenset[str], *, singleton: frozenset[str]) -> None:
+        if any(name not in advertised or not self._selected.contains(name) for name in names):
+            raise ToolBatchRejected("unsupported_tool_call")
+        if len(names) != 1 and any(name in singleton for name in names):
+            raise ToolBatchRejected("invalid_tool_arguments")
 
     def execution_mode(self, name: str) -> ExecutionMode:
         self._selected.require(name)
@@ -434,7 +496,7 @@ async def execute_call(
         validate_arguments(registry, toolset, call.name, call.arguments)
     except (ValueError, TypeError):
         call.state = CallState.FAILED
-        call.result = {"status": "failed", "error_code": "invalid_arguments"}
+        call.result = invalid_arguments_result()
         _record(call, record)
         await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
         return call

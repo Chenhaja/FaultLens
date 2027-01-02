@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from base64 import b64encode
 from datetime import datetime
 import json
 from types import SimpleNamespace
@@ -154,25 +155,33 @@ def test_claimed_loki_only_retries_a_transient_transport_failure_once(delivery_d
         assert snapshot is None
 
 
-def test_claimed_loki_masks_echoed_connection_credentials_before_evidence_and_egress(delivery_db, loki):
-    synthetic_password, synthetic_bearer = uuid4().hex, uuid4().hex
+@pytest.mark.parametrize("auth_scheme", ["basic", "bearer"])
+def test_claimed_loki_sends_configured_auth_and_masks_echoed_credentials(delivery_db, loki, auth_scheme):
+    synthetic_credential = uuid4().hex
+    if auth_scheme == "basic":
+        auth = {"loki_username": "fixture-user", "loki_password": synthetic_credential}
+        expected_header = "Basic " + b64encode(f"fixture-user:{synthetic_credential}".encode()).decode()
+    else:
+        auth = {"loki_bearer_token": synthetic_credential}
+        expected_header = f"Bearer {synthetic_credential}"
     loki.payload = {
         "status": "success", "data": {"resultType": "streams", "result": [
-            {"stream": {"app": "api"}, "values": [["1", f"echo {synthetic_password} and {synthetic_bearer}"]]},
-        ]}, "warnings": [f"echo {synthetic_bearer}"],
+            {"stream": {"app": "api"}, "values": [["1", f"echo {synthetic_credential}"]]},
+        ]}, "warnings": [f"echo {synthetic_credential}"],
     }
     turn, result, requests = _run_query(
-        delivery_db, _tool_reply(("logs", "loki_query_logs", LOGS)), loki_url=loki.url,
-        loki_username="fixture-user", loki_password=synthetic_password, loki_bearer_token=synthetic_bearer,
+        delivery_db, _tool_reply(("logs", "loki_query_logs", LOGS)), loki_url=loki.url, **auth,
     )
     assert result.status is AgentRunStatus.REPORT
     (_, observed), = _observations(requests[1][0])
-    if observed["data"]["data"]["result"][0]["values"][0][1] != "echo [REDACTED] and [REDACTED]":
+    if observed["data"]["data"]["result"][0]["values"][0][1] != "echo [REDACTED]":
         pytest.fail("echoed synthetic credentials were not masked")
     assert observed["warnings"] == ["echo [REDACTED]"]
     assert _row(delivery_db, "SELECT value,warnings,sensitive_processed FROM turn_evidence WHERE turn_id=%s",
                 (turn.turn_id,)) == {"value": observed["data"], "warnings": observed["warnings"], "sensitive_processed": True}
     assert _calls(loki) == [LOG_REQUEST]
+    if loki.authorization_headers != [expected_header]:
+        pytest.fail("Loki stub did not receive the configured authorization header")
 
 
 @pytest.mark.parametrize(("arguments", "expected_request", "target", "data", "warnings", "completeness"), [

@@ -7,13 +7,13 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
 import pytest
 
-from legacy_handoff_fixture import LEGACY_CALL_ID, seed_legacy_queued_handoff
+from legacy_handoff_fixture import LEGACY_CALL_ID, seed_legacy_queued_handoff, seed_legacy_independent_job
 from test_conversation_http import Harness, app
 
 
@@ -164,13 +164,24 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert sample == {"metric": {"job": "api", "private_field": "[REDACTED]", "trace": "[REDACTED]",
                                      "echoed_token": "[REDACTED]"}, "value": [1700000000, "1"]}
         evidence_id, = payload["evidence_ids"]
-        detail = app.client.get(f"/api/investigations/{turn['investigation_id']}")
+        root = f"/api/investigations/{turn['investigation_id']}"
+        detail = app.client.get(root)
         assert detail.status_code == 200 and detail.json()["report"] == report
-        assert detail.json()["evidence"] == [] and detail.json()["tool_calls"] == []
-        assert all(secret not in detail.text + json.dumps(history) + app.log_text()
+        card, = detail.json()["evidence"]
+        assert (card["id"], card["source"], card["target"], card["available"]) == (evidence_id, "prometheus", "query", True)
+        assert card["query"] is None and "value" not in card
+        assert app.client.get(f"{root}/evidence").json()["evidence"] == [card]
+        snapshot = app.client.get(f"{root}/evidence/{evidence_id}")
+        assert snapshot.status_code == 200 and snapshot.json()["value"]["data"]["result"] == [sample]
+        calls = detail.json()["tool_calls"]
+        assert len(calls) == (0 if wal_failure else 2)
+        for index, (call, status) in enumerate(zip(calls, ("failed", "completed"))):
+            assert call == {"id": str(UUID(call["id"])), "tool_name": "prometheus_query", "model_turn": 1,
+                            "call_index": index, "status": status, "result": {}}
+        assert "metric-one" not in detail.text + snapshot.text
+        assert all(secret not in detail.text + snapshot.text + json.dumps(history) + app.log_text()
                    for secret in (private_label, source_token, "fixture field value"))
-        # The public read model deliberately does not expose raw artifacts. Use
-        # persisted ownership rows to verify the private evidence/WAL contract.
+        # Verify private ownership and WAL separately from the safe evidence DTO.
         with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
             assert conn.execute(
                 "SELECT id::text,source,model_turn,call_id,query,value,sensitive_processed FROM turn_evidence "
@@ -196,6 +207,80 @@ def test_conversation_delivers_configured_metric_in_the_submitted_turn(app: Harn
         assert upstream.calls == ["/api/v1/query?query=up"] and len(app.calls) == 2
     finally:
         upstream.close()
+
+
+def test_investigation_detail_orders_only_linked_tool_metadata(app: Harness) -> None:
+    from types import SimpleNamespace
+
+    from faultlens.db import create_pool
+    from faultlens.persistence.postgres.conversation_repository import deliver_turn
+    from faultlens.react_loop import AgentRunResult, AgentRunStatus
+
+    app.start()
+    conversation, foreign_conversation = UUID(app.create()), UUID(app.create())
+    marker = "PRIVATE-8765"
+    checkpoint = [{"role": "tool", "content": "SYNTHETIC-CHECKPOINT"}]
+
+    def enqueue(owner: UUID, question: str) -> UUID:
+        accepted = app.send(str(owner), question)
+        assert accepted.status_code == 202, accepted.text
+        return UUID(accepted.json()["id"])
+
+    settings = SimpleNamespace(dsn=app.env["FAULTLENS_DATABASE_DSN"])
+    with create_pool(settings) as pool:
+        origin = enqueue(conversation, "Inspect the metric")
+        investigation = deliver_turn(pool, conversation, origin, checkpoint,
+                                     AgentRunResult(AgentRunStatus.HANDOFF, report="Which region?", model_turn=2))
+        ordinary = enqueue(conversation, "Unrelated question")
+        assert deliver_turn(pool, conversation, ordinary, [],
+                            AgentRunResult(AgentRunStatus.NONE, report="Ordinary answer")) is None
+        continuation = enqueue(conversation, "EU region")
+        assert deliver_turn(pool, conversation, continuation, [],
+                            AgentRunResult(AgentRunStatus.FAILED, error_code="fixture_failure"),
+                            selected_investigation_id=investigation) == investigation
+        foreign = enqueue(foreign_conversation, "Foreign question")
+        foreign_investigation = deliver_turn(pool, foreign_conversation, foreign, [],
+                                             AgentRunResult(AgentRunStatus.REPORT, report="Unrelated report"))
+        assert investigation is not None and foreign_investigation is not None
+
+        expected = [
+            (origin, 1, 0, "z-first", "prometheus_query", "completed"),
+            (origin, 1, 1, "a-second", "prometheus_query", "failed"),
+            (origin, 2, 0, "z-first", "tempo_search", "unknown"),
+            (continuation, 1, 0, "z-first", "loki_query_logs", "failed"),
+        ]
+        excluded = [
+            (ordinary, 1, 0, "unlinked", "prometheus_query", "completed"),
+            (foreign, 1, 0, "outside", "prometheus_query", "completed"),
+            (origin, 1, 2, "unsupported", f"https://example.invalid/{marker}", "failed"),
+        ]
+        ids = [uuid4() for _ in expected + excluded]
+        with pool.connection() as conn:
+            for id_, (turn, model_turn, index, call_id, name, status) in reversed(list(zip(ids, expected + excluded))):
+                owner = foreign_conversation if turn == foreign else conversation
+                conn.execute("""
+                    INSERT INTO investigation_tool_calls
+                        (id,conversation_id,turn_id,model_turn,call_index,call_id,tool_name,arguments,status,result,
+                         completed_at,assistant_content,rationale,observation,next_step)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,'{"query":"SYNTHETIC-ARGUMENT"}',%s,
+                            '{"data":"SYNTHETIC-RESULT","returned_after_cancel":true}',now(),%s,%s,%s,%s)
+                """, (id_, owner, turn, model_turn, index, call_id, name, status,
+                      "SYNTHETIC-ASSISTANT", "SYNTHETIC-REASONING", "SYNTHETIC-OBSERVATION", "SYNTHETIC-NEXT-STEP"))
+
+    endpoint = f"/api/investigations/{investigation}"
+    assert app.client.get(endpoint, auth=None).status_code == 401
+    response = app.client.get(endpoint)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["tool_calls"] == [
+        {"id": str(id_), "tool_name": name, "model_turn": model_turn, "call_index": index,
+         "status": status, "result": {}}
+        for id_, (_, model_turn, index, _, name, status) in zip(ids, expected)
+    ]
+    assert detail["evidence"] == []
+    assert not any(private in response.text for private in ("SYNTHETIC-", marker, "z-first", "example.invalid"))
+    assert app.client.get(endpoint).json() == detail
+    assert app.calls == []
 
 
 @pytest.mark.parametrize("deny", ["connection", "egress"])
@@ -377,9 +462,7 @@ worker.investigations._call_observation = before_admission
 worker.main()
 """
         app.worker(source or None)
-        created = app.client.post("/api/investigations", json={"question": "取消取证竞争", "submission_id": str(uuid4())})
-        assert created.status_code == 202, created.text
-        identifier = created.json()["id"]
+        identifier = seed_legacy_independent_job(app, "取消取证竞争")
         assert model_started.wait(10)
         release_model.set()
         if cancel_first:
@@ -540,9 +623,7 @@ def test_report_retention_expires_independently_and_preserves_its_identity(app: 
         "role": "assistant", "content": "引用报告的只读说明",
     }}]}]
     app.start(worker=True)
-    accepted = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-    assert accepted.status_code == 202, accepted.text
-    investigation_id = accepted.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
     detail = app.independent_detail(investigation_id)
     assert detail["status"] == "completed_inconclusive", detail
     assert detail["report_available"] is True
@@ -561,9 +642,8 @@ def test_report_retention_expires_independently_and_preserves_its_identity(app: 
         # over-cap source races reference admission against the cleanup timer.
         filler_report = {**report, "coverage": " ".join(str(uuid4()) for _ in range(80))}
         app.replies = [reply(filler_report, "report-capacity-filler")]
-        filler = app.client.post("/api/investigations", json={"question": "增加用于容量清理的报告", "submission_id": str(uuid4())})
-        assert filler.status_code == 202, filler.text
-        assert app.independent_detail(filler.json()["id"])["status"] == "completed_inconclusive"
+        filler_id = seed_legacy_independent_job(app, "增加用于容量清理的报告")
+        assert app.independent_detail(filler_id)["status"] == "completed_inconclusive"
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -622,9 +702,7 @@ def test_evidence_persistence_failure_is_visible_as_investigation_failure(app: H
 
 def test_evidence_read_auth_is_separate_from_model_egress_permission(app: Harness) -> None:
     app.start()
-    created = app.client.post("/api/investigations", json={"question": "只读取已保存证据", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "只读取已保存证据")
     evidence_id = uuid4()
     tool_call_id = uuid4()
     with psycopg.connect(app.env["FAULTLENS_DATABASE_DSN"]) as conn:
@@ -651,7 +729,10 @@ def test_evidence_read_auth_is_separate_from_model_egress_permission(app: Harnes
         time.sleep(0.05)
     else:
         pytest.fail("egress-disabled API restart timed out " + app.log_text())
-    assert app.client.post("/api/investigations", json={"question": "不应发起模型调用", "submission_id": str(uuid4())}).status_code == 403
+    # The retired route cannot submit work, even with egress disabled. The
+    # ordinary production composer still enforces the deployment egress gate.
+    assert app.client.post("/api/investigations", json={"question": "不应发起模型调用", "submission_id": str(uuid4())}).status_code == 410
+    assert app.send(app.create(), "不应发起模型调用").status_code == 403
     path = f"/api/investigations/{investigation_id}/evidence/{evidence_id}"
     assert app.client.get(path).status_code == 200
     assert app.client.get(path).json()["value"]["data"]["result"] == [{"value": [1700000000, "1"]}]
@@ -720,9 +801,7 @@ def test_report_correction_cannot_start_new_prometheus_observation(app: Harness)
             }]}}]},
         ]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -1129,9 +1208,11 @@ def test_large_series_discovery_cards_and_explicit_pages_preserve_durable_eviden
             "FAULTLENS_PROMETHEUS_URL": fixture.url,
             "FAULTLENS_TEST_TOKENIZER_PATH": tokenizer,
             "FAULTLENS_TOKENIZER_PATH": tokenizer,
-            "FAULTLENS_MAX_INPUT_TOKENS": "8192",
+            # Keep both explicit pages below the compaction threshold; this
+            # fixture scripts evidence paging, not a summary round.
+            "FAULTLENS_MAX_INPUT_TOKENS": "9216",
             "FAULTLENS_MAX_OUTPUT_TOKENS": "128",
-            "FAULTLENS_MODEL_CONTEXT_TOKENS": "8320",
+            "FAULTLENS_MODEL_CONTEXT_TOKENS": "9344",
             "FAULTLENS_TOKEN_RESERVE": "32",
             "FAULTLENS_MAX_CONTEXT_BYTES": "1048576",
             "FAULTLENS_MAX_RESPONSE_BYTES": "32768",
@@ -1142,11 +1223,7 @@ def test_large_series_discovery_cards_and_explicit_pages_preserve_durable_eviden
             read_card, continue_page, submit_partial_report,
         ]
         app.start(worker=True)
-        created = app.client.post("/api/investigations", json={
-            "question": "Investigate API errors using saved series evidence.", "submission_id": str(uuid4()),
-        })
-        assert created.status_code == 202, created.text
-        identifier = created.json()["id"]
+        identifier = seed_legacy_independent_job(app, "Investigate API errors using saved series evidence.")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{identifier}").json()
@@ -1221,9 +1298,7 @@ def test_report_can_reference_returned_evidence_id_without_requery(app: Harness)
             }]}}]},
         ]
         app.start(worker=True)
-        response = app.client.post("/api/investigations", json={"question": "服务为什么变慢？", "submission_id": str(uuid4())})
-        assert response.status_code == 202
-        investigation_id = response.json()["id"]
+        investigation_id = seed_legacy_independent_job(app, "服务为什么变慢？")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             detail = app.client.get(f"/api/investigations/{investigation_id}").json()
@@ -1256,9 +1331,7 @@ def test_investigation_complete_vs_cancel_ordering_uses_one_business_gate(app: H
     app.replies = [lambda body: (model_started.set(), release_model.wait(10), {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "complete-vs-cancel", "type": "function", "function": {"name": "submit_report", "arguments": json.dumps(report)}}]}}]})[-1]]
     app.start(worker=True)
     app.wait_for_worker_startup(timeout=30)
-    created = app.client.post("/api/investigations", json={"question": "服务为何变慢？", "submission_id": str(uuid4())})
-    assert created.status_code == 202
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "服务为何变慢？")
     assert model_started.wait(10), app.log_text()
     if winner == "cancel":
         cancelled = app.client.post(f"/api/investigations/{investigation_id}/cancel")

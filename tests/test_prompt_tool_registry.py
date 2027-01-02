@@ -13,7 +13,7 @@ from faultlens.prompt import (
 )
 from faultlens.tool_registry import (
     AgentTool, ToolRegistry, ToolSet, validate_tool_call,
-    CHAT_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET, toolset_for_schemas,
+    CHAT_TOOLSET, CONVERSATION_TOOLSET, INVESTIGATION_TOOLSET, RCA_EVAL_TOOLSET, toolset_for_schemas,
 )
 
 
@@ -174,9 +174,11 @@ def test_rcaeval_toolset_is_exactly_case_tools_plus_report():
 
 def test_flow_toolsets_are_explicit_and_registration_does_not_expand_them():
     registry = ToolRegistry([AgentTool(name, schema(name), lambda **_: None) for name in
-                             ("create_investigation", "prometheus_query", "describe_case")])
+                             ("create_investigation", "prometheus_query", "describe_case", "submit_report")])
     assert CHAT_TOOLSET.tool_names == frozenset()
     assert "prometheus_query" in INVESTIGATION_TOOLSET.tool_names
+    with pytest.raises(ValueError, match="outside ToolSet conversation"):
+        validate_tool_call(registry, CONVERSATION_TOOLSET, "submit_report", {})
     assert "describe_case" in RCA_EVAL_TOOLSET.tool_names
     assert CHAT_TOOLSET.schemas(registry) == []
     with pytest.raises(ValueError, match="outside ToolSet chat"):
@@ -375,8 +377,11 @@ def test_aggregation_resolves_public_domain_executor_without_invoking_it(monkeyp
     assert investigations.SUBMIT_SERVICE_MAPPING_TOOL is service_mappings.SUBMIT_SERVICE_MAPPING_TOOL
 
 
-def test_live_pipeline_invokes_declared_domain_executor(monkeypatch):
-    from faultlens import worker
+def test_legacy_passive_adapter_invokes_declared_domain_executor(monkeypatch):
+    from faultlens import investigations
+    from faultlens.tool_pipeline import ToolCall
+    from faultlens.tool_registry import build_default_registry
+    from faultlens.tools import legacy_passive
 
     calls = []
 
@@ -384,11 +389,11 @@ def test_live_pipeline_invokes_declared_domain_executor(monkeypatch):
         calls.append((args, kwargs))
         return {"status": "completed", "evidence_ids": ["evidence-1"]}
 
-    monkeypatch.setattr(worker.investigations, "execute_prometheus_tool", executor)
-    registry = worker._worker_tool_registry()
+    monkeypatch.setattr(investigations, "execute_prometheus_tool", executor)
+    registry = build_default_registry()
     toolset = ToolSet("investigation", frozenset({"prometheus_query"}))
-    call = worker.ToolCall("call-1", "prometheus_query", {"query": "up", "mode": "instant"})
-    result = asyncio.run(worker._execute_investigation_tool(
+    call = ToolCall("call-1", "prometheus_query", {"query": "up", "mode": "instant"})
+    result = asyncio.run(legacy_passive.execute(
         call, registry, toolset, object(), object(), object(), object(),
         model_round=1, observations_allowed=True,
     ))
@@ -397,16 +402,19 @@ def test_live_pipeline_invokes_declared_domain_executor(monkeypatch):
     assert calls and calls[0][1]["model_round"] == 1
 
 
-def test_live_pipeline_rejects_tool_outside_selected_set_before_executor(monkeypatch):
-    from faultlens import worker
+def test_legacy_passive_adapter_rejects_tool_outside_selected_set_before_executor(monkeypatch):
+    from faultlens import investigations
+    from faultlens.tool_pipeline import ToolCall
+    from faultlens.tool_registry import build_default_registry
+    from faultlens.tools import legacy_passive
 
     called = []
-    monkeypatch.setattr(worker.investigations, "execute_prometheus_tool", lambda *args, **kwargs: called.append(1))
-    registry = worker._worker_tool_registry()
-    call = worker.ToolCall("call-1", "prometheus_query", {"query": "up", "mode": "instant"})
+    monkeypatch.setattr(investigations, "execute_prometheus_tool", lambda *args, **kwargs: called.append(1))
+    registry = build_default_registry()
+    call = ToolCall("call-1", "prometheus_query", {"query": "up", "mode": "instant"})
 
     with pytest.raises(ValueError, match="outside ToolSet"):
-        asyncio.run(worker._execute_investigation_tool(
+        asyncio.run(legacy_passive.execute(
             call, registry, ToolSet("investigation", frozenset({"ask_user"})),
             object(), object(), object(), object(), model_round=1,
             observations_allowed=True,

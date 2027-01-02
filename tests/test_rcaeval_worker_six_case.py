@@ -4,10 +4,10 @@ import json
 import os
 from pathlib import Path
 import time
-from uuid import uuid4
 
 import pytest
 
+from legacy_handoff_fixture import seed_legacy_independent_job
 from test_conversation_http import Harness, app
 from faultlens.rcaeval_baseline import run_baseline
 from faultlens.rcaeval_execute import execute_cases, validate_inputs
@@ -85,11 +85,7 @@ def test_frozen_six_case_worker_runs_are_blind_and_persisted(app: Harness, case_
         }),
     ]
     app.start()
-    created = app.client.post("/api/investigations", json={
-        "submission_id": str(uuid4()), "question": "检查匿名开发案例的运行遥测。",
-    })
-    assert created.status_code == 202, created.text
-    investigation_id = created.json()["id"]
+    investigation_id = seed_legacy_independent_job(app, "检查匿名开发案例的运行遥测。")
     app.env["FAULTLENS_RCAEVAL_INVESTIGATION"] = investigation_id
     app.worker()
 
@@ -165,61 +161,6 @@ def test_evaluator_runner_stops_after_denied_tool_without_repeating_calls(app: H
     diagnostic = result[0]["denied_tool_name_diagnostics"][0]
     assert diagnostic["length"] == len("unauthorized_tool_name")
     assert len(diagnostic["sha256"]) == 64
-
-
-def test_evaluator_runner_returns_when_investigation_is_conclusively_completed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    import faultlens.rcaeval_execute as evaluator
-
-    class Response:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, str]:
-            return {"id": "investigation-1"}
-
-    class Client:
-        def __init__(self, **kwargs: object) -> None:
-            pass
-
-        def __enter__(self) -> "Client":
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-        def post(self, *args: object, **kwargs: object) -> Response:
-            return Response()
-
-        def get(self, *args: object, **kwargs: object) -> Response:
-            response = Response()
-            response.json = lambda: {"status": "completed_conclusive"}  # type: ignore[method-assign]
-            return response
-
-    class Process:
-        def poll(self) -> None:
-            return None
-
-        def wait(self, timeout: int) -> int:
-            return 0
-
-    monkeypatch.setattr(evaluator.httpx, "Client", Client)
-    monkeypatch.setattr(evaluator.subprocess, "Popen", lambda *args, **kwargs: Process())
-    monkeypatch.setattr(evaluator, "_assert_exclusive_case", lambda *args: None)
-    monkeypatch.setattr(evaluator.time, "sleep", lambda _: None)
-
-    split_path = tmp_path / "split.json"
-    split_path.write_text("{}", encoding="utf-8")
-    results = evaluator.execute_cases(
-        api_url="http://127.0.0.1:8000", cases=[("case-1", tmp_path)],
-        split_path=split_path, env={
-            "FAULTLENS_API_USERNAME": "user", "FAULTLENS_API_PASSWORD": "password",
-            "FAULTLENS_DATABASE_DSN": "test-dsn",
-        }, timeout=0.01,
-    )
-    assert results[0]["status"] == "completed_conclusive"
-    assert results[0]["investigation_id"] == "investigation-1"
 
 
 def test_evaluator_cli_executes_all_six_exports_then_aggregates_persisted_results(app: Harness, tmp_path: Path) -> None:

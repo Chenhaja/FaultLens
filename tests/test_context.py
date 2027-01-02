@@ -287,32 +287,17 @@ def test_model_protocol_projection_excludes_local_message_ids() -> None:
     assert messages[0]["id"] == "source-message"
 
 
-def test_investigation_batch_compacts_before_next_model_request(monkeypatch) -> None:
-    """Exercise the worker's post-tool-batch boundary without replacing its DB harness."""
-    from faultlens import worker
-
-    events: list[str] = []
-    original = worker.compact_messages
-
-    def audited(messages, *, anchor_message_id, recent_limit):
-        events.append("compact")
-        assert messages[-1]["role"] == "tool"
-        return original(messages, anchor_message_id=anchor_message_id, recent_limit=recent_limit)
-
-    monkeypatch.setattr(worker, "compact_messages", audited)
+def test_compaction_preserves_anchor_and_latest_complete_tool_batch() -> None:
     messages = [
         {"id": "source", "role": "user", "content": "investigate"},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "call-1"}]},
         {"role": "tool", "tool_call_id": "call-1", "content": "latest result"},
     ]
 
-    prepared = worker._compact_investigation_messages(
-        messages, anchor_message_id="source", recent_limit=1,
-    )
-    events.append("next-model-request")
+    prepared = compact_messages(messages, anchor_message_id="source", recent_limit=1)["messages"]
 
-    assert events.index("compact") < events.index("next-model-request")
     assert prepared[0]["content"] == "investigate"
+    assert prepared[-2]["tool_calls"] == [{"id": "call-1"}]
     assert prepared[-1]["content"] == "latest result"
 
 

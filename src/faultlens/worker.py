@@ -1,226 +1,33 @@
-"""独立原生 Worker；执行身份围栏与本机监督退出证明配合。"""
+"""生产原生 Worker：只领取会话 Turn，并由 Harness 执行。"""
 from __future__ import annotations
 
-from contextlib import suppress
 import asyncio
-import json
 import logging
 import sys
 import time
-from typing import Any, cast
+from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import Error as PostgresError
-from psycopg.types.json import Jsonb
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from faultlens import investigations, tcp_tls, http_health, service_mappings, topology
-from faultlens.refresh import LegacyObservationBatch, Source
-from faultlens.topology_refresh_background import BackgroundTopologyRefresh
-from faultlens.context import READ_CONTEXT_TOOL, compact_messages, identify_context, prepare_context, protocol_messages
-from faultlens.investigation_graph import InvestigationState, build_investigation_graph, execution_config, tool_result_transition
 from faultlens.bootstrap import assemble_claimed_turn, complete_conversation
-from faultlens.harness import run_turn
-from faultlens.react_loop import AgentRunStatus
 from faultlens.config import Settings
 from faultlens.db import create_pool
-from faultlens.model import complete, ModelFailure, validate_response
-from faultlens.prometheus import PrometheusFailure
-from faultlens.loki import LokiFailure
-from faultlens.tempo import TempoFailure
-from faultlens.safety import SensitivePolicy, SensitiveFailure
-from faultlens.prompt import (
-    missing_report_event, render_production_request,
-    request_context_message, runtime_item, split_investigation_context,
-)
-from faultlens.tool_pipeline import AgentToolContext, CallState, ToolCall, execute_batch, execute_call, user_progress
-from faultlens.tool_registry import (
-    ExecutionMode, ToolRegistry, ToolSet, build_default_registry,
-    validate_tool_call, toolset_for_schemas,
-)
+from faultlens.harness import run_turn
 from faultlens.logging import configure_logging
-from faultlens.queue import create_queue
+from faultlens.model import ModelFailure
+from faultlens.persistence.postgres.turn_gate import (
+    claim_queued_turn, read_owned_turn, settle_turn_cancel, settle_turn_failure,
+)
+from faultlens.queue import create_conversation_queue
+from faultlens.react_loop import AgentRunStatus
 from faultlens.realtime import save_fragment
+from faultlens.safety import SensitiveFailure, SensitivePolicy
 from faultlens.supervisor import register_worker
-from faultlens.tools.legacy_investigation import LegacyControlOutcome, LegacyInvestigationControls
+from faultlens.tool_registry import build_default_registry as _worker_tool_registry
+from faultlens.topology_refresh_background import BackgroundTopologyRefresh
 
 logger = logging.getLogger("faultlens.worker")
-
-
-def _worker_tool_registry() -> ToolRegistry:
-    """Compatibility entry point for the domain-owned declaration aggregate."""
-    return build_default_registry()
-
-
-def _tool_call_from_item(item: dict[str, Any], registry: ToolRegistry) -> ToolCall:
-    function = item.get("function") if isinstance(item, dict) else None
-    function = function if isinstance(function, dict) else {}
-    call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
-    name = function.get("name") if isinstance(function.get("name"), str) else "unknown"
-    raw_arguments = function.get("arguments")
-    try:
-        arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
-    except (TypeError, ValueError):
-        arguments = None
-    try:
-        mode = registry.get(name).execution_mode
-    except ValueError:
-        mode = ExecutionMode.SERIAL
-    return ToolCall(call_id, name, arguments, mode=mode)
-
-
-async def _execute_investigation_tool(
-    call: ToolCall, registry: ToolRegistry, toolset: ToolSet, pool: Any,
-    investigation_id: UUID, settings: Settings, policy: SensitivePolicy,
-    *, model_round: int, observations_allowed: bool,
-) -> Any:
-    """Invoke the validated owning-domain executor for a live investigation call."""
-    observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
-    declaration = validate_tool_call(registry, toolset, call.name, call.arguments)
-    if call.name not in observation_names:
-        return call.arguments
-    try:
-        return await asyncio.to_thread(
-            declaration.executor, pool, investigation_id, call.call_id,
-            call.name, call.arguments, settings, policy,
-            model_round=model_round, observations_allowed=observations_allowed,
-        )
-    except (PrometheusFailure, LokiFailure, TempoFailure, SensitiveFailure, ValueError) as exc:
-        code = exc.code if isinstance(exc, (PrometheusFailure, LokiFailure, TempoFailure)) else (
-            "sensitive_processing_failed" if isinstance(exc, SensitiveFailure)
-            else "invalid_observation_arguments"
-        )
-        return {"status": "failed", "error_code": code, "evidence_ids": [], "requeried": False}
-
-async def _admit_tool_call(
-    pool: Any, investigation_id: UUID, model_round: int, item: dict[str, Any],
-    registry: ToolRegistry, toolset: ToolSet, executor: Any, *, job_id: int, worker_run_id: UUID,
-    call: ToolCall | None = None, defer_execution_failure: bool = False,
-) -> ToolCall:
-    """Run the shared admission/lifecycle boundary before domain execution."""
-    function = item.get("function") if isinstance(item, dict) else None
-    function = function if isinstance(function, dict) else {}
-    call_id = item.get("id") if isinstance(item.get("id"), str) else "unknown"
-    call = call or _tool_call_from_item(item, registry)
-
-    entered_execution = False
-
-    async def invoke(admitted: ToolCall) -> Any:
-        nonlocal entered_execution
-        entered_execution = True
-        return await executor(admitted)
-
-    def record(event: Any) -> None:
-        # A bound compatibility control may settle the call and release job
-        # ownership itself. Its execution errors are handled by the outer job
-        # failure/cancel path, as they were before the binding moved here.
-        if defer_execution_failure and entered_execution:
-            return
-        if event.state is CallState.RUNNING:
-            investigations.set_tool_lifecycle(pool, investigation_id, model_round, call_id, "running", worker_run_id=worker_run_id, job_id=job_id)
-        elif event.state is CallState.FAILED:
-            investigations.set_tool_lifecycle(
-                pool, investigation_id, model_round, call_id, "failed", event.result,
-             worker_run_id=worker_run_id, job_id=job_id)
-
-    if call.name != "submit_report":
-        investigations.record_user_progress(
-            pool, investigation_id, model_round, call_id, call.name,
-            job_id=job_id, worker_run_id=worker_run_id,
-        )
-    await execute_call(
-        call, registry, toolset, invoke,
-        record=record, defer_settlement=True, propagate_executor_errors=True,
-    )
-    observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
-    if call.state is CallState.RUNNING and call.name in observation_names:
-        result = call.result if isinstance(call.result, dict) else {"status": "failed", "error_code": "tool_execution_failed"}
-        state = "failed" if result.get("status") in {"failed", "denied", "rejected"} else "completed"
-        investigations.set_tool_lifecycle(
-            pool, investigation_id, model_round, call_id, state, result,
-            job_id=job_id, worker_run_id=worker_run_id,
-        )
-    if call.state is CallState.FAILED or call.name in observation_names:
-        investigations.record_user_progress(
-            pool, investigation_id, model_round, call_id, call.name, call.result,
-            job_id=job_id, worker_run_id=worker_run_id,
-        )
-    return call
-
-
-def _historical_topology_context(
-    *, connection_id: str | None, observations: list[dict[str, Any]],
-    mappings: list[dict[str, Any]], configured_connections: set[str],
-) -> dict[str, Any]:
-    """Project historical observations and verified mappings with their provenance."""
-    connection_configured = connection_id in configured_connections
-    relevant = [row for row in observations if connection_configured
-                and row.get("connection_id") == connection_id]
-    verified = [row for row in mappings if connection_configured
-                and row.get("connection_id") == connection_id
-                and row.get("status") == "verified" and row.get("scope") is None
-                and row.get("evidence_id")]
-    data = {
-        "observations": [{key: row.get(key) for key in (
-            "id", "connection_id", "scope", "source", "trace_id", "observed_start", "observed_end",
-            "completeness", "trigger", "reason", "evidence_id", "evidence_available", "limitations", "absence", "edges",
-        )} for row in relevant[:100]],
-        "verified_mappings": [{key: row.get(key) for key in (
-            "service", "source", "connection_id", "scope", "query_identifier", "status", "evidence_id", "recorded_at", "uncertainty",
-        )} for row in verified[:100]],
-    }
-    return runtime_item("historical_topology", "topology_observations_and_service_mappings",
-                        json.loads(json.dumps(data, ensure_ascii=False, default=str)))
-
-
-def _authorization_snapshot(
-    kind: str, grants: list[dict[str, Any]], policy: SensitivePolicy,
-) -> dict[str, Any]:
-    item = runtime_item(kind, "investigation_authorization_db", grants)
-    safe_item, _ = policy.process(item)
-    message = request_context_message([item])
-    safe_message, _ = policy.process(message)
-    if safe_item != item or safe_message != message:
-        raise SensitiveFailure("授权快照包含不允许外发的内容")
-    return item
-
-
-def _http_health_authorization_message(pool: Any, investigation_id: UUID, policy: SensitivePolicy) -> dict[str, Any]:
-    """Build a fail-closed, request-local HTTP authorization snapshot."""
-    with pool.connection() as conn:
-        rows = conn.execute(
-            "SELECT a.id,a.spec,a.fingerprint FROM http_health_authorizations a "
-            "JOIN investigations i ON i.id=a.investigation_id "
-            "WHERE a.investigation_id=%s AND a.revoked_at IS NULL "
-            'AND i.status IN (\'queued\',\'running\',\'waiting_user\') ORDER BY a.fingerprint COLLATE "C",a.id',
-            (investigation_id,),
-        ).fetchall()
-    grants = [{"authorization_id": str(row["id"]), "fingerprint": row["fingerprint"], "spec": row["spec"]} for row in rows]
-    return _authorization_snapshot("http_health_authorizations", grants, policy)
-
-
-def _tcp_tls_authorization_message(pool: Any, investigation_id: UUID, policy: SensitivePolicy) -> dict[str, Any]:
-    """Read current DB grants for one new decision; never add this to durable history."""
-    with pool.connection() as conn:
-        rows = conn.execute(
-            "SELECT a.id,a.host,a.port,a.tls FROM tcp_tls_authorizations a "
-            "JOIN investigations i ON i.id=a.investigation_id "
-            "WHERE a.investigation_id=%s AND a.revoked_at IS NULL "
-            "AND i.status IN ('queued','running','waiting_user') "
-            "ORDER BY a.host COLLATE \"C\",a.port,a.tls,a.id",
-            (investigation_id,),
-        ).fetchall()
-    grants = [{"authorization_id": str(row["id"]), "host": row["host"], "port": row["port"], "tls": row["tls"]} for row in rows]
-    return _authorization_snapshot("tcp_tls_authorizations", grants, policy)
-
-
-def _compact_investigation_messages(
-    messages: list[dict[str, Any]], *, anchor_message_id: str | None,
-    recent_limit: int,
-) -> list[dict[str, Any]]:
-    """Compact investigation history after the caller detects an over-budget request."""
-    compacted = compact_messages(messages, anchor_message_id=anchor_message_id, recent_limit=recent_limit)
-    return cast(list[dict[str, Any]], compacted["messages"])
 
 
 async def run() -> None:
@@ -242,27 +49,12 @@ async def run() -> None:
         raise
 
     def owned(conn: Any, turn_id: str, attempt_id: UUID) -> dict[str, Any] | None:
-        """在每个调用和写入边界检查 attempt 与未退出 worker 身份。"""
-        row = conn.execute("SELECT t.id,t.status FROM turns t JOIN worker_runs w ON w.id=t.worker_run_id WHERE t.id=%s AND t.attempt_id=%s AND t.worker_run_id=%s AND w.exited_at IS NULL AND w.reconciled_at IS NULL", (turn_id, attempt_id, worker_run_id)).fetchone()
-        return dict(row) if row is not None else None
-
-    def fail(turn_id: str, attempt_id: UUID, code: str) -> None:
-        """仅在成功事务回滚后给当前领取持久化固定安全失败原因。"""
-        with pool.connection() as conn:
-            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-            if owned(conn, turn_id, attempt_id) is None:
-                return
-            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
-            conn.execute("UPDATE turns SET status='failed',error_code=%s,error_message=%s WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='running'", (code, "处理失败，未保存助手回答（" + code + "）", turn_id, attempt_id, worker_run_id))
+        return read_owned_turn(conn, turn_id, attempt_id, worker_run_id)
 
     def settle_cancel(turn_id: str, attempt_id: UUID) -> None:
         """仅在本地调用已退出且仍持有当前身份时收敛取消。"""
-        with pool.connection() as conn:
-            conn.execute("SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id WHERE t.id=%s FOR UPDATE OF c", (turn_id,)).fetchone()
-            if owned(conn, turn_id, attempt_id) is None:
-                return
-            conn.execute("UPDATE turns SET status='cancelled' WHERE id=%s AND attempt_id=%s AND worker_run_id=%s AND status='cancelling'", (turn_id, attempt_id, worker_run_id))
-        logger.info("会话处理已停止", extra={"event": "turn_cancelled", "turn_id": turn_id})
+        if settle_turn_cancel(pool, turn_id, attempt_id, worker_run_id):
+            logger.info("会话处理已停止", extra={"event": "turn_cancelled", "turn_id": turn_id})
 
     def log_turn_outcome(turn_id: str, attempt_id: UUID, started: float, context: dict[str, Any],
                          *, error_code: str | None = None) -> None:
@@ -285,27 +77,15 @@ async def run() -> None:
             logger.info("会话处理已停止", extra={"event": "turn_cancelled", **extra})
 
     async def execute(turn_id: str, job_id: int) -> None:
-        """Claim one ordinary Turn; Harness owns the ReAct lifecycle."""
+        """Claim one Turn; Harness owns the ReAct lifecycle."""
         started = time.monotonic()
         context = {"turn_id": turn_id, "worker_run_id": str(worker_run_id), "job_id": job_id}
         attempt_id = uuid4()
         try:
-            with pool.connection() as conn:
-                conn.execute(
-                    "SELECT c.id FROM conversations c JOIN turns t ON t.conversation_id=c.id "
-                    "WHERE t.id=%s FOR UPDATE OF c", (turn_id,),
-                ).fetchone()
-                turn = conn.execute(
-                    "UPDATE turns SET status='running',attempt_id=%s,worker_run_id=%s "
-                    "WHERE id=%s AND job_id=%s AND status='queued' "
-                    "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL "
-                    "AND reconciled_at IS NULL) RETURNING conversation_id,recovery_count,"
-                    "recovery_frontier IS NOT NULL AS recovering",
-                    (attempt_id, worker_run_id, turn_id, job_id, worker_run_id),
-                ).fetchone()
-                if turn is None:
-                    return
-                conversation_id = turn["conversation_id"]
+            turn = claim_queued_turn(pool, turn_id, job_id, attempt_id, worker_run_id)
+            if turn is None:
+                return
+            conversation_id = turn["conversation_id"]
 
             logger.info("会话处理开始", extra={"event": "turn_started", **context})
             save_fragment(pool, turn_id, attempt_id, 1, "", "generating")
@@ -327,663 +107,30 @@ async def run() -> None:
                     settle_cancel(turn_id, attempt_id)
                     return
                 if result.error_code == "turn_recovery_owner_lost" and current["status"] == "running":
-                    fail(turn_id, attempt_id, result.error_code)
+                    settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, result.error_code)
             log_turn_outcome(turn_id, attempt_id, started, context, error_code=result.error_code)
         except ModelFailure as exc:
             if exc.code == "context_cancelled":
                 settle_cancel(turn_id, attempt_id)
                 return
-            fail(turn_id, attempt_id, exc.code)
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, exc.code)
             log_turn_outcome(turn_id, attempt_id, started, context, error_code=exc.code)
         except SensitiveFailure:
-            fail(turn_id, attempt_id, "sensitive_processing_failed")
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "sensitive_processing_failed")
             log_turn_outcome(turn_id, attempt_id, started, context, error_code="sensitive_processing_failed")
         except Exception:
             logger.exception(
                 "会话处理发生非预期错误",
                 extra={"event": "turn_failed", "error_code": "internal_error", **context},
             )
-            fail(turn_id, attempt_id, "internal_error")
+            settle_turn_failure(pool, turn_id, attempt_id, worker_run_id, "internal_error")
             raise
 
-    async def execute_investigation_attempt(investigation_id: str, job_id: int) -> None:
-        """领取独立调查并提交 Agent 实际生成的正式报告。"""
-        identifier = UUID(investigation_id)
-        context = {"investigation_id": investigation_id, "job_id": job_id}
-        claimed = investigations.claim(pool, identifier, job_id, worker_run_id)
-        if claimed is None:
-            return
-        started = time.monotonic()
-        draft: Any = None
-        last_request_view: list[dict[str, Any]] | None = None
-        last_context_snapshot: list[dict[str, Any]] | None = None
-        last_context_diagnostics: dict[str, Any] = {}
-
-        def settle_investigation_cancel() -> bool:
-            """Settle only an actual cancellation still owned by this live attempt."""
-            with pool.connection() as conn:
-                row = conn.execute(
-                    "UPDATE investigations SET status='cancelled' "
-                    "WHERE id=%s AND job_id=%s AND worker_run_id=%s AND status='cancelling' "
-                    "AND EXISTS (SELECT 1 FROM worker_runs WHERE id=%s AND exited_at IS NULL AND reconciled_at IS NULL) "
-                    "RETURNING id",
-                    (identifier, job_id, worker_run_id, worker_run_id),
-                ).fetchone()
-            if row is not None:
-                investigations.set_pending_tool_lifecycle_unknown(pool, identifier, worker_run_id=worker_run_id, job_id=job_id)
-            return row is not None
-
-        try:
-            tool_registry = _worker_tool_registry()
-            def legacy_direct_reference_ids() -> set[str]:
-                with pool.connection() as conn:
-                    rows = conn.execute(
-                        "SELECT referenced_investigation_id FROM investigation_reference_lineage "
-                        "WHERE investigation_id=%s AND source_message_id IS NULL", (identifier,),
-                    ).fetchall()
-                return {str(row["referenced_investigation_id"]) for row in rows}
-
-            source_id = claimed.get("source_message_id")
-            history, saved_data = split_investigation_context(
-                claimed["model_context"],
-                direct_reference_ids=legacy_direct_reference_ids if source_id is None else None,
-            )
-            safe_context, input_count = policy.process(history)
-            for item in saved_data:
-                item["data"], data_count = policy.process(item["data"])
-                input_count += data_count
-            toolset = [*investigations.PROMETHEUS_TOOLS, *investigations.LOKI_TOOLS, *investigations.TEMPO_TOOLS, investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL, investigations.SUBMIT_SERVICE_MAPPING_TOOL] if settings.prometheus_url or settings.loki_url or settings.tempo_url else [investigations.TCP_TLS_TOOL, http_health.HTTP_HEALTH_TOOL, investigations.ASK_USER_TOOL]
-            toolset.append(investigations.SUBMIT_REPORT_TOOL)
-            historical_mappings: list[dict[str, Any]] = []
-            historical_observations: list[dict[str, Any]] = []
-            configured_connections = {value for value in (settings.tempo_url, settings.prometheus_url, settings.loki_url) if value}
-            for mapping_source, configured in (("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url)):
-                if configured:
-                    with pool.connection() as conn:
-                        historical_mappings.extend(row for row in service_mappings.list_mappings(
-                            conn, connection_id=configured, scope=None, limit=100,
-                        ) if row["source"] == mapping_source)
-            if settings.tempo_url:
-                with pool.connection() as conn:
-                    historical_observations = topology.query_observations(
-                        conn, connection_id=settings.tempo_url, scope=None, limit=100,
-                    )
-            topology_data: list[dict[str, Any]] = []
-            if historical_mappings or historical_observations:
-                snapshot = _historical_topology_context(
-                    connection_id=settings.tempo_url, observations=historical_observations,
-                    mappings=historical_mappings, configured_connections=configured_connections,
-                )
-                snapshot["data"], topology_count = policy.process(snapshot["data"])
-                topology_data.append(snapshot)
-                input_count += topology_count
-            messages = [{"runtime_data": item} for item in saved_data] + identify_context(safe_context)
-            anchor_message_id = str(source_id) if source_id is not None else None
-            if anchor_message_id is None:
-                source = next((item for item in messages if item.get("role") == "user"), None)
-                anchor_message_id = source["id"] if source is not None else None
-            missing_report = any(item["kind"] == "report_missing" for item in saved_data)
-            repair_attempts = int(missing_report)
-            model_round = claimed["model_round"]
-            normal_model_turns = 0
-            pending_tool_call = claimed["pending_tool_call"]
-            observations_allowed = not missing_report or pending_tool_call is not None
-            supplement_seq = claimed["supplement_seq"]
-
-            def unrepresented_supplements(candidate_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                context_message_ids = {item.get("id") for item in candidate_messages}
-                return [item for item in investigations.pending_supplement_messages(pool, identifier) if str(item["user_message_id"]) not in context_message_ids]
-
-            initial_supplements = unrepresented_supplements(messages)
-            if initial_supplements and pending_tool_call is None:
-                safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in initial_supplements])
-                for safe_supplement, original in zip(safe_supplements, initial_supplements):
-                    safe_supplement["id"] = str(original["user_message_id"])
-                messages.extend(safe_supplements)
-                input_count += supplement_count
-                supplement_seq = max(item["seq"] for item in initial_supplements)
-
-            if READ_CONTEXT_TOOL not in toolset:
-                toolset.append(READ_CONTEXT_TOOL)
-            # Configured advertisements can narrow, never expand, a flow's policy.
-            legacy_flow = "legacy_investigation"
-            toolset = list(toolset_for_schemas(legacy_flow, toolset).schemas(tool_registry))
-            domain_executors = {"submit_service_mapping": tool_registry.get("submit_service_mapping").executor}
-            legacy_controls = LegacyInvestigationControls(pool, identifier, job_id, worker_run_id)
-            mapping_connections = {source: url for source, url in (
-                ("tempo", settings.tempo_url), ("prometheus", settings.prometheus_url), ("loki", settings.loki_url),
-            ) if url is not None}
-
-            def context_for_tool(call: ToolCall) -> AgentToolContext:
-                return AgentToolContext(mapping_connections if call.name in domain_executors else {}, {}, {})
-
-            def report_repair_tools() -> list[dict[str, Any]]:
-                """Keep old material reads and the report, never new observations."""
-                observations = (set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES)
-                                | set(investigations.TEMPO_TOOL_NAMES) | {"tcp_tls_check", "http_health_check"})
-                reads = {"prometheus_read_evidence", "loki_read_evidence", "tempo_read_evidence"}
-                return [tool for tool in toolset if tool["function"]["name"] not in observations - reads]
-
-            async def call_investigation_model(candidate: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-                """Admit under the cancellation gate; stop the local HTTP task promptly."""
-                calling: asyncio.Task[dict[str, Any]] | None = None
-                try:
-                    with pool.connection() as conn:
-                        state = conn.execute(
-                            "SELECT status FROM investigations WHERE id=%s AND job_id=%s AND worker_run_id=%s FOR UPDATE",
-                            (identifier, job_id, worker_run_id),
-                        ).fetchone()
-                        if state is None or state["status"] != "running":
-                            raise ModelFailure("investigation_not_running")
-                        calling = asyncio.create_task(complete(settings, candidate, tools=tools))
-                    while True:
-                        done, _ = await asyncio.wait({calling}, timeout=0.05)
-                        if investigations.is_cancelled(pool, identifier):
-                            raise ModelFailure("investigation_cancelled")
-                        if done:
-                            return await calling
-                finally:
-                    if calling is not None:
-                        if not calling.done():
-                            calling.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await calling
-
-            async def summarize_investigation(prompt: list[dict[str, Any]]) -> dict[str, Any]:
-                try:
-                    response = await call_investigation_model(protocol_messages(prompt))
-                    response, _ = policy.process(response)
-                    return validate_response(response)
-                except SensitiveFailure as exc:
-                    raise ModelFailure("sensitive_processing_failed") from exc
-
-            def request_token_estimate(request_messages: list[dict[str, Any]]) -> int:
-                payload: dict[str, Any] = {
-                    "model": settings.model_name, "messages": request_messages,
-                    "tools": toolset, "stream": True,
-                    "thinking": {"type": settings.thinking},
-                    "max_tokens": settings.max_output_tokens,
-                }
-                if toolset:
-                    payload["tool_choice"] = "auto"
-                return settings.token_counter.estimate(payload) + settings.token_reserve
-
-            async def fit_context(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                nonlocal messages, last_request_view, last_context_snapshot, last_context_diagnostics
-                local_records = [item for item in messages if item.get("role") is None]
-                original_history = identify_context([item for item in messages if item.get("role") is not None])
-                original_messages = [*local_records, *original_history]
-                runtime_data = [*snapshots, *topology_data, *(item["runtime_data"] for item in local_records)]
-
-                def investigation_request(candidate: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                    return render_production_request(candidate, investigation=True, data=runtime_data, legacy_report=True)
-
-                prepared, summary = await prepare_context(
-                    original_history, settings=settings, generate=summarize_investigation,
-                    tools=toolset, anchor_message_id=anchor_message_id,
-                    render_request=investigation_request,
-                )
-                request_view = protocol_messages(investigation_request(prepared))
-                originals = {item["id"]: item for item in original_history if item.get("role") == "tool"}
-                prepared = [*local_records, *(
-                    originals[item["id"]] if item.get("role") == "tool" and item.get("id") in originals else item
-                    for item in prepared
-                )]
-                last_request_view = request_view
-                last_context_snapshot = prepared
-                last_context_diagnostics = {
-                    "stage": "model_request", "durable_message_count": len(prepared),
-                    "request_message_count": len(request_view),
-                    "estimated_input_tokens": request_token_estimate(request_view),
-                    "max_input_tokens": settings.max_input_tokens,
-                    "token_reserve": settings.token_reserve,
-                    "model_context_tokens": settings.model_context_tokens,
-                    "tool_names": [item["function"]["name"] for item in toolset],
-                    "compaction_completed": summary is not None or prepared != original_messages,
-                    "summary_present": summary is not None,
-                }
-                if prepared != original_messages:
-                    with pool.connection() as conn:
-                        with conn.transaction():
-                            row = conn.execute(
-                                "UPDATE investigations SET model_context=%s WHERE id=%s AND job_id=%s AND status='running' AND pending_tool_call IS NULL RETURNING id",
-                                (Jsonb(prepared), identifier, job_id),
-                            ).fetchone()
-                            if row is None:
-                                raise ModelFailure("context_checkpoint_rejected")
-                            investigations.archive_context(conn, identifier, original_messages)
-                messages = prepared
-                return request_view
-
-            while True:
-                if investigations.is_cancelled(pool, identifier):
-                    with pool.connection() as conn:
-                        conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
-                    return
-                if pending_tool_call is None:
-                    if missing_report:
-                        toolset = report_repair_tools()
-                        observations_allowed = False
-                    snapshots = [
-                        _tcp_tls_authorization_message(pool, identifier, policy),
-                        _http_health_authorization_message(pool, identifier, policy),
-                    ]
-                    request_view = await fit_context(snapshots)
-                    supplement_message_ids = []
-                    for item in messages:
-                        if item.get("id") is None:
-                            continue
-                        try:
-                            supplement_message_ids.append(UUID(str(item["id"])))
-                        except ValueError:
-                            continue
-                    await asyncio.to_thread(
-                        investigations.freeze_supplements, pool, identifier, job_id,
-                        supplement_message_ids, supplement_seq, messages,
-                    )
-                    response = await call_investigation_model(request_view, tools=toolset)
-                    normal_model_turns += 1
-                    if normal_model_turns == 30:
-                        toolset = []
-                    response, output_count = policy.process(response)
-                    response = validate_response(response)
-                else:
-                    response = {"choices": [{"finish_reason": "tool_calls", "message": pending_tool_call}]}
-                    output_count = 0
-                if investigations.is_cancelled(pool, identifier):
-                    with pool.connection() as conn:
-                        conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status IN ('cancelling','running')", (identifier,))
-                    return
-                if response["choices"][0]["finish_reason"] != "tool_calls":
-                    if repair_attempts:
-                        raise ModelFailure("missing_agent_report")
-                    repair_attempts = 1
-                    observations_allowed = False
-                    toolset = report_repair_tools()
-                    messages.extend([
-                        response["choices"][0]["message"],
-                        {"runtime_data": missing_report_event()},
-                    ])
-                    late_supplements = unrepresented_supplements(messages)
-                    if late_supplements:
-                        safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in late_supplements])
-                        for safe_supplement, original in zip(safe_supplements, late_supplements):
-                            safe_supplement["id"] = str(original["user_message_id"])
-                        messages.extend(safe_supplements)
-                        input_count += supplement_count
-                        supplement_seq = max(item["seq"] for item in late_supplements)
-                    investigations.save_repair_transition(pool, identifier, job_id, messages, supplement_seq)
-                    model_round += 1
-                    continue
-                calls = response["choices"][0]["message"]["tool_calls"]
-                # Keep the owning declaration (schema, executor and execution mode)
-                # authoritative. Configuration selects names; it must not redeclare tools.
-                registry = tool_registry
-                active_set = toolset_for_schemas(legacy_flow, toolset)
-                observation_names = set(investigations.PROMETHEUS_TOOL_NAMES) | set(investigations.LOKI_TOOL_NAMES) | set(investigations.TEMPO_TOOL_NAMES)
-                agent_message = response["choices"][0]["message"]
-                legacy_executors = legacy_controls.bind(registry, model_round, agent_message, frozenset(
-                    item["id"] for item in messages if "id" in item
-                ))
-
-                async def execute_pipeline_domain(call: ToolCall) -> Any:
-                    legacy_executor = legacy_executors.get(call.name)
-                    if legacy_executor is not None:
-                        return await legacy_executor(call)
-                    bound = domain_executors.get(call.name)
-                    if bound is not None:
-                        result = await asyncio.to_thread(bound, pool, identifier, job_id, worker_run_id, model_round, call)
-                        return LegacyControlOutcome(result)
-                    return await _execute_investigation_tool(
-                        call, registry, active_set, pool, identifier, settings, policy,
-                        model_round=model_round, observations_allowed=observations_allowed,
-                    )
-                validation_errors: list[dict[str, Any]] = []
-                try:
-                    active_set.validate(registry)
-                    for tool_call in calls:
-                        try:
-                            call_arguments = json.loads(tool_call["function"]["arguments"])
-                            validate_tool_call(
-                                registry, active_set, tool_call["function"]["name"], call_arguments,
-                            )
-                        except (ValueError, TypeError, KeyError):
-                            validation_errors.append(tool_call)
-                except (ValueError, TypeError, KeyError) as exc:
-                    raise ModelFailure("unsupported_investigation_tool") from exc
-                if validation_errors and any(
-                    item["function"]["name"] != "submit_report" for item in validation_errors
-                ) and (
-                    len(calls) == 1 or any(item["function"]["name"] not in observation_names for item in calls)
-                ):
-                    raise ModelFailure("unsupported_investigation_tool")
-                if len(calls) != 1 and (not calls or any(item["function"]["name"] not in observation_names for item in calls)):
-                    raise ModelFailure("unsupported_investigation_tool")
-                agent_message.setdefault("content", None)
-                if pending_tool_call is None:
-                    investigations.save_pending_tool_call(pool, identifier, job_id, agent_message, model_round, worker_run_id=worker_run_id)
-                pending_tool_call = agent_message
-                admitted_calls: dict[str, ToolCall] = {}
-                items_by_id = {item.get("id"): item for item in calls}
-                pipeline_calls = [_tool_call_from_item(item, registry) for item in calls]
-
-                pipeline_errors: list[Exception] = []
-
-                async def admit_in_pipeline(tool_call: ToolCall) -> ToolCall:
-                    item = items_by_id.get(tool_call.call_id)
-                    if item is None:
-                        tool_call.state = CallState.FAILED
-                        tool_call.result = {"status": "failed", "error_code": "unknown_tool_call"}
-                        return tool_call
-                    try:
-                        admitted = await _admit_tool_call(
-                            pool, identifier, model_round, item, registry, active_set,
-                            execute_pipeline_domain, job_id=job_id, worker_run_id=worker_run_id,
-                            call=tool_call, defer_execution_failure=tool_call.name in legacy_executors,
-                        )
-                    except Exception as exc:
-                        pipeline_errors.append(exc)
-                        raise
-                    admitted_calls[admitted.call_id] = admitted
-                    return admitted
-
-                await execute_batch(
-                    pipeline_calls,
-                    execute_pipeline_domain,
-                    concurrency_limit=max(1, settings.conversation_concurrency),
-                    runner=admit_in_pipeline, context_factory=context_for_tool,
-                )
-                if pipeline_errors:
-                    # Batch isolation must not turn persistence or ownership failures
-                    # into usable tool results and permit another model request.
-                    raise pipeline_errors[0]
-                # The pipeline returns calls in model order; keep the map for
-                # existing report and domain-specific continuation branches.
-                invalid_calls = {
-                    call_id: admitted for call_id, admitted in admitted_calls.items()
-                    if admitted.state is CallState.FAILED
-                }
-                executable_calls = [item for item in calls if item.get("id") not in invalid_calls]
-                call = calls[0]
-                name = call["function"]["name"]
-                if name == "submit_report" and call.get("id") in invalid_calls:
-                    # Only parsed finite dictionaries may enter domain report repair.
-                    raise ModelFailure("invalid_investigation_tool_arguments")
-                first_admitted = admitted_calls.get(call.get("id"))
-                arguments = first_admitted.arguments if first_admitted is not None else {}
-                invalid_tool_messages = [
-                    {"role": "tool", "tool_call_id": call_id,
-                     "content": json.dumps(admitted.result, ensure_ascii=False)}
-                    for call_id, admitted in invalid_calls.items()
-                ]
-                if not executable_calls and name != "submit_report":
-                    messages.extend([agent_message, *invalid_tool_messages])
-                    if len(calls) == 1:
-                        investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    else:
-                        investigations.save_tool_batch_transition(
-                            pool, identifier, job_id, messages,
-                            [item["id"] for item in calls], supplement_seq,
-                         worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name != "submit_report" and call.get("id") in invalid_calls:
-                    call = executable_calls[0]
-                    name = call["function"]["name"]
-                    arguments = admitted_calls[call["id"]].arguments
-                result = admitted_calls[call["id"]].result
-                if isinstance(result, LegacyControlOutcome):
-                    if result.committed:
-                        logger.info("调查已持久等待用户补充", extra={"event": "investigation_waiting_user", **context})
-                        return
-                    messages = tool_result_transition(messages, agent_message, call["id"], result.tool_result)
-                    if result.supplements:
-                        safe_supplements, supplement_count = policy.process([
-                            {"role": item["role"], "content": item["content"]} for item in result.supplements
-                        ])
-                        for safe_supplement, original in zip(safe_supplements, result.supplements):
-                            safe_supplement["id"] = str(original["user_message_id"])
-                        messages.extend(safe_supplements)
-                        input_count += supplement_count
-                        supplement_seq = max(item["seq"] for item in result.supplements)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name == "http_health_check":
-                    if not observations_allowed:
-                        raise ModelFailure("observation_not_allowed")
-                    if set(arguments) != {"authorization_id", "fingerprint"} or not isinstance(arguments.get("authorization_id"), str) or not isinstance(arguments.get("fingerprint"), str):
-                        raise ModelFailure("invalid_http_health_arguments")
-                    try:
-                        authorization_id = UUID(arguments["authorization_id"])
-                    except ValueError as exc:
-                        raise ModelFailure("invalid_http_health_arguments") from exc
-                    if investigations.is_cancelled(pool, identifier):
-                        return
-                    saved = await asyncio.to_thread(investigations.saved_http_health_result, pool, identifier, call["id"], arguments, model_round=model_round)
-                    if saved is None:
-                        try:
-                            tool_result = await asyncio.to_thread(validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier, authorization_id, arguments["fingerprint"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
-                        except http_health.HttpHealthFailure as exc:
-                            if exc.code in {"operation_in_progress", "worker_owner_lost", "call_identity_conflict"}:
-                                raise
-                            tool_result = {"status": "denied", "error_code": exc.code, "network_view": "worker"}
-                    else:
-                        tool_result = saved
-                    evidence_id = await asyncio.to_thread(investigations.record_http_health_evidence, pool, identifier, call["id"], arguments, tool_result, model_round=model_round)
-                    if not await asyncio.to_thread(investigations.execution_owner_active, pool, identifier, job_id, worker_run_id):
-                        return
-                    tool_result = {key: value for key, value in tool_result.items() if key not in {"body", "response_body"}}
-                    tool_result["evidence_ids"] = [evidence_id]
-                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result, job_id=job_id, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name == "tcp_tls_check":
-                    if not observations_allowed:
-                        # Repair may read existing material, never create a new probe.
-                        raise ModelFailure("observation_not_allowed")
-                    if set(arguments) != {"authorization_id", "host", "port", "tls"} or not isinstance(arguments.get("authorization_id"), str) or not isinstance(arguments.get("host"), str) or not isinstance(arguments.get("port"), int) or isinstance(arguments.get("port"), bool) or not isinstance(arguments.get("tls"), bool):
-                        raise ModelFailure("invalid_tcp_tls_arguments")
-                    try:
-                        authorization_id = UUID(arguments["authorization_id"])
-                    except ValueError as exc:
-                        raise ModelFailure("invalid_tcp_tls_arguments") from exc
-                    if investigations.is_cancelled(pool, identifier):
-                        return
-                    saved_tcp_result = await asyncio.to_thread(investigations.saved_tcp_tls_result, pool, identifier, call["id"], arguments, model_round=model_round)
-                    if saved_tcp_result is None:
-                        try:
-                            tool_result = await asyncio.to_thread(validate_tool_call(registry, active_set, name, arguments).executor, pool, identifier, authorization_id, arguments["host"], arguments["port"], arguments["tls"], model_round=model_round, call_id=call["id"], worker_run_id=worker_run_id)
-                        except tcp_tls.TcpTlsFailure as exc:
-                            if exc.code in {"operation_in_progress", "worker_owner_lost", "call_identity_conflict"}:
-                                raise
-                            tool_result = {"status": "denied", "error_code": exc.code, "host": arguments["host"], "port": arguments["port"], "tls": arguments["tls"], "network_view": "worker"}
-                    else:
-                        tool_result = saved_tcp_result
-                    evidence_id = await asyncio.to_thread(investigations.record_tcp_tls_evidence, pool, identifier, call["id"], arguments, tool_result, model_round=model_round)
-                    if not await asyncio.to_thread(investigations.execution_owner_active, pool, identifier, job_id, worker_run_id):
-                        return
-                    if investigations.is_cancelled(pool, identifier):
-                        with pool.connection() as conn:
-                            conn.execute("UPDATE investigations SET status='cancelled' WHERE id=%s AND status='cancelling'", (identifier,))
-                        return
-                    tool_result["evidence_ids"] = [evidence_id]
-                    investigations.record_user_progress(pool, identifier, model_round, call["id"], name, tool_result, job_id=job_id, worker_run_id=worker_run_id)
-                    messages = tool_result_transition(messages, agent_message, call["id"], tool_result)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name in observation_names:
-                    batch_results: list[dict[str, Any]] = list(invalid_tool_messages)
-                    refresh_acquisitions: list[tuple[Source, str]] = []
-                    for batch_call in executable_calls:
-                        batch_name = batch_call["function"]["name"]
-                        batch_arguments = admitted_calls[batch_call["id"]].arguments
-                        if investigations.is_cancelled(pool, identifier):
-                            return
-                        admitted = admitted_calls[batch_call["id"]]
-                        tool_result = admitted.result if isinstance(admitted.result, dict) else {
-                            "status": "failed", "error_code": "tool_execution_failed", "evidence_ids": [], "requeried": False,
-                        }
-                        if tool_result.get("status") == "failed":
-                            tool_result = await asyncio.to_thread(
-                                investigations.record_tool_failure, pool, identifier,
-                                batch_call["id"], batch_name, batch_arguments, tool_result,
-                                model_round=model_round,
-                            )
-                        if tool_result.get("returned_after_cancel") or investigations.is_cancelled(pool, identifier):
-                            return
-                        result_message = {"role": "tool", "tool_call_id": batch_call["id"], "content": json.dumps(tool_result, ensure_ascii=False)}
-                        batch_results.append(result_message)
-                        refresh_source: Source = "tempo" if batch_name in investigations.TEMPO_TOOL_NAMES else "loki" if batch_name in investigations.LOKI_TOOL_NAMES else "prometheus"
-                        # read_evidence only re-presents an already collected observation.
-                        if not batch_name.endswith("_read_evidence"):
-                            refresh_acquisitions.append((refresh_source, batch_call["id"]))
-                    results_by_id = {item["tool_call_id"]: item for item in batch_results}
-                    messages = [*messages, agent_message, *(results_by_id[item["id"]] for item in calls)]
-                    new_supplements = unrepresented_supplements(messages)
-                    if new_supplements:
-                        safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in new_supplements])
-                        for safe_supplement, original in zip(safe_supplements, new_supplements):
-                            safe_supplement["id"] = str(original["user_message_id"])
-                        messages.extend(safe_supplements)
-                        input_count += supplement_count
-                        supplement_seq = max(item["seq"] for item in new_supplements)
-                    lifecycle_call_ids = [item["id"] for item in calls]
-                    if len(lifecycle_call_ids) > 1 or invalid_calls:
-                        investigations.save_tool_batch_transition(
-                            pool, identifier, job_id, messages, lifecycle_call_ids, supplement_seq, worker_run_id=worker_run_id)
-                    else:
-                        investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    if refresh_acquisitions:
-                        topology_refresh.submit(LegacyObservationBatch(
-                            identifier, job_id, worker_run_id, model_round, tuple(refresh_acquisitions),
-                        ))
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                if name != "submit_report":
-                    raise ModelFailure("unsupported_investigation_tool")
-                draft, report_count = policy.process(arguments)
-                try:
-                    investigations.validate_report(draft, investigations.evidence_ids(pool, identifier))
-                except ValueError as exc:
-                    if repair_attempts:
-                        raise
-                    repair_attempts = 1
-                    observations_allowed = False
-                    toolset = report_repair_tools()
-                    investigations.save_draft(pool, identifier, job_id, draft)
-                    validation_result: dict[str, Any] = {
-                        "status": "failed", "error_code": "report_validation_failed",
-                    }
-                    if isinstance(exc, investigations.ReportValidationError):
-                        validation_result["reason"] = exc.reason
-                        validation_result["field"] = exc.field
-                    messages = tool_result_transition(messages, agent_message, call["id"], validation_result)
-                    if invalid_tool_messages:
-                        messages.extend(item for item in invalid_tool_messages if item["tool_call_id"] != call["id"])
-                    supplements = unrepresented_supplements(messages)
-                    if supplements:
-                        safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in supplements])
-                        for safe_supplement, original in zip(safe_supplements, supplements):
-                            safe_supplement["id"] = str(original["user_message_id"])
-                        messages.extend(safe_supplements)
-                        input_count += supplement_count
-                        supplement_seq = max(item["seq"] for item in supplements)
-                    investigations.save_tool_transition(
-                        pool, identifier, job_id, messages, call["id"], supplement_seq,
-                        lifecycle_state="failed",
-                        lifecycle_result={"status": "failed", "error_code": "report_validation_failed"},
-                     worker_run_id=worker_run_id)
-                    for sibling_id, sibling_call in invalid_calls.items():
-                        if sibling_id != call["id"]:
-                            investigations.set_tool_lifecycle(
-                                pool, identifier, model_round, sibling_id, "failed", sibling_call.result,
-                             worker_run_id=worker_run_id, job_id=job_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                report_id = validate_tool_call(registry, active_set, name, arguments).executor(
-                    pool, identifier, job_id, draft, investigations.evidence_ids(pool, identifier),
-                    worker_run_id=worker_run_id)
-                if report_id is None:
-                    new_supplements = unrepresented_supplements(messages)
-                    if not new_supplements:
-                        raise ModelFailure("pending_supplement_not_loaded")
-                    messages = tool_result_transition(messages, agent_message, call["id"], {"status": "report_deferred", "reason": "新补充尚未进入当前报告响应"})
-                    safe_supplements, supplement_count = policy.process([{"role": item["role"], "content": item["content"]} for item in new_supplements])
-                    for safe_supplement, original in zip(safe_supplements, new_supplements):
-                        safe_supplement["id"] = str(original["user_message_id"])
-                    messages.extend(safe_supplements)
-                    input_count += supplement_count
-                    supplement_seq = max(item["seq"] for item in new_supplements)
-                    investigations.save_tool_transition(pool, identifier, job_id, messages, call["id"], supplement_seq, worker_run_id=worker_run_id)
-                    pending_tool_call = None
-                    model_round += 1
-                    continue
-                logger.info("Agent 调查报告已验证并保存", extra={
-                    "event": "investigation_completed", "report_id": str(report_id),
-                    "sensitive_processed": input_count + output_count + report_count > 0,
-                    "count": 1, "duration_ms": round((time.monotonic()-started)*1000),
-                })
-                return
-        except (ModelFailure, SensitiveFailure, ValueError) as exc:
-            if settle_investigation_cancel():
-                return
-            code = exc.code if isinstance(exc, ModelFailure) else "sensitive_processing_failed" if isinstance(exc, SensitiveFailure) else "report_validation_failed"
-            logger.warning("调查未能交付有效报告", exc_info=True, extra={"event": "investigation_failed", "error_code": code, **context})
-            try:
-                investigations.fail(
-                    pool, identifier, job_id, code, draft,
-                    worker_run_id=worker_run_id)
-            except Exception:
-                logger.exception("调查失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": code, **context})
-                raise
-        except Exception:
-            if settle_investigation_cancel():
-                return
-            logger.exception("调查执行异常，尝试收敛为显式失败", extra={"event": "investigation_failed", "error_code": "investigation_execution_failed", **context})
-            try:
-                investigations.fail(
-                    pool, identifier, job_id, "investigation_execution_failed", draft,
-                    worker_run_id=worker_run_id)
-            except Exception:
-                logger.exception("调查异常失败终态保存失败", extra={"event": "investigation_failure_persist_failed", "error_code": "investigation_execution_failed", **context})
-                raise
-            raise
-        finally:
-            with pool.connection() as conn:
-                conn.execute(
-                    "UPDATE investigations SET status='cancelled' WHERE id=%s AND job_id=%s AND worker_run_id=%s AND status='cancelling'",
-                    (identifier, job_id, worker_run_id),
-                )
-
-    async def execute_investigation(investigation_id: str, job_id: int) -> None:
-        """Run one queue attempt through a PostgreSQL-checkpointed graph."""
-        async def run_node(state: InvestigationState) -> dict[str, Any]:
-            await execute_investigation_attempt(state["investigation_id"], state["job_id"])
-            return {"result": "attempt_finished"}
-
-        async with AsyncPostgresSaver.from_conn_string(settings.dsn) as checkpointer:
-            await checkpointer.setup()
-            graph = build_investigation_graph(checkpointer, run_node)
-            await graph.ainvoke(
-                {"investigation_id": investigation_id, "job_id": job_id},
-                execution_config(investigation_id),
-            )
-
-    queue, _, _ = create_queue(settings, execute, execute_investigation)
+    queue, _ = create_conversation_queue(settings, execute)
     try:
         async with queue.open_async():
             await queue.run_worker_async(
-                queues=["conversations", "investigations"],
+                queues=["conversations"],
                 concurrency=settings.conversation_concurrency,
                 wait=True,
             )
@@ -992,11 +139,7 @@ async def run() -> None:
 
 
 def main() -> None:
-    """使用 Windows 兼容事件循环启动独立 Worker。
-
-    Raises:
-        ValueError: 必需配置不合法。
-    """
+    """使用 Windows 兼容事件循环启动独立 Worker。"""
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     asyncio.run(run())

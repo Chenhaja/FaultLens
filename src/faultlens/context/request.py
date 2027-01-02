@@ -92,7 +92,8 @@ class ConversationContextPreparerAdapter:
 
         safe_messages, summary = await prepare_context(
             messages, settings=self.settings, generate=summarize_context,
-            saved_summary=history.saved_summary, tools=tools, render_request=request,
+            saved_summary=history.saved_summary, tools=tools,
+            render_request=lambda candidate: project_conversation_dialogue(self.settings, request(candidate), tools),
             anchor_message_id=str(running.source_message_id) if running is not None else None,
         )
         view = protocol_messages(request(safe_messages))
@@ -124,8 +125,26 @@ class ConversationContextPreparerAdapter:
         return view
 
 
+def project_conversation_dialogue(
+    settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Adapt plain assistant dialogue for the DeepSeek thinking+tools request only.
+
+    Conversation history contains formal prose, not provider reasoning. Supply
+    the required empty protocol field without changing the transcript or touching
+    the current Turn's tool-call messages, whose reasoning round-trip is separate.
+    """
+    if settings.thinking != "enabled" or not tools:
+        return messages
+    return [
+        {**message, "reasoning_content": ""}
+        if message["role"] == "assistant" and not message.get("tool_calls") else message
+        for message in messages
+    ]
+
+
 def fits_request(settings: Settings, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> bool:
-    payload = build_request_payload(settings, messages, tools)
+    payload = build_request_payload(settings, project_conversation_dialogue(settings, messages, tools), tools)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return (len(encoded) <= settings.max_context
             and settings.token_counter.estimate(payload) + settings.token_reserve <= settings.max_input_tokens)
