@@ -69,13 +69,27 @@ class ToolWalIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolWalCallSpec:
+    call_id: str
+    tool_name: str
+    arguments: Any
+
+
+@dataclass(frozen=True, slots=True)
 class ToolWalEvent:
+    """Best-effort recovery record, not proof that an external call did or did not run."""
+
     kind: ToolWalEventKind
     identity: ToolWalIdentity
     tool_name: str
     state: CallState | None = None
     result: Any = None
-    call_ids: tuple[str, ...] = ()
+    calls: tuple[ToolWalCallSpec, ...] = ()
+    assistant_content: str | None = None
+
+    @property
+    def call_ids(self) -> tuple[str, ...]:
+        return tuple(call.call_id for call in self.calls)
 
 
 @dataclass
@@ -188,19 +202,49 @@ def _wal_call_identity(identity: ToolWalIdentity | None, call: ToolCall) -> Tool
     )
 
 
-async def _best_effort_wal(recorder: WalRecorder | None, event: ToolWalEvent) -> None:
+async def _best_effort_wal(
+    recorder: WalRecorder | None, kind: ToolWalEventKind, identity: ToolWalIdentity, tool_name: str,
+    *, state: CallState | None = None, result: Any = None, calls: Sequence[ToolCall] = (),
+    assistant_content: str | None = None,
+) -> None:
     if recorder is None:
         return
     try:
-        result = recorder(event)
-        if inspect.isawaitable(result):
-            await result
-    except Exception:
+        recorded = recorder(ToolWalEvent(
+            kind, identity, tool_name, state, copy.deepcopy(result),
+            tuple(ToolWalCallSpec(call.call_id, call.name, copy.deepcopy(call.arguments)) for call in calls),
+            assistant_content,
+        ))
+        if inspect.isawaitable(recorded):
+            await recorded
+    except Exception as exc:
+        # Database errors can contain bound payloads. Keep diagnostics metadata-only.
         logger.warning(
-            "tool WAL event persistence failed",
-            extra={"event": "tool_wal_persistence_failed"},
-            exc_info=True,
+            "tool WAL event persistence failed (%s): %s",
+            kind.value, type(exc).__name__,
+            extra={"event": "tool_wal_persistence_failed", "turn_id": identity.turn_id},
         )
+
+
+async def _call_wal(
+    recorder: WalRecorder | None, kind: ToolWalEventKind, identity: ToolWalIdentity | None, call: ToolCall,
+) -> None:
+    if recorder is None:
+        return
+    # Running describes the attempt; a legacy runner still owns its call state.
+    state = CallState.RUNNING if kind is ToolWalEventKind.RUNNING else call.state
+    if kind is ToolWalEventKind.END and state is CallState.COMPLETED and isinstance(call.result, dict):
+        # A returned domain error is still a usable tool message, not a Turn
+        # failure. Only the WAL's terminal classification reflects the outcome.
+        outcome = call.result.get("status")
+        if outcome in ("denied", "rejected", "failed"):
+            state = CallState.FAILED
+        elif outcome in ("unknown", "cancelled"):
+            state = CallState.UNKNOWN
+    await _best_effort_wal(
+        recorder, kind, _wal_call_identity(identity, call), call.name, state=state,
+        result=call.result if kind is ToolWalEventKind.END else None,
+    )
 
 
 def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
@@ -291,16 +335,11 @@ async def execute_call(
         call.state = CallState.FAILED
         call.result = {"status": "failed", "error_code": "invalid_arguments"}
         _record(call, record)
-        await _best_effort_wal(wal, ToolWalEvent(
-            ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-            copy.deepcopy(call.result),
-        ))
+        await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
         return call
     call.state = CallState.RUNNING
     _record(call, record)
-    await _best_effort_wal(wal, ToolWalEvent(
-        ToolWalEventKind.RUNNING, _wal_call_identity(wal_identity, call), call.name, call.state,
-    ))
+    await _call_wal(wal, ToolWalEventKind.RUNNING, wal_identity, call)
     try:
         call.result = await executor(call)
         if not defer_settlement:
@@ -308,27 +347,18 @@ async def execute_call(
     except asyncio.CancelledError:
         call.state = CallState.UNKNOWN
         _record(call, record)
-        await _best_effort_wal(wal, ToolWalEvent(
-            ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-            copy.deepcopy(call.result),
-        ))
+        await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
         raise
     except Exception:
         call.state = CallState.FAILED
         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
         _record(call, record)
-        await _best_effort_wal(wal, ToolWalEvent(
-            ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-            copy.deepcopy(call.result),
-        ))
+        await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
         if propagate_executor_errors:
             raise
         return call
     _record(call, record)
-    await _best_effort_wal(wal, ToolWalEvent(
-        ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-        copy.deepcopy(call.result),
-    ))
+    await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
     return call
 
 
@@ -340,6 +370,7 @@ async def execute_batch(
     wal_identity: ToolWalIdentity | None = None,
     registry: ToolRegistry | None = None,
     toolset: ToolSet | None = None,
+    assistant_content: str | None = None,
 ) -> PipelineResult:
     """Execute one model-response batch, splitting modes and preserving order.
 
@@ -351,25 +382,20 @@ async def execute_batch(
     calls = list(calls)
     if any(call.mode is ExecutionMode.CONDITIONAL for call in calls):
         raise ValueError("conditional execution mode is not implemented")
-    if context_factory is not None:
-        async def assign_context(call: ToolCall) -> None:
-            context = context_factory(call)
-            call.context = await context if inspect.isawaitable(context) else context
-        for call in calls:
-            await assign_context(call)
     if wal is not None and calls:
         start_identity = wal_identity or ToolWalIdentity("", "", 0, calls[0].call_id)
-        await _best_effort_wal(wal, ToolWalEvent(
-            ToolWalEventKind.START, start_identity, "batch", call_ids=tuple(call.call_id for call in calls),
-        ))
+        await _best_effort_wal(
+            wal, ToolWalEventKind.START, start_identity, "batch", calls=calls, assistant_content=assistant_content,
+        )
     semaphore = asyncio.Semaphore(concurrency_limit)
 
     async def run(call: ToolCall) -> None:
         try:
             async with semaphore:
-                await _best_effort_wal(wal, ToolWalEvent(
-                    ToolWalEventKind.RUNNING, _wal_call_identity(wal_identity, call), call.name, call.state,
-                ))
+                await _call_wal(wal, ToolWalEventKind.RUNNING, wal_identity, call)
+                if context_factory is not None:
+                    context = context_factory(call)
+                    call.context = await context if inspect.isawaitable(context) else context
                 if runner is not None:
                     await runner(call)
                     if call.state is CallState.RUNNING:
@@ -382,24 +408,14 @@ async def execute_batch(
                     call.state = CallState.RUNNING
                     call.result = await executor(call)
                     call.state = CallState.COMPLETED
-                await _best_effort_wal(wal, ToolWalEvent(
-                    ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-                    copy.deepcopy(call.result),
-                ))
         except asyncio.CancelledError:
             call.state = CallState.UNKNOWN
-            await _best_effort_wal(wal, ToolWalEvent(
-                ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-                copy.deepcopy(call.result),
-            ))
+            await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
             raise
         except Exception:
             call.state = CallState.FAILED
             call.result = {"status": "failed", "error_code": "tool_execution_failed"}
-            await _best_effort_wal(wal, ToolWalEvent(
-                ToolWalEventKind.END, _wal_call_identity(wal_identity, call), call.name, call.state,
-                copy.deepcopy(call.result),
-            ))
+        await _call_wal(wal, ToolWalEventKind.END, wal_identity, call)
 
     index = 0
     while index < len(calls):

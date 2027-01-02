@@ -449,7 +449,8 @@ original_execute = psycopg.Connection.execute
 def crash(self, query, params=None, **kwargs):
     """成功 UPDATE 已执行但业务 COMMIT 未发生时退出。"""
     result = original_execute(self, query, params, **kwargs)
-    if isinstance(query, str) and query.startswith("UPDATE turns SET response="):
+    if (isinstance(query, str) and query.startswith("UPDATE turns SET status='succeeded'")
+            and result.rowcount == 1):
         os._exit(73)
     return result
 psycopg.Connection.execute = crash

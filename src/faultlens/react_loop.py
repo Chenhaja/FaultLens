@@ -9,7 +9,6 @@ from typing import Any, Awaitable, Callable
 
 from faultlens.model import ModelFailure
 from faultlens.tool_pipeline import (
-    AgentToolContext,
     CallState,
     ToolCall,
     ToolContextFactory,
@@ -138,8 +137,11 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     parsed_calls.append(ToolCall(call_id, function.get("name", ""), arguments))
 
                 async def run_tool(call: ToolCall) -> ToolCall:
+                    spec: dict[str, Any] = {"id": call.call_id, "name": call.name, "arguments": call.arguments}
+                    if call.context is not None:
+                        spec["context"] = call.context
                     try:
-                        result = await runtime.execute_tool({"id": call.call_id, "name": call.name, "arguments": call.arguments})
+                        result = await runtime.execute_tool(spec)
                     except Exception:
                         call.state = CallState.FAILED
                         call.result = {"status": "failed", "error_code": "tool_execution_failed"}
@@ -156,6 +158,7 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
                     parsed_calls, lambda call: run_tool(call), runner=run_tool,
                     context_factory=runtime.tool_context_factory,
                     wal=runtime.tool_wal, wal_identity=identity,
+                    assistant_content=message.get("content"),
                 )
                 if any(call.state is CallState.FAILED for call in batch.calls):
                     return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
@@ -199,8 +202,8 @@ async def react_loop(runtime: AgentRunInput) -> AgentRunResult:
         if exc.code == "context_cancelled":
             raise
         return run_result(AgentRunStatus.FAILED, error_code=exc.code)
-    except Exception:
-        return run_result(AgentRunStatus.FAILED, error_code="turn_execution_failed")
+    # Unexpected runtime faults (e.g. loss of model admission) belong to the
+    # caller's fenced error path, not to normal Agent result delivery.
     return run_result(AgentRunStatus.FAILED, error_code="max_model_turns_exhausted")
 
 

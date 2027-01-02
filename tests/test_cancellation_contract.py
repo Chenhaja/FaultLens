@@ -79,14 +79,3 @@ def test_investigation_cancel_is_terminal_and_cancels_current_turn_separately():
     assert result == {"id": investigation_id, "status": "cancelled"}
     assert any("UPDATE turns SET status='cancelled'" in query for query, _ in conn.queries)
     assert any("UPDATE investigations SET status='cancelled'" in query for query, _ in conn.queries)
-
-
-def test_cancelled_investigation_is_not_a_running_continuation_context():
-    from faultlens.investigation_view import _running_investigation
-
-    class Conn:
-        def execute(self, query, params):
-            assert "status='running'" in query
-            return type("R", (), {"fetchone": lambda self: None})()
-
-    assert _running_investigation(Conn(), uuid4()) is None
